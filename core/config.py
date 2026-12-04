@@ -90,12 +90,20 @@ PARAM_DEFS: list[ParamDef] = [
     ParamDef("debug_mode", "连接与调试", "Debug 日志模式", "bool", False,
              desc="开启后在运行日志区输出详细事件与调试信息；关闭仅输出关键状态"),
 
-    # ---- 验证码与 PushDeer ----
-    ParamDef("pushdeer_key", "验证码通知", "PushDeer Key", "str", "",
+    # ---- 远程通知（PushDeer / Telegram） ----
+    ParamDef("pushdeer_key", "远程通知（PushDeer / Telegram）", "PushDeer Key", "str", "",
              desc="画像認証弹窗出现时推送提醒（留空不推送）"),
-    ParamDef("pushdeer_enabled", "验证码通知", "PushDeer 通知", "bool", False,
-             desc="仅自动化流程运行中检测到验证码时推送，并最高优先级打断一切动作"),
-    ParamDef("captcha_repush_min", "验证码通知", "验证码重复推送间隔", "int", 30, 1, 180, "分",
+    ParamDef("pushdeer_enabled", "远程通知（PushDeer / Telegram）", "PushDeer 通知", "bool", False,
+             desc="启用 PushDeer 推送（可与 Telegram 同时开启并存）"),
+    ParamDef("tg_enabled", "远程通知（PushDeer / Telegram）", "Telegram 通知", "bool", False,
+             desc="启用 Telegram 单向通知推送（Token 从本地 secrets.toml 读取，与 PushDeer 并存）"),
+    ParamDef("tg_secrets_path", "远程通知（PushDeer / Telegram）", "Telegram 凭据文件路径", "str", "",
+             desc="留空自动查找 data/secrets.toml 或工作区 secrets.toml（支持 .toml / .json，改文件热生效）"),
+    ParamDef("tg_proxy", "远程通知（PushDeer / Telegram）", "Telegram 代理地址", "str", "",
+             desc="例如 http://127.0.0.1:7890；留空则使用凭据文件 proxy 或系统代理 / TUN"),
+    ParamDef("tg_captcha_screenshot", "远程通知（PushDeer / Telegram）", "验证码推送附带截图", "bool", True,
+             desc="检测到画像認証时截取当前页面随 Telegram 发送（截屏失败自动降级纯文本）"),
+    ParamDef("captcha_repush_min", "远程通知（PushDeer / Telegram）", "验证码重复推送间隔", "int", 30, 1, 180, "分",
              desc="弹窗未消失且页面 URL 未变时，每隔多少分钟重复提醒一次"),
 
     # ---- 导航与周回时序（全部真接线至 Navigator & LoopModule） ----
@@ -258,9 +266,10 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "sk_auto_cheer": False,
     # 自动收菜（后台双标签页结算）
     "autocollect_enabled": False,
-    # 肝度统计 & 出货通知（双标签页汇总，Windows 通知 + PushDeer）
+    # 肝度统计 & 出货通知（双标签页汇总，Windows 通知 + PushDeer + Telegram）
     "drop_notify_win_enabled": True,
     "drop_notify_pushdeer_enabled": False,
+    "drop_notify_tg_enabled": True,
     "drop_watch_items": [],
     # 圣遗物强化通知开关与按 ID 绑定的累计消耗缓存
     "artifact_notify_win": True,

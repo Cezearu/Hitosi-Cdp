@@ -345,5 +345,86 @@ class TestArtifactStateMachine(unittest.TestCase):
         self.assertEqual(self.mod.stats, {"enhances": 0, "resets": 0, "cups_used": 0, "treasure_used": 0})
 
 
+class TestHubArtifactSettingsSync(unittest.TestCase):
+    """回归测试：访问过「全局设定」页后，在圣遗物卡片切换目标词条/参数点开始强化不得被旧值覆盖。"""
+
+    def setUp(self) -> None:
+        import tkinter as tk
+        from core.config import ARTIFACT_STRATEGIES, LOOP_JUMP_MODES
+        from ui.hub_window import HubApp
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cfg = ConfigStore(Path(self._tmp.name) / "config.json")
+        self.root = tk.Tk()
+        self.root.withdraw()
+
+        app = HubApp.__new__(HubApp)
+        app.root = self.root
+        app.config = self.cfg
+        app._active_tab = "superkey"
+        app._settings_built = True
+        app._art_strat_label_by_key = {k: lbl for k, lbl in ARTIFACT_STRATEGIES}
+        app._art_strat_key_by_label = {lbl: k for k, lbl in ARTIFACT_STRATEGIES}
+        app._jump_mode_label_by_key = {k: lbl for k, lbl in LOOP_JUMP_MODES}
+        app._art_skill_var = tk.IntVar(master=self.root, value=4)
+        app._art_target_lv_var = tk.StringVar(master=self.root, value="Lv 5")
+        app._art_strat_var = tk.StringVar(master=self.root, value=ARTIFACT_STRATEGIES[0][1])
+        app._art_param_vars = {
+            "artifact_min_cups": tk.StringVar(master=self.root, value="50"),
+            "artifact_min_reset_treasure": tk.StringVar(master=self.root, value="50"),
+        }
+        # 模拟「全局设定」页已渲染并缓存了旧值 4 / 5 / 50
+        app._setting_widgets = {
+            "artifact_target_skill": tk.StringVar(master=self.root, value="4"),
+            "artifact_target_level": tk.StringVar(master=self.root, value="5"),
+            "artifact_strategy": tk.StringVar(master=self.root, value=ARTIFACT_STRATEGIES[0][1]),
+            "artifact_min_cups": tk.StringVar(master=self.root, value="50"),
+            "artifact_min_reset_treasure": tk.StringVar(master=self.root, value="50"),
+        }
+        self.app = app
+
+    def tearDown(self) -> None:
+        self.root.destroy()
+        self._tmp.cleanup()
+
+    def test_select_skill3_not_overwritten_on_start_commit(self) -> None:
+        self.app._art_skill_var.set(3)
+        self.app._on_artifact_skill_selected(3)
+        self.app._art_target_lv_var.set("Lv 4")
+        self.app._on_artifact_target_lv_selected()
+        self.app._art_param_vars["artifact_min_cups"].set("88")
+
+        # 模拟点「开始强化」前调用 _commit_all_settings()
+        self.app._commit_all_settings()
+
+        self.assertEqual(self.cfg.get("artifact_target_skill"), 3)
+        self.assertEqual(self.cfg.get("artifact_target_level"), 4)
+        self.assertEqual(self.cfg.get("artifact_min_cups"), 88)
+        self.assertEqual(self.app._setting_widgets["artifact_target_skill"].get(), "3")
+        self.assertEqual(self.app._setting_widgets["artifact_target_level"].get(), "4")
+        self.assertEqual(self.app._setting_widgets["artifact_min_cups"].get(), "88")
+
+    def test_stale_settings_cache_cannot_overwrite_from_superkey_tab(self) -> None:
+        self.cfg.set("artifact_target_skill", 3, persist=False)
+        self.app._setting_widgets["artifact_target_skill"].set("4")
+        self.app._active_tab = "superkey"
+
+        self.app._commit_all_settings()
+
+        self.assertEqual(self.cfg.get("artifact_target_skill"), 3)
+
+    def test_settings_tab_commit_syncs_back_to_artifact_card(self) -> None:
+        self.app._active_tab = "settings"
+        self.app._setting_widgets["artifact_target_skill"].set("2")
+        self.app._setting_widgets["artifact_min_cups"].set("120")
+
+        self.app._commit_all_settings("settings")
+
+        self.assertEqual(self.cfg.get("artifact_target_skill"), 2)
+        self.assertEqual(self.app._art_skill_var.get(), 2)
+        self.assertEqual(self.cfg.get("artifact_min_cups"), 120)
+        self.assertEqual(self.app._art_param_vars["artifact_min_cups"].get(), "120")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import http.client
 import threading
 import time
@@ -49,7 +50,12 @@ class UnifiedEngine:
         self.network = NetworkBus(self.session, logger, log_module="Network:main")
         # 战斗实时追踪器必须最先订阅 NetworkBus，确保先累加贡献/回合与技能表再进入各业务模块仲裁
         self.battle_tracker = BattleTracker(self.network)
-        self.captcha = CaptchaGuard(config, logger, on_trigger=self._on_captcha_triggered)
+        self.captcha = CaptchaGuard(
+            config,
+            logger,
+            on_trigger=self._on_captcha_triggered,
+            screenshot_fn=self._capture_main_screenshot,
+        )
         self.navigator = Navigator(
             self.session,
             config,
@@ -173,6 +179,21 @@ class UnifiedEngine:
             self.superkey.stop("画像認証打断")
         if self.artifact.enhancing:
             self.artifact.stop_enhance("画像認証打断")
+
+    def _capture_main_screenshot(self) -> tuple[bytes, str, str] | None:
+        """抓取主战斗页当前截图（仅随验证码告警发送，便于用户查看后手动处理）。"""
+        client = self.session.client
+        if client is None or not client.alive:
+            return None
+        raw = client.call(
+            "Page.captureScreenshot",
+            {"format": "jpeg", "quality": 80},
+            timeout=5.0,
+        )
+        b64 = raw.get("data") if isinstance(raw, dict) else None
+        if not b64:
+            return None
+        return (base64.b64decode(b64), "captcha.jpg", "image/jpeg")
 
     def _resolve_captcha_owner(self) -> str | None:
         """按流程发起方归属认领验证码；纯手动游玩返回 None（不推送）。"""

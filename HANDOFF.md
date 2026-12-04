@@ -9,7 +9,7 @@
 
 - **项目路径**：`e:\DSH\default_workplace\app\hitosi_cdp\`
 - **GitHub 仓库**：`https://github.com/Cezearu/Hitosi-Cdp.git`
-- **启动入口**：`main.py` / `run.cmd` / `debug.cmd`（只读战斗探针：`probe.cmd` / `tools/probe_battle_cdp.py`）
+- **启动入口**：`Hitosi CDP.lnk`（由 `create_shortcut.cmd` 生成，带图标零黑框）/ `HitosiCDP.pyw` / `main.py` / `run.cmd` / `debug.cmd`（只读战斗探针：`probe.cmd` / `tools/probe_battle_cdp.py`）
 - **Chrome CDP 端点**：`http://127.0.0.1:9222`
 - **持久化用户数据**（全部位于 `.gitignore` 排除的 `data/` 目录；单元测试务必使用 `tempfile.TemporaryDirectory()` 隔离，严禁污染）：
   - `data/config.json`（用户配置，含敏感 `pushdeer_key`）
@@ -26,7 +26,7 @@
   ```powershell
   python -m unittest discover -s e:\DSH\default_workplace\app\hitosi_cdp\tests -v
   ```
-  当前 **58/58 OK**（含全 Tab UI 烟雾测试）。
+  当前 **72/72 OK**（含全 Tab UI、新主题控件与多尺寸图标烟雾测试）。
 
 ---
 
@@ -61,7 +61,8 @@
 | `core/network_bus.py` | 订阅 CDP `Network.*`，解析 `start.json`（含技能表/开幕贡献）/ 战斗动作（`ability_id`、`summon_id`、`contribution`、`claimed` 防双刷）/ `request_sent` / 结算 `content/index` 200 |
 | `core/battle_tracker.py` | 按 `raid_id` 持久追踪实时贡献累加、已打回合数与动态技能字典（中途 F5 绝不清零），维护河道 `raid_id`/`quest_id` → `chapterName` 双级映射 |
 | `core/navigator.py` | 统一导航调度（单跳、方案 R / A / B、F5 刷新、挂起取消、验证码拦截） |
-| `core/captcha.py` | `CaptchaGuard` 全局验证码冻结 + PushDeer 异步推送（支持自定义通知 `push_async(..., force=True)`） |
+| `core/captcha.py` | `CaptchaGuard` 全局验证码冻结 + PushDeer / Telegram 异步推送（支持验证码 CDP 截图与自定义通知 `push_async(..., force=True)`） |
+| `core/notifier.py` | 纯标准库 PushDeer / Telegram 通知通道（本地 `secrets.toml` 热读取、日志脱敏、截图 `sendPhoto` 自动降级纯文本） |
 | `core/config.py` | `ConfigStore` 强 Schema 校验配置中心（`PARAM_DEFS` + `EXTRA_DEFAULTS`） |
 | `core/logger.py` | `LogBus` 内存缓冲 + Debug 门控 + 按日 5MB 滚动落盘 |
 | `core/tray.py` | Win32 系统托盘图标 + `show_notification(title, message)` 原生气泡通知 |
@@ -95,16 +96,14 @@
   - **UTC+8** 时区、月历汇总、100% 兼容旧版 `HitosiScript` JSON 导入导出、统一出货通知。
 
 ### 3.3 界面与文档 (`ui/` & `docs/`)
-- **`ui/hub_window.py`**：左侧导航 7 个 Tab，高 DPI 适配，点空白失焦自动保存，关闭缩至托盘，`_pump()` 异常自愈与 Tk 异常落盘。
-- **`ui/farm_panel.py`**：月历 + 静态增量刷新不闪烁 + Boss 56×56 头像 + 掉落 66×66 图标 + `HoverBubble`。
-- **`ui/floating_panel.py`** & **`ui/theme.py`**：置顶迷你悬浮条、`ToggleButton`、`HoverBubble`、`ScrollableFrame`。
+- **`ui/hub_window.py`**：曜石纯黑现代主题 + 左侧品牌纹章横向导航（7 个 Tab），高 DPI 适配、Win10/11 原生深黑标题栏、点空白失焦自动保存、关闭缩至托盘，`_pump()` 异常自愈与 Tk 异常落盘。
+- **`ui/farm_panel.py`**：暗黑月历 + 静态增量刷新不闪烁 + Boss 56×56 头像 + 掉落 66×66 图标 + `HoverBubble`。
+- **`ui/floating_panel.py`** & **`ui/theme.py`**：曜石黑置顶迷你悬浮条、`ModernButton` 圆角拟态按钮、`ToggleButton` 现代滑动拨动开关、`HoverBubble`、`ScrollableFrame` 与深色 `ttk` 主题。
 - **`docs/POPUPS.md`**：基于实机日志整理的 GBF 全量弹窗清单与响应策略汇总。
 
 ---
 
-## 4. 后续待开发功能与优化计划
+## 4. 后续维护与优化方向
 
-1. **独立「定时休息（Scheduled Pause）」模块**（下一优先级）
-   - 同时适用于**周回助手**与**河道自动加入**（具体触发周期、随机波动、暂停时机与恢复策略、以及对自动收菜/圣遗物的影响，开工前先与用户对齐）。
-2. **持续弹窗与实测微调**（按需）
+1. **持续弹窗与实测微调**（按需）
    - 后续如在 `[Popup]` 日志中采集到新的异常弹窗，补充至 `docs/POPUPS.md` 并细化对应策略。

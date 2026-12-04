@@ -17,7 +17,11 @@ import zlib
 from ctypes import wintypes
 from pathlib import Path
 
-__all__ = ["TrayIcon", "ensure_default_ico"]
+__all__ = ["TrayIcon", "ensure_default_ico", "wake_existing_instance", "TRAY_WINDOW_TITLE"]
+
+TRAY_WINDOW_TITLE = "HitosiCdpTrayHost"
+SM_CXSMICON = 49
+SM_CYSMICON = 50
 
 WM_USER = 0x0400
 WM_TRAY = WM_USER + 20
@@ -77,6 +81,22 @@ user32.CreateWindowExW.argtypes = [
     wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
 ]
 user32.CreateWindowExW.restype = wintypes.HWND
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+
+
+def wake_existing_instance() -> bool:
+    """若已有实例驻留托盘，向其隐藏消息窗投递唤起指令并返回 True。"""
+    try:
+        hwnd = user32.FindWindowW(None, TRAY_WINDOW_TITLE)
+        if hwnd:
+            user32.PostMessageW(hwnd, WM_COMMAND, CMD_OPEN, 0)
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
 
 
 class WNDCLASSW(ctypes.Structure):
@@ -287,7 +307,7 @@ class TrayIcon(threading.Thread):
         wc.lpszClassName = class_name
         user32.RegisterClassW(ctypes.byref(wc))
 
-        hwnd = user32.CreateWindowExW(0, class_name, "HitosiTray", 0, 0, 0, 0, 0, 0, 0, hinst, None)
+        hwnd = user32.CreateWindowExW(0, class_name, TRAY_WINDOW_TITLE, 0, 0, 0, 0, 0, 0, 0, hinst, None)
         self._hwnd = hwnd
         if not hwnd:
             self._ready.set()
@@ -295,9 +315,16 @@ class TrayIcon(threading.Thread):
 
         hicon = 0
         if self.ico_path.exists():
+            # 按当前系统 DPI 的原生托盘小图标像素尺寸加载，避免缩放发虚
+            cx = int(user32.GetSystemMetrics(SM_CXSMICON) or 0) or 32
+            cy = int(user32.GetSystemMetrics(SM_CYSMICON) or 0) or 32
             hicon = user32.LoadImageW(
-                None, str(self.ico_path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE | LR_DEFAULTSIZE
+                None, str(self.ico_path), IMAGE_ICON, cx, cy, LR_LOADFROMFILE
             )
+            if not hicon:
+                hicon = user32.LoadImageW(
+                    None, str(self.ico_path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE | LR_DEFAULTSIZE
+                )
         if not hicon:
             hicon = user32.LoadIconW(None, ctypes.cast(IDI_APPLICATION, wintypes.LPCWSTR))
         self._hicon = hicon

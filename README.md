@@ -31,8 +31,9 @@
    chrome.exe --remote-debugging-port=9222
    ```
 2. 启动助手：
-   - 常规启动（无控制台，托盘运行）：双击 `run.cmd`
-   - 调试启动（带控制台与 Debug 日志）：双击 `debug.cmd` 或运行 `python main.py --debug`
+   - **日常推荐（带专属图标、零黑框闪烁）**：双击 `Hitosi CDP.lnk`（可复制到桌面或右键固定到任务栏/开始菜单；搬移目录后运行 `create_shortcut.cmd` 可重新生成，`create_shortcut.cmd desktop` 可同步生成到桌面）
+   - 无黑框源码直跑：双击 `HitosiCDP.pyw` 或 `run.cmd`
+   - 调试启动（启动时默认开启 Debug 日志）：双击 `debug.cmd` 或运行 `python main.py --debug`（也可在程序内「运行日志」页随时热切换 Debug）
    - 阶段 0 只读战斗网络探针（纯观察，不操作页面）：`probe.cmd`
 
 > 所有本地配置、日志、统计和图片缓存均保存在 `data/` 目录（已在 `.gitignore` 中排除）。

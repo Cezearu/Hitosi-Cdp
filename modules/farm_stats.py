@@ -656,8 +656,20 @@ class FarmStatsModule:
             except Exception as exc:  # noqa: BLE001
                 self.log.debug("Farm", f"Windows 通知触发失败: {exc}")
 
-        if bool(self.config.get("drop_notify_pushdeer_enabled", False)):
-            self.captcha.push_async(f"[Hitosi-出货] 获得：{summary}！时间：{ts}")
+        pd_on = bool(self.config.get("drop_notify_pushdeer_enabled", False))
+        tg_on = bool(self.config.get("drop_notify_tg_enabled", True)) and bool(
+            self.config.get("tg_enabled", False)
+        )
+        channels: list[str] = []
+        if pd_on:
+            channels.append("pushdeer")
+        if tg_on:
+            channels.append("telegram")
+        if channels:
+            self.captcha.push_async(
+                f"[Hitosi-出货] 获得：{summary}！时间：{ts}",
+                channels=tuple(channels),
+            )
 
     # ---------------- UTC+8 period aggregation & calendar summary ----------------
 

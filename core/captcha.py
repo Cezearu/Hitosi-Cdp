@@ -1,27 +1,28 @@
-"""画像認証（验证码）全局最高优先级守护 + PushDeer 通知。
+"""画像認証（验证码）全局最高优先级守护 + 远程通知（PushDeer / Telegram）。
 
 核心规则（已按 REQUIREMENTS.md 定稿）：
   1. 选人页（hash 含 supporter）出现可见弹窗 header 含「画像認証」时，active=True，
      最高优先级打断一切自动化动作（含 SuperKey 全部点击、Navigator 跳转/刷新、Loop/AutoJoin）；
-  2. 仅当当前处于自动化流程中（owner 非空：Loop / Autojoin / SuperKey）才触发 PushDeer 推送；
+  2. 仅当当前处于自动化流程中（owner 非空：Loop / Autojoin / SuperKey）才触发远程推送；
      手动游玩时用户自己能看到，不推送；
   3. 首次命中立即推送，弹窗未消失且 URL 未变时按配置间隔（默认 30min）重复推送；
-     弹窗消失或页面 URL 变化时立刻复位并解除打断。
+     弹窗消失或页面 URL 变化时立刻复位并解除打断；
+  4. 启用 Telegram 且开启截图开关时，仅截取当前页面画面随告警发送，便于人工查看现场后手动处理。
 """
 
 from __future__ import annotations
 
-import json
 import threading
 import time
-import urllib.parse
-import urllib.request
-from typing import Callable
+from typing import Callable, Iterable
 
 from .config import ConfigStore
 from .logger import LogBus
+from .notifier import RemoteNotifier
 
 __all__ = ["CaptchaGuard"]
+
+ScreenshotResult = tuple[bytes, str, str] | bytes | None
 
 
 class CaptchaGuard:
@@ -30,10 +31,13 @@ class CaptchaGuard:
         config: ConfigStore,
         logger: LogBus,
         on_trigger: Callable[[str], None] | None = None,
+        screenshot_fn: Callable[[], ScreenshotResult] | None = None,
     ) -> None:
         self.config = config
         self.log = logger
         self._on_trigger = on_trigger
+        self._screenshot_fn = screenshot_fn
+        self.notifier = RemoteNotifier(config, logger)
 
         self._lock = threading.Lock()
         self._active = False
@@ -110,7 +114,14 @@ class CaptchaGuard:
         if should_push and effective_owner:
             ts = time.strftime("%H:%M:%S")
             text = f"[Hitosi-{effective_owner}]弹验证码啦！时间：{ts}"
-            self.push_async(text)
+            if (
+                self._screenshot_fn is not None
+                and bool(self.config.get("tg_enabled", False))
+                and bool(self.config.get("tg_captcha_screenshot", True))
+            ):
+                self._push_with_screenshot_async(text)
+            else:
+                self.push_async(text)
 
         return True
 
@@ -126,49 +137,107 @@ class CaptchaGuard:
         if was_active:
             self.log.info("Captcha", "画像認証弹窗已消失/离开选人页，解除冻结")
 
-    def push_async(self, text: str, *, force: bool = False) -> None:
+    def _capture_screenshot_safe(self) -> tuple[bytes | None, str, str]:
+        if self._screenshot_fn is None:
+            return None, "captcha.jpg", "image/jpeg"
+        try:
+            shot = self._screenshot_fn()
+            if isinstance(shot, tuple) and len(shot) == 3 and shot[0]:
+                return bytes(shot[0]), str(shot[1] or "captcha.jpg"), str(shot[2] or "image/jpeg")
+            if isinstance(shot, (bytes, bytearray)) and shot:
+                return bytes(shot), "captcha.jpg", "image/jpeg"
+        except Exception as exc:  # noqa: BLE001
+            self.log.warn("Captcha", f"验证码截屏失败，将降级为纯文本推送: {exc}")
+        return None, "captcha.jpg", "image/jpeg"
+
+    def _push_with_screenshot_async(self, text: str) -> None:
+        def worker() -> None:
+            photo, filename, mime = self._capture_screenshot_safe()
+            self._push_sync(
+                text,
+                force=False,
+                photo=photo,
+                photo_filename=filename,
+                photo_mime=mime,
+            )
+
+        threading.Thread(target=worker, name="captcha-notify-send", daemon=True).start()
+
+    def push_async(
+        self,
+        text: str,
+        *,
+        force: bool = False,
+        channels: Iterable[str] | None = None,
+        photo: bytes | None = None,
+        photo_filename: str = "captcha.jpg",
+        photo_mime: str = "image/jpeg",
+    ) -> None:
         threading.Thread(
             target=self._push_sync,
             args=(text, force),
-            name="pushdeer-send",
+            kwargs={
+                "channels": tuple(channels) if channels is not None else None,
+                "photo": photo,
+                "photo_filename": photo_filename,
+                "photo_mime": photo_mime,
+            },
+            name="remote-notify-send",
             daemon=True,
         ).start()
 
-    def _push_sync(self, text: str, force: bool = False) -> tuple[bool, str]:
-        key = str(self.config.get("pushdeer_key", "") or "").strip()
-        enabled = bool(self.config.get("pushdeer_enabled", False))
-        if not key:
-            msg = "PushDeer Key 为空，跳过推送"
-            self.log.warn("Captcha", msg)
-            return False, msg
-        if not force and not enabled:
-            self.log.debug("Captcha", "PushDeer 开关未开启，跳过推送")
-            return False, "开关未开启"
-
-        url = (
-            "https://api2.pushdeer.com/message/push?"
-            f"pushkey={urllib.parse.quote(key)}&text={urllib.parse.quote(text)}"
+    def _push_sync(
+        self,
+        text: str,
+        force: bool = False,
+        *,
+        channels: Iterable[str] | None = None,
+        photo: bytes | None = None,
+        photo_filename: str = "captcha.jpg",
+        photo_mime: str = "image/jpeg",
+    ) -> tuple[bool, str]:
+        return self.notifier.send_sync(
+            text,
+            force=force,
+            channels=channels,
+            photo=photo,
+            photo_filename=photo_filename,
+            photo_mime=photo_mime,
         )
-        try:
-            with urllib.request.urlopen(url, timeout=8) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(raw)
-            if isinstance(data, dict) and data.get("code") == 0:
-                self.log.info("Captcha", f"PushDeer 推送成功: {text}")
-                return True, "推送成功"
-            msg = f"PushDeer 返回异常: {raw[:160]}"
-            self.log.warn("Captcha", msg)
-            return False, msg
-        except Exception as exc:  # noqa: BLE001
-            msg = f"PushDeer 推送失败: {exc}"
-            self.log.error("Captcha", msg)
-            return False, msg
 
     def test_push(self, callback: Callable[[bool, str], None] | None = None) -> None:
+        """测试 PushDeer 通道连通性。"""
         def worker() -> None:
             ts = time.strftime("%H:%M:%S")
-            ok, msg = self._push_sync(f"[Hitosi-CDP]测试通知成功！时间：{ts}", force=True)
+            ok, msg = self.notifier.send_pushdeer_sync(f"[Hitosi-CDP]测试通知成功！时间：{ts}", force=True)
             if callback is not None:
                 callback(ok, msg)
 
         threading.Thread(target=worker, name="pushdeer-test", daemon=True).start()
+
+    def test_telegram(
+        self,
+        callback: Callable[[bool, str], None] | None = None,
+        *,
+        with_screenshot: bool = False,
+    ) -> None:
+        """测试 Telegram 通道连通性（可选附带当前页面截屏以验证 sendPhoto 链路）。"""
+        def worker() -> None:
+            ts = time.strftime("%H:%M:%S")
+            photo: bytes | None = None
+            filename = "captcha.jpg"
+            mime = "image/jpeg"
+            if with_screenshot and self._screenshot_fn is not None:
+                photo, filename, mime = self._capture_screenshot_safe()
+            suffix = "（含当前页面截图）" if photo else ""
+            ok, msg = self.notifier.send_telegram_sync(
+                f"[Hitosi-CDP] Telegram 测试通知成功{suffix}！时间：{ts}",
+                force=True,
+                photo=photo,
+                photo_filename=filename,
+                photo_mime=mime,
+            )
+            if callback is not None:
+                callback(ok, msg)
+
+        threading.Thread(target=worker, name="telegram-test", daemon=True).start()

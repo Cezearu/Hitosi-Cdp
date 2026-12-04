@@ -578,7 +578,17 @@ class ArtifactEnhanceModule:
                 self.log.debug("Artifact", f"Windows 通知发送异常: {exc}")
         if bool(self.config.get("artifact_notify_pushdeer", False)):
             ts = time.strftime("%H:%M:%S")
-            self.captcha.push_async(f"[Hitosi-圣遗物] {title}：{message} ({ts})", force=True)
+            channels: list[str] = []
+            if str(self.config.get("pushdeer_key", "") or "").strip():
+                channels.append("pushdeer")
+            if bool(self.config.get("tg_enabled", False)) and self.captcha.notifier.telegram_status_summary()[0]:
+                channels.append("telegram")
+            if channels:
+                self.captcha.push_async(
+                    f"[Hitosi-圣遗物] {title}：{message} ({ts})",
+                    force=True,
+                    channels=tuple(channels),
+                )
 
     def _rand_delay_s(self) -> float:
         lo = max(150, int(self.config.get("artifact_action_delay_min", 350)))

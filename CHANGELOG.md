@@ -2,6 +2,19 @@
 
 本项目采用 [Semantic Versioning](https://semver.org/lang/zh-CN/)（`vMAJOR.MINOR.PATCH`）。
 
+## [1.0.0] - 2026-12-04
+
+### Added
+- **Telegram 单向通知接入（与 PushDeer 并存）**：新增纯标准库 `core/notifier.py`（凭据从本地 `secrets.toml` / `.json` 热读取、UI 绝不暴露明文 Token，支持可选代理、日志脱敏、`sendMessage` 及 `multipart/form-data` `sendPhoto` 失败自动降级纯文本）；支持验证码告警附带当前页面 CDP 截图、出货通知独立 Telegram 开关、圣遗物远程推送以及全局设定一键「测试 Telegram」。
+- **曜石纯黑现代 UI 全面重构（零第三方依赖）**：
+  - 全面切换为曜石纯黑多层级碳灰表面（`#050608` / `#090a0d` / `#111318` + `1px` 边框）与贴合纹章主色的薄荷青点缀色（`#4ec7a5`）；
+  - 通过 Win32 `DwmSetWindowAttribute` 启用 Win10/11 原生深黑标题栏与深色窗口边框；
+  - 新增圆角拟态按钮 `ModernButton`、现代药丸滑动拨动开关 `ToggleButton`、聚焦高亮边框输入框，以及统一深色 `ttk.Combobox`（含下拉列表）与极简深色滚动条；
+  - 侧边栏升级为横向「图标 + 标题」现代布局并展示顶部品牌纹章，悬浮条与肝度统计月历同步重构。
+- **专属多尺寸图标与零黑框启动体系**：
+  - 生成含 8 档清晰度（`16~256px`）的微圆角纹章图标 `assets/app.ico`、`assets/app_icon.png` 与 `assets/app_brand.png`，托盘按当前系统 DPI 自适应加载原生尺寸，主窗设置独立 `AppUserModelID` 确保任务栏显示专属图标；
+  - 新增零黑框静默启动入口 `HitosiCDP.pyw`、快捷方式生成工具 `create_shortcut.cmd` / `tools/create_shortcut.ps1` 以及 Windows 单实例互斥与托盘窗口自动唤醒。
+
 ## [0.9.0] - 2026-12-04
 
 ### Added
