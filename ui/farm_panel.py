@@ -1,0 +1,906 @@
+"""肝度统计与统一出货通知面板（FarmPanel）。
+
+特性：
+  - 仿 HitosiScript 月历视图（北京时间 UTC+8）：每格直接展示当日 AP / BP，点击日期查看当日 Boss 击杀与掉落；
+  - 零闪烁静态增量更新：收菜结算时仅原地刷新数字与追加新增条目，绝不整页重绘、绝不跳动滚动条；
+  - 掉落物仅在手动点击右上角「排序」按钮时重新排序，平时保持静态位置；
+  - Boss 击杀次数仅展示 Boss 头像（56×56），悬停弹出对话气泡显示名称与等级；
+  - 掉落物图标放大 1.5 倍（66×66），悬停气泡仅显示干净物品名与数量（不展示 key/img 等技术参数），点击切换「出货通知」；
+  - 100% 兼容导入/导出旧版 HitosiScript 的 JSON 备份。
+"""
+
+from __future__ import annotations
+
+import calendar
+import json
+import tkinter as tk
+from datetime import datetime, timezone
+from pathlib import Path
+from tkinter import filedialog, messagebox
+from typing import Any, Callable
+
+from core.config import ConfigStore
+from core.image_cache import ImageCache
+from modules.farm_stats import FARM_TZ, FarmStatsModule, get_farm_date, parse_watch_input
+from ui.theme import COLORS, FONT_MONO, FONT_UI, HoverBubble, ScrollableFrame, ToggleButton
+
+__all__ = ["FarmPanel"]
+
+_BOSS_ICON_SIZE = (56, 56)
+_ITEM_ICON_SIZE = (66, 66)
+_QUEST_COLS = 7
+_REWARD_COLS = 6
+
+
+class FarmPanel(tk.Frame):
+    PERIODS = [
+        ("date", "按日"),
+        ("week", "本周"),
+        ("month", "本月"),
+        ("last7", "近7日"),
+        ("all", "全部"),
+    ]
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        farm: FarmStatsModule,
+        cache: ImageCache,
+        config: ConfigStore,
+        *,
+        scale: float = 1.0,
+        on_test_notify: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(
+            parent,
+            bg=COLORS["bg"],
+            padx=max(1, int(round(14 * scale))),
+            pady=max(1, int(round(10 * scale))),
+        )
+        self.farm = farm
+        self.cache = cache
+        self.config = config
+        self._scale = max(1.0, scale)
+        self._on_test_notify = on_test_notify
+
+        tz_now = datetime.now(timezone.utc).astimezone(FARM_TZ)
+        self._cal_year = tz_now.year
+        self._cal_month = tz_now.month
+        self._selected_date = tz_now.strftime("%Y-%m-%d")
+        self._period = "date"  # 默认选中今日按日视图，点月历任意天即时切换
+        self._reward_sort_mode = "acquire"  # 点击排序按钮时切换 acquire <-> count
+
+        self._watch_url_var = tk.StringVar(value="")
+        self._watch_name_var = tk.StringVar(value="")
+
+        self._photo_refs: dict[str, tk.PhotoImage] = {}
+        self._period_btns: dict[str, tk.Label] = {}
+        self._cal_rendered_ym: tuple[int, int] | None = None
+        self._cal_cells: dict[str, dict[str, Any]] = {}
+
+        # 静态增量更新缓存（按当前筛选上下文 key 维护，不销毁重画）
+        self._active_scope_key: tuple | None = None
+        self._last_data_version: int = -1
+        self._last_watch_sig: tuple | None = None
+        self._last_notify_sig: tuple[bool, bool] | None = None
+
+        self._quest_order: list[str] = []
+        self._quest_cells: dict[str, dict[str, Any]] = {}
+        self._quest_empty_lbl: tk.Label | None = None
+
+        self._reward_order: list[str] = []
+        self._reward_cells: dict[str, dict[str, Any]] = {}
+        self._reward_empty_lbl: tk.Label | None = None
+
+        self._bubble = HoverBubble(self.winfo_toplevel())
+        self._destroyed = False
+
+        self._build_ui()
+        self.bind("<Destroy>", self._on_destroy)
+        self.refresh(force=True)
+
+    def _on_destroy(self, event=None) -> None:
+        if event is None or event.widget == self:
+            self._destroyed = True
+            self._bubble.destroy()
+
+    def _s(self, px: int) -> int:
+        return max(1, int(round(px * self._scale)))
+
+    def _mk_btn(self, parent: tk.Misc, text: str, bg: str, cmd) -> tk.Button:
+        return tk.Button(
+            parent, text=text, bg=bg, fg="#ffffff",
+            activebackground=bg, activeforeground="#ffffff",
+            font=(FONT_UI, 8, "bold"), relief="flat",
+            padx=self._s(9), pady=self._s(4), cursor="hand2", command=cmd,
+        )
+
+    # ==========================================================================
+    # 布局构建（一次性创建静态骨架）
+    # ==========================================================================
+
+    def _build_ui(self) -> None:
+        # ---- 顶部工具栏：周期切换 + 备份导入导出 ----
+        top = tk.Frame(self, bg=COLORS["bg"])
+        top.pack(fill="x", pady=(0, self._s(8)))
+
+        for key, label in self.PERIODS:
+            btn = tk.Label(
+                top, text=label, bg=COLORS["card"], fg=COLORS["muted"],
+                font=(FONT_UI, 9, "bold"), padx=self._s(9), pady=self._s(4), cursor="hand2",
+            )
+            btn.pack(side="left", padx=(0, self._s(4)))
+            btn.bind("<Button-1>", lambda _e, k=key: self._set_period(k))
+            self._period_btns[key] = btn
+
+        self._mk_btn(top, "导出 JSON", "#37474f", self._export_json).pack(side="right")
+        self._mk_btn(top, "导入备份", COLORS["blue"], self._import_json).pack(side="right", padx=(0, self._s(6)))
+
+        # ---- 可滚动主体（全局滚轮直驱，无需点击） ----
+        self.sf = ScrollableFrame(self, bg=COLORS["bg"])
+        self.sf.pack(fill="both", expand=True)
+        body = self.sf.inner
+
+        # 1. 月历卡片（仿原版 HitosiScript，展示每日 AP / BP，点击日期查看当日详情）
+        cal_card = tk.Frame(body, bg=COLORS["card"], padx=self._s(10), pady=self._s(8))
+        cal_card.pack(fill="x", pady=(0, self._s(8)))
+
+        cal_hdr = tk.Frame(cal_card, bg=COLORS["card"])
+        cal_hdr.pack(fill="x", pady=(0, self._s(6)))
+
+        prev_btn = tk.Label(
+            cal_hdr, text="◀", bg="#26334d", fg="#d6e4ff",
+            font=(FONT_UI, 9, "bold"), padx=self._s(8), pady=self._s(2), cursor="hand2",
+        )
+        prev_btn.pack(side="left")
+        prev_btn.bind("<Button-1>", lambda _e: self._shift_month(-1))
+
+        self.cal_title_lbl = tk.Label(
+            cal_hdr, text="", bg=COLORS["card"], fg=COLORS["fg"],
+            font=(FONT_UI, 10, "bold"), padx=self._s(12),
+        )
+        self.cal_title_lbl.pack(side="left")
+
+        next_btn = tk.Label(
+            cal_hdr, text="▶", bg="#26334d", fg="#d6e4ff",
+            font=(FONT_UI, 9, "bold"), padx=self._s(8), pady=self._s(2), cursor="hand2",
+        )
+        next_btn.pack(side="left")
+        next_btn.bind("<Button-1>", lambda _e: self._shift_month(1))
+
+        today_btn = tk.Label(
+            cal_hdr, text="回到今日", bg="#1b3b2b", fg="#81c784",
+            font=(FONT_UI, 8, "bold"), padx=self._s(8), pady=self._s(2), cursor="hand2",
+        )
+        today_btn.pack(side="left", padx=(self._s(10), 0))
+        today_btn.bind("<Button-1>", lambda _e: self._jump_today())
+
+        self.period_hint_lbl = tk.Label(
+            cal_hdr, text="", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="e",
+        )
+        self.period_hint_lbl.pack(side="right")
+
+        self.cal_grid = tk.Frame(cal_card, bg=COLORS["card"])
+        self.cal_grid.pack(fill="x")
+        for col in range(7):
+            self.cal_grid.columnconfigure(col, weight=1, uniform="cal")
+
+        # 2. 四项概览 KPI 卡
+        kpi_row = tk.Frame(body, bg=COLORS["bg"])
+        kpi_row.pack(fill="x", pady=(0, self._s(8)))
+        self._kpi_labels: dict[str, tk.Label] = {}
+        kpi_defs = [
+            ("ap", "AP 消耗", COLORS["blue"]),
+            ("aap", "AAP 消耗", "#26a69a"),
+            ("bp", "BP 消耗（豆子）", COLORS["orange"]),
+            ("kills", "Boss 总击杀", COLORS["green"]),
+        ]
+        for idx, (k, title, color) in enumerate(kpi_defs):
+            box = tk.Frame(kpi_row, bg=COLORS["card"], padx=self._s(10), pady=self._s(7))
+            box.pack(side="left", fill="x", expand=True, padx=(0 if idx == 0 else self._s(6), 0))
+            tk.Label(box, text=title, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(anchor="w")
+            val_lbl = tk.Label(box, text="0", bg=COLORS["card"], fg=color, font=(FONT_MONO, 14, "bold"))
+            val_lbl.pack(anchor="w")
+            self._kpi_labels[k] = val_lbl
+
+        # 3. Boss 击杀次数卡片（仅显示头像，悬停气泡显示名称和等级）
+        q_card = tk.Frame(body, bg=COLORS["card"], padx=self._s(12), pady=self._s(9))
+        q_card.pack(fill="x", pady=(0, self._s(8)))
+        q_hdr = tk.Frame(q_card, bg=COLORS["card"])
+        q_hdr.pack(fill="x", pady=(0, self._s(6)))
+        tk.Label(q_hdr, text="Boss 击杀次数", bg=COLORS["card"], fg=COLORS["fg"],
+                 font=(FONT_UI, 10, "bold")).pack(side="left")
+        tk.Label(q_hdr, text="悬停头像查看 Boss 名称与等级", bg=COLORS["card"], fg=COLORS["muted"],
+                 font=(FONT_UI, 8)).pack(side="right")
+
+        self.quests_frame = tk.Frame(q_card, bg=COLORS["card"])
+        self.quests_frame.pack(fill="x")
+
+        # 4. 掉落物统计卡片（1.5x 图标、静态不自动重排、点右上角排序按钮才排序）
+        r_card = tk.Frame(body, bg=COLORS["card"], padx=self._s(12), pady=self._s(9))
+        r_card.pack(fill="x", pady=(0, self._s(8)))
+        r_hdr = tk.Frame(r_card, bg=COLORS["card"])
+        r_hdr.pack(fill="x", pady=(0, self._s(6)))
+        tk.Label(r_hdr, text="掉落物统计（点击图标切换「出货通知」）", bg=COLORS["card"], fg=COLORS["fg"],
+                 font=(FONT_UI, 10, "bold")).pack(side="left")
+        self.sort_btn = tk.Label(
+            r_hdr, text="按数量排序 ⇅", bg="#26334d", fg="#d6e4ff",
+            font=(FONT_UI, 8, "bold"), padx=self._s(9), pady=self._s(3), cursor="hand2",
+        )
+        self.sort_btn.pack(side="right")
+        self.sort_btn.bind("<Button-1>", lambda _e: self._apply_manual_sort())
+
+        self.rewards_frame = tk.Frame(r_card, bg=COLORS["card"])
+        self.rewards_frame.pack(fill="x")
+
+        # 5. 统一「出货通知」配置卡片（折叠在底部更紧凑，不挤占月历与掉落视野）
+        wn_card = tk.Frame(body, bg=COLORS["card"], padx=self._s(12), pady=self._s(9))
+        wn_card.pack(fill="x", pady=(0, self._s(6)))
+
+        wn_hdr = tk.Frame(wn_card, bg=COLORS["card"])
+        wn_hdr.pack(fill="x", pady=(0, self._s(6)))
+        tk.Label(wn_hdr, text="出货通知（主战 + 后台收菜统一去重提醒）", bg=COLORS["card"], fg=COLORS["fg"],
+                 font=(FONT_UI, 10, "bold")).pack(side="left")
+        self._mk_btn(wn_hdr, "测试通知", "#37474f", self._test_notify).pack(side="right")
+
+        wn_sw = tk.Frame(wn_card, bg=COLORS["card"])
+        wn_sw.pack(fill="x", pady=(0, self._s(6)))
+        tk.Label(wn_sw, text="Windows 系统通知：", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
+        self.win_notify_toggle = ToggleButton(
+            wn_sw,
+            value=bool(self.config.get("drop_notify_win_enabled", True)),
+            on_toggle=lambda v: self.config.set("drop_notify_win_enabled", v),
+            width=4,
+            font=(FONT_UI, 8, "bold"),
+        )
+        self.win_notify_toggle.pack(side="left", padx=(self._s(4), self._s(16)))
+
+        tk.Label(wn_sw, text="PushDeer 手机推送：", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
+        self.pd_notify_toggle = ToggleButton(
+            wn_sw,
+            value=bool(self.config.get("drop_notify_pushdeer_enabled", False)),
+            on_toggle=lambda v: self.config.set("drop_notify_pushdeer_enabled", v),
+            width=4,
+            font=(FONT_UI, 8, "bold"),
+        )
+        self.pd_notify_toggle.pack(side="left", padx=(self._s(4), 0))
+
+        wn_add = tk.Frame(wn_card, bg=COLORS["card"])
+        wn_add.pack(fill="x", pady=(0, self._s(5)))
+        tk.Label(wn_add, text="图片链接：", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
+        ent_url = tk.Entry(
+            wn_add, textvariable=self._watch_url_var, width=28,
+            bg=COLORS["input_bg"], fg=COLORS["fg"], insertbackground=COLORS["fg"],
+            relief="flat", font=(FONT_MONO, 8),
+        )
+        ent_url.pack(side="left", padx=(self._s(4), self._s(6)), ipady=self._s(2))
+        tk.Label(wn_add, text="备注名：", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
+        ent_nm = tk.Entry(
+            wn_add, textvariable=self._watch_name_var, width=10,
+            bg=COLORS["input_bg"], fg=COLORS["fg"], insertbackground=COLORS["fg"],
+            relief="flat", font=(FONT_UI, 8),
+        )
+        ent_nm.pack(side="left", padx=(self._s(4), self._s(6)), ipady=self._s(2))
+        self._mk_btn(wn_add, "加入监控", COLORS["green"], self._add_watch_from_input).pack(side="left")
+        ent_url.bind("<Return>", lambda _e: self._add_watch_from_input())
+        ent_nm.bind("<Return>", lambda _e: self._add_watch_from_input())
+
+        self.watch_hint_lbl = tk.Label(
+            wn_card, text="可点击上方掉落图标一键加入/移出，或粘贴浏览器右键复制的 GBF 物品图片地址。",
+            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w",
+        )
+        self.watch_hint_lbl.pack(fill="x", pady=(0, self._s(4)))
+
+        self.watch_strip = tk.Frame(wn_card, bg=COLORS["card"])
+        self.watch_strip.pack(fill="x")
+
+    # ==========================================================================
+    # 月历构建（仅在切换月份时重建框架，平时仅原地更新 AP / BP 文本，零闪烁）
+    # ==========================================================================
+
+    def _build_calendar_month(self, year: int, month: int) -> None:
+        self._cal_rendered_ym = (year, month)
+        self._cal_cells.clear()
+        for w in self.cal_grid.winfo_children():
+            w.destroy()
+
+        self.cal_title_lbl.configure(text=f"{year}年 {month}月")
+        headers = ["日", "一", "二", "三", "四", "五", "六"]
+        for c, htxt in enumerate(headers):
+            tk.Label(
+                self.cal_grid, text=htxt, bg=COLORS["card"], fg=COLORS["muted"],
+                font=(FONT_UI, 8, "bold"), pady=self._s(2),
+            ).grid(row=0, column=c, sticky="ew")
+
+        cal = calendar.Calendar(firstweekday=6)  # 周日打头，与原版 HitosiScript 一致
+        weeks = cal.monthdatescalendar(year, month)
+        for r_idx, week in enumerate(weeks, start=1):
+            for c_idx, day_dt in enumerate(week):
+                ds = day_dt.strftime("%Y-%m-%d")
+                is_other = day_dt.month != month
+                cell = tk.Frame(
+                    self.cal_grid, bg="#11192e", padx=self._s(4), pady=self._s(3),
+                    highlightthickness=1, highlightbackground="#1f2a44", cursor="hand2",
+                )
+                cell.grid(row=r_idx, column=c_idx, sticky="nsew", padx=1, pady=1)
+
+                num_lbl = tk.Label(
+                    cell, text=str(day_dt.day), bg="#11192e",
+                    fg="#556078" if is_other else COLORS["fg"],
+                    font=(FONT_MONO, 9, "bold"), anchor="w", cursor="hand2",
+                )
+                num_lbl.pack(fill="x")
+
+                ap_lbl = tk.Label(
+                    cell, text=" ", bg="#11192e", fg="#64b5f6",
+                    font=(FONT_MONO, 7), anchor="w", cursor="hand2",
+                )
+                ap_lbl.pack(fill="x")
+
+                bp_lbl = tk.Label(
+                    cell, text=" ", bg="#11192e", fg="#ffb74d",
+                    font=(FONT_MONO, 7), anchor="w", cursor="hand2",
+                )
+                bp_lbl.pack(fill="x")
+
+                for w in (cell, num_lbl, ap_lbl, bp_lbl):
+                    w.bind("<Button-1>", lambda _e, d=ds, oth=is_other: self._on_click_date(d, oth))
+
+                self._cal_cells[ds] = {
+                    "frame": cell,
+                    "num": num_lbl,
+                    "ap": ap_lbl,
+                    "bp": bp_lbl,
+                    "other": is_other,
+                }
+
+    def _update_calendar_cells_inplace(self, today_str: str) -> None:
+        if self._cal_rendered_ym != (self._cal_year, self._cal_month):
+            self._build_calendar_month(self._cal_year, self._cal_month)
+
+        summary = self.farm.get_month_summary(self._cal_year, self._cal_month)
+        # 相邻月灰格也允许展示简要数据（若跨月）
+        prev_y, prev_m = (self._cal_year - 1, 12) if self._cal_month == 1 else (self._cal_year, self._cal_month - 1)
+        next_y, next_m = (self._cal_year + 1, 1) if self._cal_month == 12 else (self._cal_year, self._cal_month + 1)
+        summary.update(self.farm.get_month_summary(prev_y, prev_m))
+        summary.update(self.farm.get_month_summary(next_y, next_m))
+
+        for ds, ref in self._cal_cells.items():
+            info = summary.get(ds)
+            is_other = ref["other"]
+            is_sel = (ds == self._selected_date and self._period == "date")
+            is_today = (ds == today_str)
+
+            if is_sel:
+                bg = "#1b3e6e"
+                bd = "#42a5f5"
+            elif info:
+                bg = "#15233d" if not is_other else "#101829"
+                bd = "#ffeb3b" if is_today else "#294066"
+            else:
+                bg = "#11192e" if not is_other else "#0d1323"
+                bd = "#ffeb3b" if is_today else "#1d263d"
+
+            ref["frame"].configure(bg=bg, highlightbackground=bd)
+            ref["num"].configure(
+                bg=bg,
+                fg="#ffeb3b" if is_today else ("#556078" if is_other else ("#ffffff" if is_sel else COLORS["fg"])),
+            )
+            if info:
+                ap_v = info.get("ap", 0)
+                bp_v = info.get("bp", 0)
+                ref["ap"].configure(bg=bg, text=f"AP {ap_v}" if ap_v else " ")
+                ref["bp"].configure(bg=bg, text=f"BP {bp_v}" if bp_v else " ")
+            else:
+                ref["ap"].configure(bg=bg, text=" ")
+                ref["bp"].configure(bg=bg, text=" ")
+
+    # ==========================================================================
+    # 用户交互
+    # ==========================================================================
+
+    def _shift_month(self, delta: int) -> None:
+        m = self._cal_month + delta
+        y = self._cal_year
+        if m < 1:
+            m = 12
+            y -= 1
+        elif m > 12:
+            m = 1
+            y += 1
+        self._cal_year, self._cal_month = y, m
+        self._selected_date = f"{y:04d}-{m:02d}-01"
+        self.refresh(force=True)
+
+    def _jump_today(self) -> None:
+        today = get_farm_date()
+        self._cal_year = int(today[:4])
+        self._cal_month = int(today[5:7])
+        self._selected_date = today
+        self._period = "date"
+        self.refresh(force=True)
+
+    def _on_click_date(self, date_str: str, is_other_month: bool) -> None:
+        self._selected_date = date_str
+        self._period = "date"
+        if is_other_month:
+            self._cal_year = int(date_str[:4])
+            self._cal_month = int(date_str[5:7])
+        self.refresh(force=True)
+
+    def _set_period(self, key: str) -> None:
+        self._period = key
+        self.refresh(force=True)
+
+    def _apply_manual_sort(self) -> None:
+        """仅在手动点击「排序」按钮时才对当前掉落物执行一次重排。"""
+        self._reward_sort_mode = "count" if self._reward_sort_mode == "acquire" else "acquire"
+        self.sort_btn.configure(
+            text="按获得顺序 ⇅" if self._reward_sort_mode == "count" else "按数量排序 ⇅"
+        )
+        agg = self.farm.aggregate(
+            self._period,
+            target_date=self._selected_date,
+            reward_sort=self._reward_sort_mode,
+        )
+        self._rebuild_rewards_grid(agg["rewards"])
+
+    def _test_notify(self) -> None:
+        if self._on_test_notify is not None:
+            self._on_test_notify()
+
+    def _add_watch_from_input(self) -> None:
+        raw = self._watch_url_var.get().strip()
+        nm = self._watch_name_var.get().strip()
+        parsed = parse_watch_input(raw, name=nm)
+        if not parsed:
+            self.watch_hint_lbl.configure(text="请输入有效的 GBF 物品图片链接或物品 ID", fg="#ff8a80")
+            return
+        ok, msg = self.farm.add_watch_item(key=parsed["key"], img_id=parsed["imgId"], name=parsed["name"])
+        self.watch_hint_lbl.configure(text=msg, fg="#81c784" if ok else COLORS["yellow"])
+        if ok:
+            self._watch_url_var.set("")
+            self._watch_name_var.set("")
+            self.refresh(force=True)
+
+    def _on_toggle_watch_item(self, item: dict[str, Any]) -> None:
+        added = self.farm.toggle_watch_item(
+            key=str(item.get("key", "")),
+            img_id=str(item.get("imgId", "")),
+            name=str(item.get("name", "")),
+        )
+        label = item.get("name") or "该物品"
+        self.watch_hint_lbl.configure(
+            text=f"{'★ 已加入出货通知' if added else '已移出出货通知'}：{label}",
+            fg="#81c784" if added else COLORS["muted"],
+        )
+        self._sync_watch_visuals_inplace()
+
+    def _export_json(self) -> None:
+        data = self.farm.export_backup_json()
+        default_name = f"hitosi_farm_backup_{data['farmToday'].get('date', 'today')}.json"
+        path = filedialog.asksaveasfilename(
+            title="导出肝度统计 JSON 备份",
+            defaultextension=".json",
+            initialfile=default_name,
+            filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            messagebox.showinfo("导出成功", f"已导出兼容 HitosiScript 的肝度备份：\n{path}")
+        except OSError as exc:
+            messagebox.showerror("导出失败", str(exc))
+
+    def _import_json(self) -> None:
+        path = filedialog.askopenfilename(
+            title="导入肝度统计 JSON 备份（兼容旧版 HitosiScript）",
+            filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("导入失败", f"读取文件失败：{exc}")
+            return
+        ok, msg = self.farm.import_backup_json(raw)
+        if ok:
+            self.refresh(force=True)
+            messagebox.showinfo("导入成功", msg)
+        else:
+            messagebox.showwarning("导入失败", msg)
+
+    # ==========================================================================
+    # 图片原地异步回填（单格更新，绝不触发整页重绘）
+    # ==========================================================================
+
+    def _load_photo(self, path: Path | None) -> tk.PhotoImage | None:
+        if path is None or not path.exists():
+            return None
+        key = str(path)
+        cached = self._photo_refs.get(key)
+        if cached is not None:
+            return cached
+        try:
+            img = tk.PhotoImage(file=key)
+            self._photo_refs[key] = img
+            return img
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _bind_image_callback(self, target_lbl: tk.Label, img_path: Path) -> None:
+        def _apply() -> None:
+            if self._destroyed:
+                return
+            try:
+                if not target_lbl.winfo_exists():
+                    return
+                photo = self._load_photo(img_path)
+                if photo is not None:
+                    target_lbl.configure(image=photo, text="", width=0, height=0)
+            except tk.TclError:
+                pass
+
+        try:
+            self.after(0, _apply)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ==========================================================================
+    # 静态增量刷新主入口
+    # ==========================================================================
+
+    def refresh(self, *, force: bool = False) -> None:
+        if self._destroyed:
+            return
+
+        watch_items = self.farm.get_watch_items()
+        watch_sig = tuple((w["key"], w["imgId"], w["name"]) for w in watch_items)
+        win_on = bool(self.config.get("drop_notify_win_enabled", True))
+        pd_on = bool(self.config.get("drop_notify_pushdeer_enabled", False))
+        notify_sig = (win_on, pd_on)
+        scope_key = (self._period, self._selected_date, self._cal_year, self._cal_month)
+        ver = self.farm.data_version
+
+        if (
+            not force
+            and scope_key == self._active_scope_key
+            and ver == self._last_data_version
+            and watch_sig == self._last_watch_sig
+            and notify_sig == self._last_notify_sig
+        ):
+            return
+
+        scope_changed = (scope_key != self._active_scope_key)
+        watch_changed = (watch_sig != self._last_watch_sig)
+        self._active_scope_key = scope_key
+        self._last_data_version = ver
+        self._last_watch_sig = watch_sig
+        self._last_notify_sig = notify_sig
+
+        # 周期按钮高亮
+        for k, btn in self._period_btns.items():
+            active = k == self._period
+            btn.configure(bg=COLORS["blue"] if active else COLORS["card"], fg="#ffffff" if active else COLORS["muted"])
+
+        self.win_notify_toggle.set_value(win_on)
+        self.pd_notify_toggle.set_value(pd_on)
+
+        # 聚合统计（不触发自动重排：reward_sort='acquire' 保持稳定顺序，仅手动点排序按钮时重排）
+        agg = self.farm.aggregate(
+            self._period,
+            target_date=self._selected_date,
+            reward_sort="acquire",
+        )
+
+        # 1. 月历原地更新（切换月份才建骨架）
+        self._update_calendar_cells_inplace(agg["today"])
+
+        # 2. KPI 原地更新
+        self._kpi_labels["ap"].configure(text=f"{agg['ap']:,}")
+        self._kpi_labels["aap"].configure(text=f"{agg['aap']:,}")
+        self._kpi_labels["bp"].configure(text=f"{agg['bp']:,}")
+        self._kpi_labels["kills"].configure(text=f"{agg['total_kills']:,}")
+        self.period_hint_lbl.configure(
+            text=f"UTC+8  {agg['range_label']}  ·  掉落 {len(agg['rewards'])} 种"
+        )
+
+        # 3. Boss 击杀 & 掉落物：仅切换日期/周期时重建，实时新增数据严格走增量原地更新（零闪烁）
+        if scope_changed or force:
+            self._rebuild_quests_grid(agg["quests"])
+            self._rebuild_rewards_grid(agg["rewards"])
+        else:
+            self._update_quests_incremental(agg["quests"])
+            self._update_rewards_incremental(agg["rewards"])
+
+        # 4. 监控条仅监控列表变化或 force 时更新
+        if watch_changed or force:
+            self._render_watch_strip(watch_items)
+            if not scope_changed and not force:
+                self._sync_watch_visuals_inplace()
+
+    # ==========================================================================
+    # Boss 击杀次数（仅头像 + 悬停对话气泡，静态增量）
+    # ==========================================================================
+
+    def _make_boss_bubble_text(self, q: dict[str, Any]) -> str:
+        name = str(q.get("bossName") or "").strip() or f"副本 #{q.get('questId', '')}"
+        cnt = int(q.get("count", 0) or 0)
+        return f"{name}\n击杀 ×{cnt}"
+
+    def _rebuild_quests_grid(self, quests: list[dict[str, Any]]) -> None:
+        self._bubble.hide()
+        for w in self.quests_frame.winfo_children():
+            w.destroy()
+        self._quest_cells.clear()
+        self._quest_order.clear()
+        self._quest_empty_lbl = None
+
+        if not quests:
+            self._quest_empty_lbl = tk.Label(
+                self.quests_frame, text="暂无 Boss 击杀记录",
+                bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9), pady=self._s(6),
+            )
+            self._quest_empty_lbl.pack(fill="x")
+            return
+
+        for q in quests:
+            self._append_quest_cell(q)
+
+    def _append_quest_cell(self, q: dict[str, Any]) -> None:
+        if self._quest_empty_lbl is not None:
+            self._quest_empty_lbl.destroy()
+            self._quest_empty_lbl = None
+
+        qid = str(q.get("questId", ""))
+        idx = len(self._quest_order)
+        r, c = divmod(idx, _QUEST_COLS)
+        self._quest_order.append(qid)
+
+        cell = tk.Frame(
+            self.quests_frame, bg="#11192e", padx=self._s(5), pady=self._s(5),
+            highlightthickness=1, highlightbackground="#223152",
+        )
+        cell.grid(row=r, column=c, padx=self._s(3), pady=self._s(3), sticky="n")
+
+        icon_lbl = tk.Label(cell, bg="#11192e")
+        img_id = str(q.get("bossImgId", "") or "")
+        img_path = (
+            self.cache.get_boss_png(
+                img_id,
+                size=_BOSS_ICON_SIZE,
+                on_ready=lambda p, lbl=icon_lbl: self._bind_image_callback(lbl, p),
+            )
+            if img_id
+            else None
+        )
+        photo = self._load_photo(img_path)
+        if photo is not None:
+            icon_lbl.configure(image=photo)
+        else:
+            icon_lbl.configure(text="BOSS", bg="#1d2945", fg=COLORS["muted"], font=(FONT_MONO, 8), width=7, height=3)
+        icon_lbl.pack()
+
+        cnt_lbl = tk.Label(
+            cell, text=f"×{q.get('count', 0)}", bg="#11192e", fg=COLORS["yellow"],
+            font=(FONT_MONO, 9, "bold"),
+        )
+        cnt_lbl.pack(pady=(self._s(2), 0))
+
+        rec = {"frame": cell, "icon": icon_lbl, "cnt": cnt_lbl, "data": dict(q)}
+        self._quest_cells[qid] = rec
+
+        for w in (cell, icon_lbl, cnt_lbl):
+            w.bind("<Enter>", lambda e, k=qid: self._show_boss_bubble(k, e))
+            w.bind("<Leave>", lambda _e, frm=cell: self._bubble.hide(frm))
+
+    def _show_boss_bubble(self, qid: str, event) -> None:
+        rec = self._quest_cells.get(qid)
+        if not rec:
+            return
+        self._bubble.show(
+            rec["frame"],
+            self._make_boss_bubble_text(rec["data"]),
+            x_root=rec["frame"].winfo_rootx() + rec["frame"].winfo_width() // 2,
+            y_root=rec["frame"].winfo_rooty(),
+        )
+
+    def _update_quests_incremental(self, quests: list[dict[str, Any]]) -> None:
+        for q in quests:
+            qid = str(q.get("questId", ""))
+            rec = self._quest_cells.get(qid)
+            if rec is not None:
+                old_cnt = int(rec["data"].get("count", 0) or 0)
+                new_cnt = int(q.get("count", 0) or 0)
+                rec["data"].update(q)
+                if new_cnt != old_cnt:
+                    rec["cnt"].configure(text=f"×{new_cnt}")
+            else:
+                self._append_quest_cell(q)
+
+    # ==========================================================================
+    # 掉落物统计（1.5x 大图标、零闪烁增量、仅点击排序按钮时才重排、气泡隐藏技术参数）
+    # ==========================================================================
+
+    def _make_reward_bubble_text(self, rw: dict[str, Any], watched: bool) -> str:
+        name = str(rw.get("name") or "").strip() or "未知掉落物"
+        cnt = int(rw.get("count", 0) or 0)
+        hint = "★ 已开启出货通知（点击取消）" if watched else "点击加入出货通知"
+        return f"{name}\n数量 ×{cnt}  ·  {hint}"
+
+    def _rebuild_rewards_grid(self, rewards: list[dict[str, Any]]) -> None:
+        self._bubble.hide()
+        for w in self.rewards_frame.winfo_children():
+            w.destroy()
+        self._reward_cells.clear()
+        self._reward_order.clear()
+        self._reward_empty_lbl = None
+
+        if not rewards:
+            self._reward_empty_lbl = tk.Label(
+                self.rewards_frame, text="暂无掉落记录",
+                bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9), pady=self._s(6),
+            )
+            self._reward_empty_lbl.pack(fill="x")
+            return
+
+        for rw in rewards:
+            self._append_reward_cell(rw)
+
+    def _append_reward_cell(self, rw: dict[str, Any]) -> None:
+        if self._reward_empty_lbl is not None:
+            self._reward_empty_lbl.destroy()
+            self._reward_empty_lbl = None
+
+        rk = str(rw.get("key", ""))
+        idx = len(self._reward_order)
+        r, c = divmod(idx, _REWARD_COLS)
+        self._reward_order.append(rk)
+
+        watched = self.farm.is_watched(key=rk, img_id=str(rw.get("imgId", "")))
+        bg = "#2a2414" if watched else "#11192e"
+        bd = "#f0cb4f" if watched else "#223152"
+
+        cell = tk.Frame(
+            self.rewards_frame, bg=bg, padx=self._s(6), pady=self._s(5),
+            highlightthickness=1, highlightbackground=bd, cursor="hand2",
+        )
+        cell.grid(row=r, column=c, padx=self._s(4), pady=self._s(4), sticky="n")
+
+        icon_lbl = tk.Label(cell, bg=bg, cursor="hand2")
+        img_id = str(rw.get("imgId", "") or "")
+        img_path = (
+            self.cache.get_item_png(
+                img_id,
+                size=_ITEM_ICON_SIZE,
+                on_ready=lambda p, lbl=icon_lbl: self._bind_image_callback(lbl, p),
+            )
+            if img_id
+            else None
+        )
+        photo = self._load_photo(img_path)
+        if photo is not None:
+            icon_lbl.configure(image=photo)
+        else:
+            icon_lbl.configure(text="ITEM", bg="#1d2945", fg=COLORS["muted"], font=(FONT_MONO, 8), width=8, height=3)
+        icon_lbl.pack()
+
+        prefix = "★" if watched else ""
+        cnt_lbl = tk.Label(
+            cell, text=f"{prefix}×{rw.get('count', 0)}", bg=bg,
+            fg="#ffe082" if watched else COLORS["fg"],
+            font=(FONT_MONO, 9, "bold"), cursor="hand2",
+        )
+        cnt_lbl.pack(pady=(self._s(3), 0))
+
+        rec = {"frame": cell, "icon": icon_lbl, "cnt": cnt_lbl, "data": dict(rw)}
+        self._reward_cells[rk] = rec
+
+        for w in (cell, icon_lbl, cnt_lbl):
+            w.bind("<Button-1>", lambda _e, k=rk: self._on_toggle_watch_by_key(k))
+            w.bind("<Button-3>", lambda _e, k=rk: self._on_toggle_watch_by_key(k))
+            w.bind("<Enter>", lambda e, k=rk: self._show_reward_bubble(k, e))
+            w.bind("<Leave>", lambda _e, frm=cell: self._bubble.hide(frm))
+
+    def _on_toggle_watch_by_key(self, rk: str) -> None:
+        rec = self._reward_cells.get(rk)
+        if rec:
+            self._on_toggle_watch_item(rec["data"])
+
+    def _show_reward_bubble(self, rk: str, event) -> None:
+        rec = self._reward_cells.get(rk)
+        if not rec:
+            return
+        d = rec["data"]
+        watched = self.farm.is_watched(key=str(d.get("key", "")), img_id=str(d.get("imgId", "")))
+        self._bubble.show(
+            rec["frame"],
+            self._make_reward_bubble_text(d, watched),
+            x_root=rec["frame"].winfo_rootx() + rec["frame"].winfo_width() // 2,
+            y_root=rec["frame"].winfo_rooty(),
+        )
+
+    def _update_rewards_incremental(self, rewards: list[dict[str, Any]]) -> None:
+        """原地更新数量，新物品只追加到末尾，绝不打乱顺序或闪烁。"""
+        for rw in rewards:
+            rk = str(rw.get("key", ""))
+            rec = self._reward_cells.get(rk)
+            if rec is not None:
+                old_cnt = int(rec["data"].get("count", 0) or 0)
+                new_cnt = int(rw.get("count", 0) or 0)
+                rec["data"].update(rw)
+                if new_cnt != old_cnt:
+                    watched = self.farm.is_watched(key=rk, img_id=str(rw.get("imgId", "")))
+                    prefix = "★" if watched else ""
+                    rec["cnt"].configure(text=f"{prefix}×{new_cnt}")
+            else:
+                self._append_reward_cell(rw)
+
+    def _sync_watch_visuals_inplace(self) -> None:
+        watch_items = self.farm.get_watch_items()
+        self._last_watch_sig = tuple((w["key"], w["imgId"], w["name"]) for w in watch_items)
+        for rk, rec in self._reward_cells.items():
+            d = rec["data"]
+            watched = self.farm.is_watched(key=rk, img_id=str(d.get("imgId", "")))
+            bg = "#2a2414" if watched else "#11192e"
+            bd = "#f0cb4f" if watched else "#223152"
+            prefix = "★" if watched else ""
+            rec["frame"].configure(bg=bg, highlightbackground=bd)
+            rec["icon"].configure(bg=bg)
+            rec["cnt"].configure(
+                bg=bg,
+                fg="#ffe082" if watched else COLORS["fg"],
+                text=f"{prefix}×{d.get('count', 0)}",
+            )
+        self._render_watch_strip(watch_items)
+
+    # ==========================================================================
+    # 当前监控物列表条
+    # ==========================================================================
+
+    def _render_watch_strip(self, watch_items: list[dict[str, str]]) -> None:
+        for w in self.watch_strip.winfo_children():
+            w.destroy()
+        if not watch_items:
+            tk.Label(self.watch_strip, text="当前未监控任何物品", bg=COLORS["card"], fg=COLORS["muted"],
+                     font=(FONT_UI, 8), anchor="w").pack(fill="x")
+            return
+
+        row = tk.Frame(self.watch_strip, bg=COLORS["card"])
+        row.pack(fill="x")
+        col = 0
+        for item in watch_items:
+            if col >= 4:
+                row = tk.Frame(self.watch_strip, bg=COLORS["card"])
+                row.pack(fill="x", pady=(self._s(4), 0))
+                col = 0
+            chip = tk.Frame(row, bg="#1b2e4b", padx=self._s(6), pady=self._s(3),
+                            highlightthickness=1, highlightbackground="#f0cb4f")
+            chip.pack(side="left", padx=(0, self._s(6)))
+
+            icon_lbl = tk.Label(chip, bg="#1b2e4b")
+            img_path = (
+                self.cache.get_item_png(
+                    item["imgId"],
+                    size=(26, 26),
+                    on_ready=lambda p, lbl=icon_lbl: self._bind_image_callback(lbl, p),
+                )
+                if item.get("imgId")
+                else None
+            )
+            photo = self._load_photo(img_path)
+            if photo is not None:
+                icon_lbl.configure(image=photo)
+                icon_lbl.pack(side="left", padx=(0, self._s(4)))
+
+            lbl_txt = (item.get("name") or "监控物品")[:16]
+            tk.Label(chip, text=f"★ {lbl_txt}", bg="#1b2e4b", fg="#ffe082", font=(FONT_UI, 8)).pack(side="left")
+            rm = tk.Label(chip, text=" ×", bg="#1b2e4b", fg=COLORS["red"], font=(FONT_UI, 9, "bold"), cursor="hand2")
+            rm.pack(side="left")
+            rm.bind(
+                "<Button-1>",
+                lambda _e, it=item: (self.farm.remove_watch_item(key=it["key"], img_id=it["imgId"]), self._sync_watch_visuals_inplace()),
+            )
+            col += 1

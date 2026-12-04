@@ -1,0 +1,535 @@
+"""零页面注入的 CDP Network 事件总线 — 白名单抓包并派发结构化 GBF 事件。
+
+彻底替代旧扩展 inject.js 对 XMLHttpRequest.prototype 的改写：
+  - 在 cdp-reader 线程里仅记录 requestId 元数据与入队（绝不阻塞或同步 call）；
+  - 独立 net-worker 线程调用 Network.getResponseBody 拉取 JSON；
+  - 向下游分发三类清晰事件：
+      1. battle_start  — /rest/(raid|multiraid)/start.json（Boss 名/头像/raid_id/quest_id）
+      2. battle_action — /rest/.../*.json 含 scenario（含 win、is_last_raid、攻击/技能/召唤分类）
+      3. api_json      — 白名单内全部结构化 API（含 quest_data / create_quest / bp / 掉落等）
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import queue
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
+from urllib.parse import urlparse
+
+from .cdp import CdpError
+from .logger import LogBus
+from .session import GbfSession
+
+__all__ = [
+    "BattleStartEvent",
+    "BattleActionEvent",
+    "ApiJsonEvent",
+    "NetworkBus",
+    "extract_abilities_from_raw",
+    "sum_contributions",
+]
+
+_GBF_HOSTS = ("granbluefantasy.jp", "mbga.jp")
+_START_RE = re.compile(r"/rest/(?:raid|multiraid)/start\.json")
+_RESULT_INDEX_RE = re.compile(r"^/result(?:multi)?/content/index/")
+
+# 白名单路径前缀/子串：只解析和拉取业务真正需要的 JSON，极低开销
+_WATCH_SUBSTRINGS = (
+    "/rest/",
+    "/quest/quest_data",
+    "/quest/create_quest",
+    "/quest/raid_deck_data_create",
+    "/result/",
+    "/resultmulti/",
+)
+
+
+@dataclass
+class BattleStartEvent:
+    url: str
+    raid_id: str
+    quest_id: str
+    boss_name: str
+    boss_img_id: str
+    raw: dict[str, Any]
+    turn: int = 1
+    contribution_delta: float = 0.0
+    ability_map: dict[str, dict[str, str]] = field(default_factory=dict)
+
+
+@dataclass
+class BattleActionEvent:
+    url: str
+    kind: str         # "attack" | "ability" | "summon" | "fc" | "other"
+    has_win: bool
+    is_last_raid: bool
+    scenario: list[dict[str, Any]]
+    raw: dict[str, Any]
+    request_data: str | None = None
+    raid_id: str = ""
+    ability_id: str = ""
+    ability_name: str = ""
+    summon_id: str = ""
+    is_quick_summon: bool = False
+    contribution_delta: float = 0.0
+    turn: int | None = None
+    sub_param: list[Any] = field(default_factory=list)
+    claimed: bool = False
+
+
+@dataclass
+class ApiJsonEvent:
+    url: str
+    path: str
+    request_data: str | None
+    response_data: dict[str, Any]
+
+
+def extract_abilities_from_raw(raw_ability: Any, group_gauge: Any = None) -> dict[str, dict[str, str]]:
+    """从 start.json / status.ability 及 group_gauge 提取 ability_id -> {icon_id, name} 映射表。"""
+    out: dict[str, dict[str, str]] = {}
+    if isinstance(raw_ability, dict):
+        for char_entry in raw_ability.values():
+            if not isinstance(char_entry, dict):
+                continue
+            ab_list = char_entry.get("list")
+            if not isinstance(ab_list, dict):
+                continue
+            for slot_items in ab_list.values():
+                if not isinstance(slot_items, list) or not slot_items:
+                    continue
+                item = slot_items[0]
+                if not isinstance(item, dict):
+                    continue
+                aid = str(item.get("ability-id") or item.get("ability_id") or "").strip()
+                if not aid:
+                    continue
+                cls_str = str(item.get("class") or "")
+                m = re.search(r"ico-ability([^\s]+)", cls_str)
+                icon_id = m.group(1) if m else ""
+                name = str(
+                    item.get("ability-name")
+                    or item.get("ability_name")
+                    or item.get("name")
+                    or ""
+                ).strip()
+                out[aid] = {"icon_id": icon_id, "name": name}
+    if isinstance(group_gauge, dict):
+        for a in group_gauge.get("ability_list") or []:
+            if not isinstance(a, dict):
+                continue
+            aid = str(a.get("ability_id") or "").strip()
+            if aid:
+                out[aid] = {
+                    "icon_id": str(a.get("image") or ""),
+                    "name": str(a.get("name") or "").strip(),
+                }
+    return out
+
+
+def sum_contributions(scenario: Any) -> float:
+    """累加 scenario 中所有 cmd == 'contribution' 的 amount。"""
+    total = 0.0
+    if not isinstance(scenario, list):
+        return total
+    for step in scenario:
+        if isinstance(step, dict) and step.get("cmd") == "contribution":
+            try:
+                total += float(step.get("amount") or 0)
+            except (TypeError, ValueError):
+                pass
+    return total
+
+
+def _parse_post_json(post_data: str | None) -> dict[str, Any]:
+    if not post_data:
+        return {}
+    try:
+        obj = json.loads(post_data)
+        return obj if isinstance(obj, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _is_watched_gbf_url(url: str) -> tuple[bool, str]:
+    try:
+        u = urlparse(url)
+    except ValueError:
+        return False, ""
+    host = (u.hostname or "").lower()
+    if not any(h in host for h in _GBF_HOSTS):
+        return False, ""
+    path = u.path or ""
+    # 排除静态图片/音频/JS/CSS
+    if path.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".js", ".css", ".mp3", ".ogg", ".woff", ".woff2")):
+        return False, ""
+    if any(s in path for s in _WATCH_SUBSTRINGS):
+        return True, path
+    return False, ""
+
+
+def _classify_battle_action(path: str) -> str:
+    if "normal_attack_result" in path:
+        return "attack"
+    if "ability_result" in path or "group_gauge_action_result" in path:
+        return "ability"
+    if "summon_result" in path:
+        return "summon"
+    if "fatal_chain_result" in path:
+        return "fc"
+    return "other"
+
+
+class NetworkBus:
+    MAX_TRACKED = 400
+
+    def __init__(self, session: GbfSession, logger: LogBus, *, log_module: str = "Network") -> None:
+        self.session = session
+        self.log = logger
+        self._log_module = log_module
+        self._lock = threading.Lock()
+        self._tracked: dict[str, dict[str, Any]] = {}
+        self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=512)
+        self._running = False
+        self._worker: threading.Thread | None = None
+
+        self._on_battle_start: list[Callable[[BattleStartEvent], None]] = []
+        self._on_battle_action: list[Callable[[BattleActionEvent], None]] = []
+        self._on_api_json: list[Callable[[ApiJsonEvent], None]] = []
+        self._on_request_sent: list[Callable[[str, str, str | None], None]] = []
+        self._on_result_index_200: list[Callable[[str], None]] = []
+
+        # 缓存最近一次进场 Boss 信息（供「一键抓取当前 Boss 名」与直奔结算使用）
+        self.last_battle_start: BattleStartEvent | None = None
+
+        self.session.add_cdp_listener(self._on_cdp_event)
+
+    # ---------------- lifecycle ----------------
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._worker = threading.Thread(target=self._worker_loop, name="net-worker", daemon=True)
+        self._worker.start()
+
+    def stop(self) -> None:
+        self._running = False
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+
+    # ---------------- subscriptions ----------------
+
+    def subscribe_battle_start(self, fn: Callable[[BattleStartEvent], None]) -> None:
+        with self._lock:
+            if fn not in self._on_battle_start:
+                self._on_battle_start.append(fn)
+
+    def subscribe_battle_action(self, fn: Callable[[BattleActionEvent], None]) -> None:
+        with self._lock:
+            if fn not in self._on_battle_action:
+                self._on_battle_action.append(fn)
+
+    def subscribe_api_json(self, fn: Callable[[ApiJsonEvent], None]) -> None:
+        with self._lock:
+            if fn not in self._on_api_json:
+                self._on_api_json.append(fn)
+
+    def subscribe_request_sent(self, fn: Callable[[str, str, str | None], None]) -> None:
+        """fn(url, path, post_data) — 白名单请求发出瞬间触发（不受页面跳转清空响应体影响，回调内严禁同步调用 CDP）。"""
+        with self._lock:
+            if fn not in self._on_request_sent:
+                self._on_request_sent.append(fn)
+
+    def subscribe_result_index_200(self, fn: Callable[[str], None]) -> None:
+        """fn(path) — 在 /result(multi)?/content/index/* 收到 HTTP 200 时毫秒级回调（不阻塞读线程）。"""
+        with self._lock:
+            if fn not in self._on_result_index_200:
+                self._on_result_index_200.append(fn)
+
+    # ---------------- CDP event ingestion (reader thread — non-blocking!) ----------------
+
+    def _on_cdp_event(self, msg: dict) -> None:
+        method = msg.get("method", "")
+        if not method.startswith("Network."):
+            return
+        params = msg.get("params") or {}
+        rid = params.get("requestId")
+        if not rid:
+            return
+
+        if method == "Network.requestWillBeSent":
+            req = params.get("request") or {}
+            url = str(req.get("url", ""))
+            watched, path = _is_watched_gbf_url(url)
+            if not watched:
+                return
+            with self._lock:
+                if len(self._tracked) >= self.MAX_TRACKED:
+                    # 淘汰最老的一批
+                    oldest = list(self._tracked.keys())[: self.MAX_TRACKED // 4]
+                    for k in oldest:
+                        self._tracked.pop(k, None)
+                self._tracked[rid] = {
+                    "rid": rid,
+                    "url": url,
+                    "path": path,
+                    "postData": req.get("postData"),
+                    "hasPostData": bool(req.get("hasPostData")),
+                    "status": 0,
+                    "ts": time.monotonic(),
+                }
+                req_listeners = list(self._on_request_sent)
+            if req_listeners:
+                post_data = req.get("postData")
+                for fn in req_listeners:
+                    try:
+                        fn(url, path, post_data)
+                    except Exception as exc:  # noqa: BLE001
+                        self.log.error(self._log_module, f"request_sent 回调异常: {exc}")
+            return
+
+        if method == "Network.responseReceived":
+            resp = params.get("response") or {}
+            status = int(resp.get("status", 0) or 0)
+            url = str(resp.get("url", ""))
+            result_hit_path = ""
+            with self._lock:
+                rec = self._tracked.get(rid)
+                if rec is None:
+                    watched, path = _is_watched_gbf_url(url)
+                    if not watched:
+                        return
+                    rec = {
+                        "rid": rid,
+                        "url": url,
+                        "path": path,
+                        "postData": None,
+                        "status": status,
+                        "ts": time.monotonic(),
+                    }
+                    self._tracked[rid] = rec
+                else:
+                    rec["status"] = status
+                    if url:
+                        rec["url"] = url
+                    path = rec["path"]
+                if status == 200 and _RESULT_INDEX_RE.match(path):
+                    result_hit_path = path
+            if result_hit_path:
+                self.log.debug(self._log_module, f"结算消费 200: {result_hit_path}")
+                self._emit(self._on_result_index_200, result_hit_path)
+            return
+
+        if method == "Network.loadingFinished":
+            with self._lock:
+                rec = self._tracked.pop(rid, None)
+            if rec is None or rec.get("status") != 200:
+                return
+            try:
+                self._queue.put_nowait(rec)
+            except queue.Full:
+                self.log.warn(self._log_module, "响应解析队列已满，丢弃一条旧响应")
+            return
+
+        if method == "Network.loadingFailed":
+            with self._lock:
+                self._tracked.pop(rid, None)
+
+    # ---------------- worker thread (safe to call Network.getResponseBody) ----------------
+
+    def _worker_loop(self) -> None:
+        while self._running:
+            try:
+                rec = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if rec is None:
+                break
+            self._process_record(rec)
+
+    def _process_record(self, rec: dict[str, Any]) -> None:
+        client = self.session.client
+        if client is None or not client.alive:
+            return
+        rid = rec["rid"]
+        url = rec["url"]
+        path = rec["path"]
+
+        post_data = rec.get("postData")
+        if post_data is None and rec.get("hasPostData"):
+            try:
+                pd_res = client.call("Network.getRequestPostData", {"requestId": rid}, timeout=3.0)
+                post_data = pd_res.get("postData")
+            except (CdpError, OSError):
+                pass
+
+        try:
+            body_res = client.call("Network.getResponseBody", {"requestId": rid}, timeout=5.0)
+        except (CdpError, OSError):
+            return
+
+        raw_body = body_res.get("body")
+        if not raw_body:
+            return
+        if body_res.get("base64Encoded"):
+            try:
+                raw_body = base64.b64decode(raw_body).decode("utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                return
+
+        try:
+            data = json.loads(raw_body)
+        except ValueError:
+            return
+        if not isinstance(data, dict):
+            return
+
+        self.log.debug(self._log_module, f"200 {path}")
+
+        # 1. 全量白名单 API 事件
+        api_ev = ApiJsonEvent(
+            url=url,
+            path=path,
+            request_data=post_data,
+            response_data=data,
+        )
+        self._emit(self._on_api_json, api_ev)
+
+        # 2. 战斗进场 start.json（毫秒级 Boss 识别源 + 技能字典 + 开幕贡献）
+        if _START_RE.search(path):
+            boss_name = ""
+            boss_img_id = ""
+            boss = data.get("boss") or {}
+            params = boss.get("param") if isinstance(boss, dict) else None
+            if isinstance(params, list) and params and isinstance(params[0], dict):
+                b0 = params[0]
+                boss_name = str(b0.get("monster") or "")
+                cjs = str(b0.get("cjs") or "")
+                if cjs:
+                    boss_img_id = cjs.split("_")[-1]
+            start_turn = 1
+            try:
+                if data.get("turn") is not None:
+                    start_turn = int(data.get("turn") or 1)
+            except (TypeError, ValueError):
+                start_turn = 1
+            start_ev = BattleStartEvent(
+                url=url,
+                raid_id=str(data.get("raid_id") or ""),
+                quest_id=str(data.get("quest_id") or ""),
+                boss_name=boss_name,
+                boss_img_id=boss_img_id,
+                raw=data,
+                turn=start_turn,
+                contribution_delta=sum_contributions(data.get("scenario")),
+                ability_map=extract_abilities_from_raw(data.get("ability"), data.get("group_gauge")),
+            )
+            self.last_battle_start = start_ev
+            self.log.debug(
+                self._log_module,
+                f"battle_start raid={start_ev.raid_id} quest={start_ev.quest_id} boss={boss_name}",
+            )
+            self._emit(self._on_battle_start, start_ev)
+
+        # 3. 战斗动作与胜利信号（/rest/.../*.json + scenario）
+        scenario = data.get("scenario")
+        if "/rest" in path and path.endswith(".json") and not _START_RE.search(path) and isinstance(scenario, list):
+            win_item = None
+            cmds: list[str] = []
+            scen_ab_name = ""
+            for step in scenario:
+                if isinstance(step, dict):
+                    cmd = str(step.get("cmd") or "")
+                    if cmd:
+                        cmds.append(cmd)
+                    if cmd == "win" and win_item is None:
+                        win_item = step
+                    if cmd == "ability" and not scen_ab_name:
+                        scen_ab_name = str(step.get("name") or "").strip()
+
+            payload = _parse_post_json(post_data)
+            kind = _classify_battle_action(path)
+            ev_raid_id = str(
+                payload.get("raid_id")
+                or data.get("raid_id")
+                or (self.last_battle_start.raid_id if self.last_battle_start else "")
+                or ""
+            )
+            status_obj = data.get("status") if isinstance(data.get("status"), dict) else {}
+            ev_turn: int | None = None
+            if status_obj.get("turn") is not None:
+                try:
+                    ev_turn = int(status_obj.get("turn"))
+                except (TypeError, ValueError):
+                    ev_turn = None
+            sub_param_raw = payload.get("ability_sub_param")
+            sub_param = list(sub_param_raw) if isinstance(sub_param_raw, list) else []
+
+            act_ev = BattleActionEvent(
+                url=url,
+                kind=kind,
+                has_win=win_item is not None,
+                is_last_raid=bool(win_item.get("is_last_raid")) if isinstance(win_item, dict) else False,
+                scenario=scenario,
+                raw=data,
+                request_data=post_data,
+                raid_id=ev_raid_id,
+                ability_id=str(payload.get("ability_id") or "") if kind == "ability" else "",
+                ability_name=str(payload.get("abilityName") or scen_ab_name or "").strip() if kind == "ability" else "",
+                summon_id=str(payload.get("summon_id") or "") if kind == "summon" else "",
+                is_quick_summon=bool(payload.get("is_quick_summon")) if kind == "summon" else False,
+                contribution_delta=sum_contributions(scenario),
+                turn=ev_turn,
+                sub_param=sub_param,
+            )
+            if act_ev.has_win:
+                self.log.debug(
+                    self._log_module,
+                    f"battle_action WIN! kind={act_ev.kind} is_last_raid={act_ev.is_last_raid} path={path}",
+                )
+            else:
+                # 排查多人本他人击杀：记录含 popup / redirect / finished 等关键线索
+                hints: list[str] = []
+                if data.get("redirect"):
+                    hints.append(f"redirect={data.get('redirect')}")
+                if data.get("popup"):
+                    hints.append(f"popup={str(data.get('popup'))[:120]}")
+                interesting = [c for c in cmds if c in ("finished", "end", "lose", "boss_die", "next", "result")]
+                if interesting:
+                    hints.append(f"cmds={interesting}")
+                if hints:
+                    self.log.debug(self._log_module, f"battle_action 异常线索 ({path}): {' | '.join(hints)}")
+            self._emit(self._on_battle_action, act_ev)
+        elif "/rest/multiraid/" in path or "/rest/raid/" in path:
+            # 非 scenario 结构响应（典型：Boss 已死时返回 popup/redirect/error 对象）
+            if not _START_RE.search(path):
+                hints = []
+                if data.get("redirect"):
+                    hints.append(f"redirect={data.get('redirect')}")
+                if data.get("popup"):
+                    hints.append(f"popup={str(data.get('popup'))[:140]}")
+                if data.get("message"):
+                    hints.append(f"message={str(data.get('message'))[:100]}")
+                if hints or "scenario" not in data:
+                    keys = list(data.keys())[:8]
+                    self.log.debug(
+                        self._log_module,
+                        f"battle_api 无scenario ({path}) keys={keys} {' | '.join(hints)}",
+                    )
+
+    def _emit(self, listeners_ref: list, event: Any) -> None:
+        with self._lock:
+            listeners = list(listeners_ref)
+        for fn in listeners:
+            try:
+                fn(event)
+            except Exception as exc:  # noqa: BLE001
+                self.log.error(self._log_module, f"事件回调异常: {exc}")
