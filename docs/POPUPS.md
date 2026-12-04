@@ -30,6 +30,9 @@
 | 弹窗标题 (`header`) | 出现页面 / 路由 | 典型正文 (`body`) | 按钮 (`btns`) | 当前响应策略 |
 |---|---|---|---|---|
 | `バトルに勝利！` | `raid` (`#raid_multi/<id>`) | `敵が倒されたため、このバトルは終了しました。` | `btn-usual-ok` | 命中 `_RAID_ENDED_KEYWORDS`（`このバトルは終了しました`）→ 河道自动缓冲返回 `#quest/assist` |
+| `参戦メンバーの応援` | `raid` (`#raid_multi/<id>`) | `このマルチバトルの参戦メンバーを応援することで、残りのメンバーに以下の強化効果が得られます。 攻撃UP…` | `btn-usual-cancel`, `応援する` (`btn-cheer`) | 由 SuperKey 下属独立功能 **「自动胜利信」**（`sk_auto_cheer`，无需按 F8/F9/F10、不依赖河道总开关）接管：收到 `cmd="lose"` 自动 F5 弹窗后点击 `btn-cheer`（2s 冷却，按 `raid_id` 防重复） |
+| `応援` | `raid` (`#raid_multi/<id>`) | `このマルチバトルの参戦メンバーを応援しました！ エリクシールを使用して再挑戦するか…` | `btn-usual-ok` | **「自动胜利信」**确认应援完成后登记 `raid_id` 防重复，不点 OK 直接缓冲跳回 `#quest/assist`（河道）；手动重进同一 `raid_id` 不再重复触发 |
+| `コンティニュー` | `raid` (`#raid_multi/<id>`) | `エリクシールを使用して再戦しますか？` | `btn-usual-cancel`, `btn-usual-ok` | **最高安全红线**：无论开关如何，`SuperKey` 显式拦截并立刻返回，**严禁任何自动点击**，杜绝误吃大红 |
 | `バトルメニュー` | `raid` (`#raid/<id>`) | `パーティ編成 バトル設定 AUTOボタン設定 通常 フル フルオートクイック召喚設定 OFF ON…` | `btn-usual-close ev-back` | 玩家手动菜单，自动化不介入 |
 | `アビリティ使用` | `raid` (`#raid/<id>`) | 技能释放说明弹窗 | `btn-usual-cancel btn-ability-cancel` | 玩家手动查看/操作，自动化不介入 |
 | `リセット` / `撤退確認` | `raid` (`#raid/<id>`) | 木人重置 / 撤退确认弹窗 | `btn-usual-cancel`, `btn-usual-ok` | 玩家手动操作，自动化不介入 |

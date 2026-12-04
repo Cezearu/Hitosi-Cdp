@@ -80,6 +80,7 @@ class BattleActionEvent:
     turn: int | None = None
     sub_param: list[Any] = field(default_factory=list)
     claimed: bool = False
+    has_lose: bool = False
 
 
 @dataclass
@@ -489,6 +490,7 @@ class NetworkBus:
                 contribution_delta=sum_contributions(scenario),
                 turn=ev_turn,
                 sub_param=sub_param,
+                has_lose=("lose" in cmds),
             )
             if act_ev.has_win:
                 self.log.debug(

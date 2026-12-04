@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 import base64
+import collections
 import math
 import random
 import re
+import threading
 import time
 from typing import Callable
 
@@ -28,6 +30,7 @@ from core.cdp import CdpError
 from core.config import ConfigStore
 from core.logger import LogBus
 from core.navigator import Navigator
+from core.network_bus import BattleActionEvent, NetworkBus
 from core.pngmini import decode_png
 from core.session import GbfSession
 
@@ -57,7 +60,10 @@ DETECT_PAGE_JS = r"""
           const bodyEl = root ? root.querySelector('.prt-popup-body') : null;
           const btns = [];
           if (root) {
-            for (const b of root.querySelectorAll('.btn-usual-ok, .btn-usual-close, .btn-usual-cancel, .btn-usual-text, .btn-command-forward')) {
+            const seenBtns = new Set();
+            for (const b of root.querySelectorAll('.btn-usual-ok, .btn-usual-close, .btn-usual-cancel, .btn-usual-text, .btn-command-forward, .prt-popup-footer [class*="btn-"]')) {
+              if (seenBtns.has(b)) continue;
+              seenBtns.add(b);
               if (vis(b)) {
                 const t = (b.textContent || '').replace(/\s+/g, ' ').trim();
                 btns.push(t || String(b.className || '').trim().slice(0, 40));
@@ -68,11 +74,12 @@ DETECT_PAGE_JS = r"""
             header: (el.textContent || '').trim(),
             body: bodyEl ? (bodyEl.textContent || '').replace(/\s+/g, ' ').trim() : '',
             btns,
+            root,
           };
         }
       }
     }
-    return { header: '', body: '', btns: [] };
+    return { header: '', body: '', btns: [], root: null };
   };
 
   if (supRe.test(hash)) {
@@ -232,9 +239,40 @@ DETECT_PAGE_JS = r"""
   const turnEl = document.querySelector('.prt-turn-info .prt-number');
   const turnSig = turnEl ? Array.from(turnEl.querySelectorAll('div')).map(d => d.className).join(',') : '';
 
+  // 团灭应援弹窗（header 含 参戦メンバーの応援）：定位非取消/非关闭的应援确认按钮
+  let cheerBtn = null;
+  if (popupHeader.indexOf('参戦メンバーの応援') !== -1 && pop.root) {
+    const cands = [];
+    const seenC = new Set();
+    for (const sel of ['[class*="btn-cheer"]', '.btn-usual-cheer', '.btn-usual-ok', '.prt-popup-footer [class*="btn-"]', '[class*="btn-"]', 'button', 'a']) {
+      for (const b of pop.root.querySelectorAll(sel)) {
+        if (seenC.has(b)) continue;
+        const cls = String(b.className || '');
+        if ((sel === 'button' || sel === 'a') && (b.textContent || '').indexOf('応援') === -1) continue;
+        seenC.add(b);
+        cands.push(b);
+      }
+    }
+    for (const b of cands) {
+      const cls = String(b.className || '');
+      if (/(cancel|close|disable)/i.test(cls)) continue;
+      if (!vis(b)) continue;
+      const cs = getComputedStyle(b);
+      if (cs.pointerEvents === 'none') continue;
+      const r = b.getBoundingClientRect();
+      if (r.width < 40 || r.height < 20) continue;
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      if (cx <= 0 || cy <= 0 || cx >= innerWidth || cy >= innerHeight) continue;
+      const hit = document.elementFromPoint(cx, cy);
+      if (!hit || !(hit === b || b.contains(hit) || hit.contains(b))) continue;
+      cheerBtn = { x: r.left, y: r.top, w: r.width, h: r.height, cls: cls.trim().slice(0, 60) };
+      break;
+    }
+  }
+
   return JSON.stringify({
     page: 'raid', hash, href,
-    popupHeader, popupBody, popupBtns, ready, tap, auto,
+    popupHeader, popupBody, popupBtns, cheerBtn, ready, tap, auto,
     attack, full, attackDispatched, wave,
     char0Hp, bossHpSig, turnSig,
     vw: innerWidth, vh: innerHeight,
@@ -376,6 +414,7 @@ SCROLL_SEED_BTN_JS = r"""
 """
 
 _SUPPORTER_RAID_RE = re.compile(r"supporter_raid", re.I)
+_MULTI_RAID_ID_RE = re.compile(r"#raid_multi/(\d+)")
 
 
 class BattleCtx:
@@ -398,6 +437,7 @@ class BattleCtx:
         self.full_vis_since: float | None = None
         self.last_attack_at = 0.0
         self.last_full_at = 0.0
+        self.last_cheer_at = 0.0
         self.full_probe_at = 0.0
         self.full_off_streak = 0
         self.full_state = ""
@@ -414,12 +454,14 @@ class SuperKeyModule:
         logger: LogBus,
         navigator: Navigator,
         captcha: CaptchaGuard,
+        network: NetworkBus | None = None,
     ) -> None:
         self.session = session
         self.config = config
         self.log = logger
         self.navigator = navigator
         self.captcha = captcha
+        self.network = network
 
         self.enabled = False
         self.mode = "attack"  # "attack" | "full"
@@ -428,6 +470,13 @@ class SuperKeyModule:
         # 由 AutoJoin 主动串联补豆时置 True，避免被动 _handle_extra 重复点击
         self.external_bp_flow_active = False
         self._bp_override_enabled = False
+
+        # 自动胜利信独立状态（不依赖 SuperKey 启动 / 不依赖河道加入总开关，按 raid_id 防重复）
+        self._cheer_lock = threading.Lock()
+        self._cheered_raid_ids: collections.OrderedDict[str, float] = collections.OrderedDict()
+        self._cheer_reloaded_ids: collections.OrderedDict[str, float] = collections.OrderedDict()
+        self._cheer_returning_id = ""
+        self._last_cheer_click_at = 0.0
 
         # 页面与场次状态
         self._last_page = ""
@@ -447,9 +496,160 @@ class SuperKeyModule:
             "phase2": 0,
             "attacks": 0,
             "fulls": 0,
+            "cheers": 0,
             "bp_refills": 0,
             "errors": 0,
         }
+        if self.network is not None:
+            self.network.subscribe_battle_action(self._on_battle_action)
+
+    # ---------------- 自动胜利信（独立下属功能） ----------------
+
+    @property
+    def auto_cheer_enabled(self) -> bool:
+        return bool(self.config.get("sk_auto_cheer", False))
+
+    @staticmethod
+    def _extract_multi_raid_id(hash_str: str) -> str:
+        m = _MULTI_RAID_ID_RE.search(hash_str or "")
+        return m.group(1) if m else ""
+
+    def _is_raid_cheered(self, raid_id: str) -> bool:
+        if not raid_id:
+            return False
+        with self._cheer_lock:
+            return raid_id in self._cheered_raid_ids
+
+    def _mark_raid_cheered(self, raid_id: str) -> None:
+        if not raid_id:
+            return
+        with self._cheer_lock:
+            self._cheered_raid_ids[raid_id] = time.monotonic()
+            self._cheered_raid_ids.move_to_end(raid_id)
+            while len(self._cheered_raid_ids) > 200:
+                self._cheered_raid_ids.popitem(last=False)
+
+    def _on_battle_action(self, ev: BattleActionEvent) -> None:
+        """自动胜利信网络监听：河道多人本收到团灭 lose 信号时自动 F5 跳过全灭过场，直接弹出应援弹窗。"""
+        if not ev.has_lose or ev.has_win:
+            return
+        if not self.auto_cheer_enabled or self.captcha.is_active:
+            return
+        cur_hash = self.session.current_hash or ""
+        if "#raid_multi/" not in cur_hash or "#result" in cur_hash:
+            return
+        raid_id = str(ev.raid_id or self._extract_multi_raid_id(cur_hash) or "").strip()
+        if not raid_id or self._is_raid_cheered(raid_id):
+            return
+
+        now = time.monotonic()
+        with self._cheer_lock:
+            prev_reload = self._cheer_reloaded_ids.get(raid_id)
+            if prev_reload is not None and (now - prev_reload) < 3.0:
+                return
+            self._cheer_reloaded_ids[raid_id] = now
+            self._cheer_reloaded_ids.move_to_end(raid_id)
+            while len(self._cheer_reloaded_ids) > 100:
+                self._cheer_reloaded_ids.popitem(last=False)
+
+        ev.claimed = True
+        delay_ms = random.randint(350, 650)
+        self.log.info(
+            "SuperKey",
+            f"自动胜利信：检测到团灭信号 (lose/{ev.kind}, raid={raid_id}) → {delay_ms}ms 后 F5 弹出应援窗",
+        )
+        self.navigator.reload(
+            expected_hash=cur_hash,
+            delay_ms=delay_ms,
+            reason="SuperKey:自动胜利信团灭刷新",
+        )
+
+    def _schedule_cheer_return(self, raid_id: str) -> None:
+        with self._cheer_lock:
+            if raid_id and self._cheer_returning_id == raid_id:
+                return
+            self._cheer_returning_id = raid_id or "__active__"
+
+        assist_url = f"{self.session.origin}/#quest/assist"
+        d_min = int(self.config.get("aj_win_return_delay_min", 350))
+        d_max = max(d_min, int(self.config.get("aj_win_return_delay_max", 750)))
+        delay_ms = random.randint(max(0, d_min), max(0, d_max))
+        self.log.info("SuperKey", f"自动胜利信：确认已完成应援 (raid={raid_id}) → {delay_ms}ms 后跳回河道")
+
+        if delay_ms <= 0:
+            try:
+                self.navigator.jump_now(assist_url, reason="SuperKey:自动胜利信回河道")
+            finally:
+                with self._cheer_lock:
+                    if self._cheer_returning_id == (raid_id or "__active__"):
+                        self._cheer_returning_id = ""
+            return
+
+        def worker() -> None:
+            try:
+                time.sleep(delay_ms / 1000.0)
+                if self.captcha.is_active:
+                    return
+                now_h = self.session.current_hash or ""
+                if "#quest/assist" in now_h:
+                    return
+                self.navigator.jump_now(assist_url, reason="SuperKey:自动胜利信回河道")
+            finally:
+                with self._cheer_lock:
+                    if self._cheer_returning_id == (raid_id or "__active__"):
+                        self._cheer_returning_id = ""
+
+        threading.Thread(target=worker, name="sk-cheer-return", daemon=True).start()
+
+    def _handle_auto_cheer(self, info: dict) -> bool:
+        """独立处理河道多人本的自动胜利信（无需启动 SuperKey，不受 F8/F9/F10 影响）。
+
+        返回 True 表示当前帧已由安全护栏/自动胜利信接管，主流程不应继续执行常规攻击/FULL 点击。
+        """
+        if info.get("page") != "raid":
+            return False
+        popup_hdr = str(info.get("popupHeader", "") or "")
+        # 大红续关弹窗最高安全保护：无论开关如何，严禁任何点击，绝不误吃エリクシール
+        if "コンティニュー" in popup_hdr:
+            return True
+
+        if not self.auto_cheer_enabled or self.captcha.is_active or self.navigator.is_navigating:
+            return False
+
+        raid_id = self._extract_multi_raid_id(str(info.get("hash") or ""))
+        if not raid_id:
+            return False
+
+        popup_body = str(info.get("popupBody", "") or "")
+        already_cheered = self._is_raid_cheered(raid_id)
+
+        # 1. 应援弹窗（参戦メンバーの応援）：未发过胜利信则自动点击应援按钮（2s 冷却防连点）
+        if "参戦メンバーの応援" in popup_hdr:
+            if already_cheered:
+                return True
+            cheer_btn = info.get("cheerBtn")
+            if cheer_btn and not info.get("ready"):
+                now_m = time.monotonic()
+                if (now_m - self._last_cheer_click_at) >= 2.0:
+                    px, py = self.pick_point(cheer_btn, inset=0.18, vw=info.get("vw"), vh=info.get("vh"))
+                    self._last_cheer_click_at = now_m
+                    self.stats["cheers"] = self.stats.get("cheers", 0) + 1
+                    self.log.info(
+                        "SuperKey",
+                        f"自动胜利信：检测到「参戦メンバーの応援」(raid={raid_id}) → 自动点击应援 ({cheer_btn.get('cls', '')}) @ ({px:.0f},{py:.0f})",
+                    )
+                    if not self.dry_run:
+                        self.click(px, py, hold_ms=35.0)
+            return True
+
+        # 2. 应援完成确认弹窗（応援 / 応援しました）：登记 raid_id 防重复并跳回河道
+        if "応援" in popup_hdr and "応援しました" in popup_body:
+            if not already_cheered:
+                self._mark_raid_cheered(raid_id)
+                self._schedule_cheer_return(raid_id)
+            return True
+
+        return False
 
     # ---------------- lifecycle ----------------
 
@@ -985,7 +1185,9 @@ class SuperKeyModule:
             self._phase2(ctx, info["tap"], vw=info.get("vw"), vh=info.get("vh"))
 
     def on_page_info(self, info: dict) -> None:
-        """接收 UnifiedEngine 的页面探测结果，在启用且未被中断时执行点击动作。"""
+        """接收 UnifiedEngine 的页面探测结果；自动胜利信独立运行，常规点击仅在 SuperKey 启用时执行。"""
+        if self._handle_auto_cheer(info):
+            return
         if self.is_interrupted():
             return
 
@@ -1068,6 +1270,16 @@ class SuperKeyModule:
         raid_hash = info.get("hash") or ""
         ctx = self._get_battle(raid_hash)
         now_m = time.monotonic()
+
+        popup_hdr = str(info.get("popupHeader", "") or "")
+        # 大红续关弹窗最高安全保护：严禁任何点击，绝不误吃エリクシール
+        if "コンティニュー" in popup_hdr:
+            return
+        # 应援相关弹窗期间静默避让，不触发攻击/FULL 兜底
+        if "参戦メンバーの応援" in popup_hdr or (
+            "応援" in popup_hdr and "応援しました" in str(info.get("popupBody", "") or "")
+        ):
+            return
 
         attack_vis = bool(info.get("attack"))
         ctx.waiting_since = (ctx.waiting_since or now_m) if attack_vis else None

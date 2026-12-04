@@ -453,6 +453,13 @@ class AutoJoinModule:
             self._claim_event(ev)
             self._handle_battle_win(source=f"WIN:{ev.kind}")
             return
+        # P1.5: 收到团灭信号（cmd="lose"）→ 立即中止挂起的 DOM 速刷裁决避免撞车（具体 F5/应援/回河道由 SuperKey「自动胜利信」独立接管）
+        if ev.has_lose:
+            with self._lock:
+                self._fast_refresh_lock = True
+                self._fast_refresh_gen += 1
+                self._battle_ended_ev.set()
+            return
         # P2 ~ P4: 河道定制化刷新与撤退仲裁
         self._handle_custom_battle_action(ev)
 
@@ -1408,6 +1415,12 @@ class AutoJoinModule:
                 if self.auto_return_enabled:
                     self.log.info("AutoJoin", f"战斗页弹窗提示已结束（{popup}）→ 缓冲返回河道")
                     self._schedule_battle_return(cur_id=cur_id or self.cycle_raid_id, source="战斗页结束弹窗")
+            return
+
+        # ①.5 应援弹窗由 SuperKey「自动胜利信」独立接管（开启时让位避免重复跳回）
+        if self.superkey.auto_cheer_enabled and (
+            "参戦メンバーの応援" in popup or ("応援" in popup and "応援しました" in body)
+        ):
             return
 
         # ② 战斗页「エラー」弹窗（典型场景：结算窗先结算完，主窗再 A 出去报错）

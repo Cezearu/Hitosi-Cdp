@@ -41,11 +41,13 @@ for _stream in (sys.stdout, sys.stderr):
 from core.config import ConfigStore
 from core.engine import UnifiedEngine
 from core.logger import LogBus
+from core.version import __version__
 from ui.hub_window import HubApp
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Hitosi CDP · GBF 一体化助手")
+    p = argparse.ArgumentParser(description=f"Hitosi CDP v{__version__} · GBF 一体化助手")
+    p.add_argument("-V", "--version", action="version", version=f"Hitosi CDP v{__version__}")
     p.add_argument("--debug", action="store_true", help="启动时开启 Debug 日志与控制台输出")
     p.add_argument("--config", default=str(BASE_DIR / "data" / "config.json"), help="配置文件路径")
     return p

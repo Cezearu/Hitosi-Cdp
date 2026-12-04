@@ -48,6 +48,9 @@ class FakeClient:
                 self.cur_hash = "#" + url.split("#", 1)[1]
         return {}
 
+    def send(self, method: str, params: dict | None = None) -> None:
+        self.calls.append((method, params or {}))
+
     def evaluate(self, expression: str, timeout: float = 10.0):
         expr = expression.strip()
         if expr.startswith("location.hash"):
@@ -91,7 +94,7 @@ class Phase3Tests(unittest.TestCase):
         self.bus = NetworkBus(self.sess, self.log)
         self.guard = CaptchaGuard(self.cfg, self.log)
         self.nav = Navigator(self.sess, self.cfg, self.log, network=self.bus, is_blocked=lambda: self.guard.is_active)
-        self.sk = SuperKeyModule(self.sess, self.cfg, self.log, self.nav, self.guard)
+        self.sk = SuperKeyModule(self.sess, self.cfg, self.log, self.nav, self.guard, network=self.bus)
         self.loop_locked = False
         self.aj = AutoJoinModule(
             self.sess, self.bus, self.nav, self.cfg, self.log, self.guard, self.sk,
@@ -443,6 +446,136 @@ class Phase3Tests(unittest.TestCase):
         self.assertIsNone(self.aj._traffic_jam_since)  # noqa: SLF001
         navs = [p.get("url", "") for m, p in self.fake.calls if m == "Page.navigate"]
         self.assertEqual(navs, ["https://gbf.game.mbga.jp/#quest/assist"])
+
+    def test_raid_wipe_auto_cheer_and_return_without_touching_continue(self) -> None:
+        """自动胜利信独立全链路：未启动 SuperKey、未开启 AutoJoin 时，仅开 sk_auto_cheer 即可完成 lose→F5→应援→回河道，同 raid_id 防重复，且严禁碰大红续关弹窗。"""
+        raid_hash = "#raid_multi/47600126028"
+        raid_url = f"https://gbf.game.mbga.jp/{raid_hash}"
+        self.fake.cur_hash = raid_hash
+        self.sess.update_location(url=raid_url)
+
+        # 关闭 SuperKey（未按 F8/F9/F10）并关闭 AutoJoin，验证完全独立解耦运行
+        self.sk.enabled = False
+        self.sk.dry_run = False
+        self.cfg.set("autojoin_enabled", False)
+
+        # 0. 自动胜利信开关关闭时，不触发刷新、点击或跳回
+        self.cfg.set("sk_auto_cheer", False)
+        lose_ev_off = BattleActionEvent(
+            kind="attack",
+            url="https://gbf.game.mbga.jp/rest/multiraid/normal_attack_result.json",
+            has_win=False,
+            is_last_raid=True,
+            scenario=[{"cmd": "lose"}],
+            raw={"scenario": [{"cmd": "lose"}]},
+            has_lose=True,
+            raid_id="47600126028",
+        )
+        self.sk._on_battle_action(lose_ev_off)  # noqa: SLF001
+        self.assertFalse(lose_ev_off.claimed)
+        self.assertEqual(self.fake.calls, [])
+
+        # 1. 开启「自动胜利信」→ 收到 cmd="lose" 自动触发一次 F5（350~650ms）弹出应援窗
+        self.cfg.set("sk_auto_cheer", True)
+        lose_ev = BattleActionEvent(
+            kind="attack",
+            url="https://gbf.game.mbga.jp/rest/multiraid/normal_attack_result.json",
+            has_win=False,
+            is_last_raid=True,
+            scenario=[{"cmd": "lose"}],
+            raw={"scenario": [{"cmd": "lose"}]},
+            has_lose=True,
+            raid_id="47600126028",
+        )
+        self.sk._on_battle_action(lose_ev)  # noqa: SLF001
+        self.assertTrue(lose_ev.claimed)
+        deadline = time.monotonic() + 1.2
+        while not any(m == "Page.reload" for m, _ in self.fake.calls) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(sum(1 for m, _ in self.fake.calls if m == "Page.reload"), 1)
+        # 模拟 F5 刷新落地完成（解除 Navigator 0.5s 导航护栏）
+        self.nav.cancel_pending()
+
+        # 2. 刷新后出现「参戦メンバーの応援」弹窗 → 无需启动 SuperKey，自动点击 cheerBtn 一次（2s 冷却防连点）
+        self.fake.calls.clear()
+        cheer_info = {
+            "page": "raid",
+            "hash": raid_hash,
+            "href": raid_url,
+            "popupHeader": "参戦メンバーの応援",
+            "popupBody": "このマルチバトルの参戦メンバーを応援することで、残りのメンバーに以下の強化効果が得られます。",
+            "cheerBtn": {"x": 220, "y": 460, "w": 160, "h": 44, "cls": "btn-cheer"},
+            "ready": False,
+            "char0Hp": 0,
+            "vw": 600,
+            "vh": 800,
+        }
+        self.sk.on_page_info(cheer_info)
+        self.sk.on_page_info(cheer_info)  # 2s 冷却期内不重复点
+        clicks = [p for m, p in self.fake.calls if m == "Input.dispatchMouseEvent" and p.get("type") == "mousePressed"]
+        self.assertEqual(len(clicks), 1)
+        self.assertEqual(self.sk.stats["cheers"], 1)
+
+        # 3. 出现「応援 / 応援しました！」确认弹窗 → 记录 raid_id 并直接跳回河道
+        self.fake.calls.clear()
+        done_info = {
+            "page": "raid",
+            "hash": raid_hash,
+            "href": raid_url,
+            "popupHeader": "応援",
+            "popupBody": "このマルチバトルの参戦メンバーを応援しました！ エリクシールを使用して再挑戦するか、他のメンバーが勝利するのを待ち、報酬を確認しましょう！",
+            "cheerBtn": None,
+            "ready": False,
+            "char0Hp": 0,
+            "vw": 600,
+            "vh": 800,
+        }
+        self.sk.on_page_info(done_info)
+        navs = [p.get("url", "") for m, p in self.fake.calls if m == "Page.navigate"]
+        self.assertEqual(navs, ["https://gbf.game.mbga.jp/#quest/assist"])
+        self.assertTrue(self.sk._is_raid_cheered("47600126028"))  # noqa: SLF001
+
+        # 4. 防重复机制：手动重新回到同一个 raid_id，不再重复 F5 / 不再重复点应援 / 不再自动跳走
+        self.nav.cancel_pending()
+        self.fake.calls.clear()
+        self.fake.cur_hash = raid_hash
+        self.sess.update_location(url=raid_url)
+        self.sk._last_cheer_click_at = 0.0  # noqa: SLF001
+        lose_ev_dup = BattleActionEvent(
+            kind="attack",
+            url="https://gbf.game.mbga.jp/rest/multiraid/normal_attack_result.json",
+            has_win=False,
+            is_last_raid=True,
+            scenario=[{"cmd": "lose"}],
+            raw={"scenario": [{"cmd": "lose"}]},
+            has_lose=True,
+            raid_id="47600126028",
+        )
+        self.sk._on_battle_action(lose_ev_dup)  # noqa: SLF001
+        self.sk.on_page_info(cheer_info)
+        self.sk.on_page_info(done_info)
+        self.assertFalse(lose_ev_dup.claimed)
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.sk.stats["cheers"], 1)
+
+        # 5. 安全红线：即使开启 SuperKey，出现「コンティニュー」（大红续关弹窗）时绝不产生任何点击
+        self.sk.enabled = True
+        self.fake.calls.clear()
+        continue_info = {
+            "page": "raid",
+            "hash": raid_hash,
+            "href": raid_url,
+            "popupHeader": "コンティニュー",
+            "popupBody": "エリクシールを使用して再戦しますか？",
+            "cheerBtn": {"x": 220, "y": 460, "w": 160, "h": 44, "cls": "btn-usual-ok"},
+            "attack": {"x": 300, "y": 500, "w": 100, "h": 50},
+            "ready": False,
+            "char0Hp": 0,
+            "vw": 600,
+            "vh": 800,
+        }
+        self.sk.on_page_info(continue_info)
+        self.assertEqual(self.fake.calls, [])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.version import __version__
+
 __all__ = ["LogEntry", "LogBus"]
 
 
@@ -46,7 +48,7 @@ class LogBus:
             try:
                 self.log_file.parent.mkdir(parents=True, exist_ok=True)
                 self._append_file_line(
-                    f"========== Hitosi CDP 启动 {time.strftime('%Y-%m-%d %H:%M:%S')} =========="
+                    f"========== Hitosi CDP v{__version__} 启动 {time.strftime('%Y-%m-%d %H:%M:%S')} =========="
                 )
             except OSError:
                 self.log_file = None

@@ -64,7 +64,7 @@ class UnifiedEngine:
 
         # 业务模块
         self.superkey = SuperKeyModule(
-            self.session, config, logger, self.navigator, self.captcha
+            self.session, config, logger, self.navigator, self.captcha, network=self.network
         )
         self.boss_refresh = BossRefreshModule(
             self.session, self.network, self.navigator, config, logger, self.captcha

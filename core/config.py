@@ -252,9 +252,10 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "autojoin_fast_refresh": False,
     "autojoin_raid_configs": [dict(x) for x in DEFAULT_AJ_RAIDS],
     "autojoin_slot_refresh": {"slot1": False, "slot2": False, "slot3": False, "slot4": False},
-    # SuperKey 定时停止
+    # SuperKey 定时停止 & 自动胜利信（独立开关，无需按 F8/F9/F10 启动 SuperKey）
     "sk_timer_enabled": False,
     "sk_timer_minutes": 10,
+    "sk_auto_cheer": False,
     # 自动收菜（后台双标签页结算）
     "autocollect_enabled": False,
     # 肝度统计 & 出货通知（双标签页汇总，Windows 通知 + PushDeer）

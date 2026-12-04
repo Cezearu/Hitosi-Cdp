@@ -16,6 +16,7 @@ from core.engine import UnifiedEngine
 from core.hotkeys import HotkeyManager
 from core.logger import LogBus, LogEntry
 from core.tray import TrayIcon, ensure_default_ico
+from core.version import __version__
 from ui.farm_panel import FarmPanel
 from ui.floating_panel import FloatingPanel
 from ui.theme import COLORS, FONT_MONO, FONT_UI, ScrollableFrame, ToggleButton, parse_quest_id
@@ -56,7 +57,7 @@ class HubApp:
         self._last_pump_err_at = 0.0
         self._last_sk_countdown_text = ""
         self.root.report_callback_exception = self._on_tk_exception
-        self.root.title("Hitosi CDP · GBF 一体化助手")
+        self.root.title(f"Hitosi CDP v{__version__} · GBF 一体化助手")
 
         # DPI 适配初始窗口尺寸
         min_w, min_h = self._s(740), self._s(520)
@@ -127,7 +128,7 @@ class HubApp:
 
         self.tray: TrayIcon | None = None
         if enable_tray and sys.platform == "win32":
-            self.tray = TrayIcon(self._ev_q, ico_path)
+            self.tray = TrayIcon(self._ev_q, ico_path, tooltip=f"Hitosi CDP v{__version__} · GBF 助手")
             self.tray.start()
         self.engine.farm_stats.set_win_notifier(self._send_win_notification)
         self.engine.artifact.set_win_notifier(self._send_win_notification)
@@ -407,10 +408,35 @@ class HubApp:
         stat_card.pack(fill="x", pady=(0, self._s(10)))
         self.sk_stats_lbl = tk.Label(
             stat_card,
-            text="统计：0 场 | OK 0 击 | READY 0 击 | 兜底攻擊 0 | 兜底FULL 0 | 补豆 0",
+            text="统计：0 场 | OK 0 击 | READY 0 击 | 兜底攻擊 0 | 兜底FULL 0 | 胜利信 0 | 补豆 0",
             bg=COLORS["card"], fg="#d6e4ff", font=(FONT_UI, 9), anchor="w",
         )
         self.sk_stats_lbl.pack(fill="x")
+
+        # ---- 自动胜利信（SuperKey 下属独立开关，无需按 F8/F9/F10） ----
+        cheer_card = tk.Frame(inner, bg=COLORS["card"], padx=self._s(12), pady=self._s(10))
+        cheer_card.pack(fill="x", pady=(0, self._s(10)))
+        cheer_hdr = tk.Frame(cheer_card, bg=COLORS["card"])
+        cheer_hdr.pack(fill="x", pady=(0, self._s(4)))
+        tk.Label(
+            cheer_hdr, text="✉ 自动胜利信", bg=COLORS["card"], fg=COLORS["fg"],
+            font=(FONT_UI, 10, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            cheer_hdr, text="独立运行 · 无需按 F8/F9/F10", bg="#1e3a5f", fg="#8ec5ff",
+            font=(FONT_UI, 8), padx=self._s(6), pady=self._s(2),
+        ).pack(side="left", padx=(self._s(8), 0))
+        self.sk_auto_cheer_toggle = ToggleButton(
+            cheer_hdr,
+            value=bool(self.config.get("sk_auto_cheer", False)),
+            on_toggle=lambda v: self.config.set("sk_auto_cheer", v),
+        )
+        self.sk_auto_cheer_toggle.pack(side="right")
+        tk.Label(
+            cheer_card,
+            text="多人本（#raid_multi）团灭时自动 F5 弹应援窗、点击「応援する」并在确认后跳回河道；按 raid_id 防重复，绝不触碰大红续关。",
+            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w", justify="left", wraplength=self._s(640),
+        ).pack(fill="x")
 
         # ---- 圣遗物自动强化（归属 SuperKey，独立标签页绑定） ----
         self._build_artifact_card(inner)
@@ -1935,7 +1961,11 @@ class HubApp:
         last_hash = self.engine.last_hash or "(无 hash)"
         ep = self.config.get("cdp_endpoint", "http://127.0.0.1:9222")
         s = self.engine.superkey.stats
-        stats_tuple = (s["cycles"], s["phase1"], s["phase2"], s["attacks"], s["fulls"], s["bp_refills"])
+        sk_cheer = bool(self.config.get("sk_auto_cheer", False))
+        stats_tuple = (
+            s["cycles"], s["phase1"], s["phase2"], s["attacks"], s["fulls"],
+            s.get("cheers", 0), s["bp_refills"], sk_cheer,
+        )
         dbg = bool(self.config.get("debug_mode", False))
         float_vis = bool(self.config.get("floating_visible", True))
         loop_on = bool(self.config.get("loop_enabled", False))
@@ -2024,9 +2054,10 @@ class HubApp:
             self.sk_stats_lbl.configure(
                 text=(
                     f"统计：{s['cycles']} 场 | OK {s['phase1']} 击 | READY {s['phase2']} 击 | "
-                    f"兜底攻擊 {s['attacks']} | 兜底FULL {s['fulls']} | 补豆 {s['bp_refills']}"
+                    f"兜底攻擊 {s['attacks']} | 兜底FULL {s['fulls']} | 胜利信 {s.get('cheers', 0)} | 补豆 {s['bp_refills']}"
                 )
             )
+            self.sk_auto_cheer_toggle.set_value(sk_cheer)
 
             self.log_debug_toggle.set_value(dbg)
             w = self._setting_widgets.get("debug_mode")
