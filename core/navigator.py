@@ -132,8 +132,8 @@ class Navigator:
     def jump_single(self, url: str, *, reason: str = "") -> None:
         if not url or self._is_blocked():
             return
-        d_min = int(self.config.get("jump_delay_min", 120))
-        d_max = int(self.config.get("jump_delay_max", 250))
+        d_min = int(self.config.get("jump_delay_min", 200))
+        d_max = int(self.config.get("jump_delay_max", 380))
         delay_ms = _rand_ms(d_min, d_max)
         gen = self._next_gen(guard_s=delay_ms / 1000.0 + 0.5)
         self.log.debug("Nav", f"jump_single ({reason}) T+{delay_ms}ms -> {url}")
@@ -146,6 +146,73 @@ class Navigator:
             self._navigate_raw(url)
 
         threading.Thread(target=worker, name="nav-single", daemon=True).start()
+
+    def _wait_result_and_jump(
+        self,
+        gen: int,
+        target_url: str,
+        after_ms: int,
+        wait_timeout_s: float,
+    ) -> None:
+        got = self._result_ev.wait(timeout=wait_timeout_s)
+        with self._lock:
+            if self._waiting_result_gen == gen:
+                self._waiting_result_gen = -1
+
+        if not self._is_valid(gen):
+            return
+
+        if got:
+            if after_ms > 0:
+                time.sleep(after_ms / 1000.0)
+            if not self._is_valid(gen):
+                return
+            self.log.debug("Nav", f"Step#2: 结算200已达(+{after_ms}ms) -> {target_url}")
+        else:
+            self.log.warn("Nav", f"Step#2: 等待结算200超时({wait_timeout_s:.1f}s)，兜底跳目标页")
+
+        # 发第二跳前复检：若用户/外部已离开 raid/supporter/result 路径则不误跳
+        try:
+            cur_h = self.session.fetch_hash(timeout=2.5)
+        except (CdpError, OSError):
+            cur_h = self.session.current_hash
+        if (not cur_h) or any(k in cur_h for k in ("#result", "supporter", "#raid")):
+            self._set_guard(gen, 0.35)
+            self._navigate_raw(target_url)
+        else:
+            self.log.debug("Nav", f"Step#2 跳过：当前已离开战斗/结算路径 ({cur_h})")
+            self._clear_guard(gen)
+
+    def arm_after_reload_win(self, target_url: str, *, reason: str = "") -> None:
+        """接管已发出的单次 F5 刷新：不再重复 reload，直接等待结算响应体入账后跳回 target_url。"""
+        if not target_url or self._is_blocked():
+            return
+        after_ms = _rand_ms(
+            int(self.config.get("after_result_min", 120)),
+            int(self.config.get("after_result_max", 260)),
+        )
+        wait_timeout_s = max(1.0, int(self.config.get("result_wait_timeout_ms", 6000)) / 1000.0)
+        with self._lock:
+            self._gen += 1
+            gen = self._gen
+            self._result_ev.clear()
+            self._waiting_result_gen = gen
+            now = time.monotonic()
+            self.last_jump_sent = now
+            self._navigating_until = max(
+                self._navigating_until,
+                now + wait_timeout_s + after_ms / 1000.0 + 0.8,
+            )
+        self.log.debug(
+            "Nav",
+            f"arm_after_reload_win ({reason}) after200={after_ms}ms timeout={wait_timeout_s:.1f}s",
+        )
+        threading.Thread(
+            target=self._wait_result_and_jump,
+            args=(gen, target_url, after_ms, wait_timeout_s),
+            name="nav-arm-win",
+            daemon=True,
+        ).start()
 
     def jump_after_win(
         self,
@@ -165,14 +232,14 @@ class Navigator:
             return
 
         d1 = _rand_ms(
-            int(self.config.get("jump_delay_min", 120)),
-            int(self.config.get("jump_delay_max", 250)),
+            int(self.config.get("jump_delay_min", 200)),
+            int(self.config.get("jump_delay_max", 380)),
         )
         after_ms = _rand_ms(
-            int(self.config.get("after_result_min", 40)),
-            int(self.config.get("after_result_max", 120)),
+            int(self.config.get("after_result_min", 120)),
+            int(self.config.get("after_result_max", 260)),
         )
-        wait_timeout_s = max(1.0, int(self.config.get("result_wait_timeout_ms", 4000)) / 1000.0)
+        wait_timeout_s = max(1.0, int(self.config.get("result_wait_timeout_ms", 6000)) / 1000.0)
 
         gen = self._next_gen(guard_s=d1 / 1000.0 + wait_timeout_s + after_ms / 1000.0 + 0.8)
         self.log.debug(
@@ -208,34 +275,7 @@ class Navigator:
                 self._clear_guard(gen)
                 return
 
-            got = self._result_ev.wait(timeout=wait_timeout_s)
-            with self._lock:
-                if self._waiting_result_gen == gen:
-                    self._waiting_result_gen = -1
-
-            if not self._is_valid(gen):
-                return
-
-            if got:
-                if after_ms > 0:
-                    time.sleep(after_ms / 1000.0)
-                if not self._is_valid(gen):
-                    return
-                self.log.debug("Nav", f"Step#2: 结算200已达(+{after_ms}ms) -> {target_url}")
-            else:
-                self.log.warn("Nav", f"Step#2: 等待结算200超时({wait_timeout_s:.1f}s)，兜底跳目标页")
-
-            # 发第二跳前复检：若用户/外部已离开 raid/supporter/result 路径则不误跳
-            try:
-                cur_h = self.session.fetch_hash(timeout=2.5)
-            except (CdpError, OSError):
-                cur_h = self.session.current_hash
-            if (not cur_h) or any(k in cur_h for k in ("#result", "supporter", "#raid")):
-                self._set_guard(gen, 0.35)
-                self._navigate_raw(target_url)
-            else:
-                self.log.debug("Nav", f"Step#2 跳过：当前已离开战斗/结算路径 ({cur_h})")
-                self._clear_guard(gen)
+            self._wait_result_and_jump(gen, target_url, after_ms, wait_timeout_s)
 
         threading.Thread(target=worker, name="nav-win", daemon=True).start()
 
@@ -244,8 +284,8 @@ class Navigator:
         if not url or self._is_blocked():
             return
         d1 = _rand_ms(
-            int(self.config.get("jump_delay_min", 120)),
-            int(self.config.get("jump_delay_max", 250)),
+            int(self.config.get("jump_delay_min", 200)),
+            int(self.config.get("jump_delay_max", 380)),
         )
         d2 = _rand_ms(
             int(self.config.get("double_jump_min", 777)),

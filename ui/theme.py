@@ -25,6 +25,7 @@ __all__ = [
     "FONT_MONO",
     "ModernButton",
     "ToggleButton",
+    "VectorIcon",
     "ScrollableFrame",
     "HoverBubble",
     "apply_dark_titlebar",
@@ -56,10 +57,11 @@ COLORS: dict[str, str] = {
     "border": "#1e232d",
     "border_strong": "#2d3545",
     "input_border": "#262c38",
-    # 文本层级
-    "fg": "#f0f3f7",
-    "fg_sub": "#c5ccd8",
-    "muted": "#7d879b",
+    # 文本层级（深色对比度强化至 WCAG AA >= 4.5:1）
+    "fg": "#f1f5f9",
+    "fg_sub": "#cbd5e1",
+    "muted": "#8b97ad",
+    "muted_dim": "#647087",
     # 品牌薄荷青强调色
     "accent": "#4ec7a5",
     "accent_hover": "#64d8b7",
@@ -68,6 +70,23 @@ COLORS: dict[str, str] = {
     "accent_border": "#286958",
     "accent_fg": "#041a13",
     "accent_text": "#6fe2c1",
+    # FullAuto 专属天青蓝点缀
+    "cyan": "#38bdf8",
+    "cyan_hover": "#7dd3fc",
+    "cyan_soft": "#0e2230",
+    "cyan_border": "#1d5478",
+    "cyan_fg": "#7dd3fc",
+    # 悬浮条中性闲置态（去红警态）
+    "pill_off_bg": "#141822",
+    "pill_off_hover": "#1d2331",
+    "pill_off_active": "#10131b",
+    "pill_off_fg": "#8b97ad",
+    "pill_off_border": "#2a3242",
+    # 肝度月历热力底色与出货监控
+    "heat_1": "#0f1e1b",
+    "heat_2": "#132c26",
+    "heat_3": "#183d33",
+    "watch_bg": "#231b0b",
     # 语义色
     "green": "#22c55e",
     "green_hover": "#34d399",
@@ -91,13 +110,14 @@ COLORS: dict[str, str] = {
 BUTTON_PRESETS: dict[str, tuple[str, str, str, str, str]] = {
     "primary": ("#3db896", "#4ecaa7", "#2e9e7e", "#041a13", "#58d6b2"),
     "secondary": ("#181c24", "#232936", "#12151c", "#e4e9f2", "#2d3444"),
-    "ghost": ("#11141b", "#1b202b", "#0d0f15", "#c5ccd8", "#222836"),
+    "ghost": ("#11141b", "#1b202b", "#0d0f15", "#cbd5e1", "#222836"),
     "teal": ("#102c25", "#173d34", "#0c221c", "#6fe2c1", "#286e5c"),
+    "cyan": ("#0e2536", "#14354d", "#0a1c29", "#7dd3fc", "#23648e"),
     "success": ("#178a4e", "#1fa35d", "#12703f", "#ffffff", "#2bc273"),
     "danger": ("#cc3344", "#e04354", "#a82635", "#ffffff", "#eb5b6b"),
     "danger_soft": ("#241115", "#34171d", "#1b0c0f", "#f87171", "#4a1e26"),
     "blue": ("#2563eb", "#3b82f6", "#1d4ed8", "#ffffff", "#528bf8"),
-    "disabled": ("#13161d", "#13161d", "#13161d", "#555e70", "#202530"),
+    "disabled": ("#13161d", "#13161d", "#13161d", "#647087", "#202530"),
 }
 
 _QUEST_ID_RE = re.compile(r"quest_id=(\d+)")
@@ -853,3 +873,141 @@ class ScrollableFrame(tk.Frame):
 
     def _on_canvas_configure(self, event) -> None:
         self.canvas.itemconfigure(self._win_id, width=event.width)
+
+
+class VectorIcon(tk.Canvas):
+    """零依赖 1.5px 线型矢量图标组件（基于 24x24 标准化坐标映射）。"""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        name: str,
+        *,
+        size: int = 16,
+        fg: str = COLORS["muted"],
+        bg: str | None = None,
+        stroke: float = 1.5,
+        cursor: str = "",
+    ) -> None:
+        self._icon_name = name
+        self._size = max(10, int(size))
+        self._fg = fg
+        self._bg = bg if bg is not None else _widget_bg(parent, COLORS["nav_bg"])
+        self._stroke = max(1.0, float(stroke))
+        self._used_fallback = False
+        kw: dict[str, object] = {
+            "width": self._size,
+            "height": self._size,
+            "bg": self._bg,
+            "highlightthickness": 0,
+            "borderwidth": 0,
+        }
+        if cursor:
+            kw["cursor"] = cursor
+        super().__init__(parent, **kw)  # type: ignore[arg-type]
+        self._draw()
+
+    @property
+    def icon_name(self) -> str:
+        return self._icon_name
+
+    def set_color(self, fg: str) -> None:
+        if fg != self._fg:
+            self._fg = fg
+            self._draw()
+
+    def set_bg(self, bg: str) -> None:
+        if bg != self._bg:
+            self._bg = bg
+            self.configure(bg=bg)
+            self._draw()
+
+    def _p(self, x: float, y: float) -> tuple[float, float]:
+        pad = 1.0
+        span = max(4.0, self._size - pad * 2)
+        return pad + (x / 24.0) * span, pad + (y / 24.0) * span
+
+    def _line(self, *pts: tuple[float, float], close: bool = False) -> None:
+        flat: list[float] = []
+        for x, y in pts:
+            px, py = self._p(x, y)
+            flat.extend((px, py))
+        if close and pts:
+            px, py = self._p(pts[0][0], pts[0][1])
+            flat.extend((px, py))
+        self.create_line(
+            *flat,
+            fill=self._fg,
+            width=self._stroke,
+            capstyle="round",
+            joinstyle="round",
+        )
+
+    def _oval(self, x1: float, y1: float, x2: float, y2: float, *, fill: str = "") -> None:
+        px1, py1 = self._p(x1, y1)
+        px2, py2 = self._p(x2, y2)
+        self.create_oval(px1, py1, px2, py2, outline=self._fg, fill=fill, width=self._stroke)
+
+    def _draw(self) -> None:
+        self.delete("all")
+        self._used_fallback = False
+        n = self._icon_name
+        if n == "zap":
+            self._line((13, 2), (3, 14), (12, 14), (11, 22), (21, 10), (12, 10), close=True)
+        elif n == "repeat":
+            self._line((4, 8), (20, 8))
+            self._line((17, 5), (20, 8), (17, 11))
+            self._line((20, 16), (4, 16))
+            self._line((7, 13), (4, 16), (7, 19))
+        elif n == "swords":
+            self._line((4, 20), (19, 5))
+            self._line((16, 4), (20, 4), (20, 8))
+            self._line((6, 14), (10, 18))
+            self._line((20, 20), (5, 5))
+            self._line((4, 8), (4, 4), (8, 4))
+            self._line((14, 18), (18, 14))
+        elif n == "sparkles":
+            self._line((12, 2), (14, 9), (21, 11), (14, 13), (12, 20), (10, 13), (3, 11), (10, 9), close=True)
+            self._line((19, 16), (19, 21))
+            self._line((16.5, 18.5), (21.5, 18.5))
+        elif n == "inbox":
+            self._line((3, 13), (9, 13), (10.5, 16), (13.5, 16), (15, 13), (21, 13))
+            self._line((5.5, 5), (18.5, 5), (21, 13), (21, 19), (3, 19), (3, 13), close=True)
+        elif n == "chart":
+            self._line((6, 20), (6, 13))
+            self._line((12, 20), (12, 5))
+            self._line((18, 20), (18, 9))
+            self._line((3, 20), (21, 20))
+        elif n == "sliders":
+            self._line((4, 6), (20, 6))
+            self._line((4, 12), (20, 12))
+            self._line((4, 18), (20, 18))
+            self._oval(7, 4, 11, 8, fill=self._bg)
+            self._oval(13, 10, 17, 14, fill=self._bg)
+            self._oval(8, 16, 12, 20, fill=self._bg)
+        elif n == "terminal":
+            self._line((4, 6), (10, 12), (4, 18))
+            self._line((12, 18), (20, 18))
+        elif n == "mail":
+            self._line((3, 5), (21, 5), (21, 19), (3, 19), close=True)
+            self._line((3, 6), (12, 13), (21, 6))
+        elif n == "alert":
+            self._line((12, 3), (22, 20), (2, 20), close=True)
+            self._line((12, 9), (12, 14))
+            self._oval(11.3, 16.3, 12.7, 17.7, fill=self._fg)
+        elif n == "search":
+            self._oval(4, 4, 16, 16)
+            self._line((15, 15), (20, 20))
+        elif n == "collapse":
+            self._line((5, 12), (19, 12))
+        elif n == "expand":
+            self._line((5, 12), (19, 12))
+            self._line((12, 5), (12, 19))
+        elif n == "close":
+            self._line((6, 6), (18, 18))
+            self._line((18, 6), (6, 18))
+        else:
+            self._used_fallback = True
+            self._oval(4, 4, 20, 20)
+            self._line((12, 10), (12, 16))
+            self._oval(11.3, 7.3, 12.7, 8.7, fill=self._fg)

@@ -361,7 +361,7 @@ class TestHubArtifactSettingsSync(unittest.TestCase):
         app = HubApp.__new__(HubApp)
         app.root = self.root
         app.config = self.cfg
-        app._active_tab = "superkey"
+        app._active_tab = "artifact"
         app._settings_built = True
         app._art_strat_label_by_key = {k: lbl for k, lbl in ARTIFACT_STRATEGIES}
         app._art_strat_key_by_label = {lbl: k for k, lbl in ARTIFACT_STRATEGIES}
@@ -407,11 +407,10 @@ class TestHubArtifactSettingsSync(unittest.TestCase):
     def test_stale_settings_cache_cannot_overwrite_from_superkey_tab(self) -> None:
         self.cfg.set("artifact_target_skill", 3, persist=False)
         self.app._setting_widgets["artifact_target_skill"].set("4")
-        self.app._active_tab = "superkey"
-
-        self.app._commit_all_settings()
-
-        self.assertEqual(self.cfg.get("artifact_target_skill"), 3)
+        for tab_name in ("superkey", "artifact"):
+            self.app._active_tab = tab_name
+            self.app._commit_all_settings()
+            self.assertEqual(self.cfg.get("artifact_target_skill"), 3)
 
     def test_settings_tab_commit_syncs_back_to_artifact_card(self) -> None:
         self.app._active_tab = "settings"

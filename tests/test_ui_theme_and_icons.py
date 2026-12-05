@@ -219,9 +219,73 @@ class TestUiThemeAndIcons(unittest.TestCase):
                 self.assertEqual(int(skill_children[0].grid_info()["column"]), 0)
                 self.assertEqual(int(skill_children[1].grid_info()["column"]), 1)
 
-                for key, _, _ in HubApp.TABS:
+                from ui.theme import VectorIcon
+
+                for key, icon_key, _ in HubApp.TABS:
+                    self.assertTrue(icon_key.isascii(), f"侧栏图标应为矢量键名而非 Emoji: {icon_key}")
                     app._switch_tab(key)  # noqa: SLF001
                     app.root.update_idletasks()
+                    ic_w = app._nav_items[key][2]  # noqa: SLF001
+                    self.assertIsInstance(ic_w, VectorIcon)
+                    self.assertEqual(ic_w.icon_name, icon_key)
+                    self.assertFalse(ic_w._used_fallback, f"图标 {icon_key} 退化到了兜底圆圈")  # noqa: SLF001
+                    self.assertGreaterEqual(len(ic_w.find_all()), 1)
+                self.assertEqual(len(HubApp.TABS), 8)
+                self.assertIn("artifact", [k for k, _, _ in HubApp.TABS])
+
+                # 验证邮件/警告/搜索矢量图标也不触发兜底圆圈
+                for extra_icon in ("mail", "alert", "search"):
+                    vi = VectorIcon(app.root, extra_icon, size=16)
+                    self.assertEqual(vi.icon_name, extra_icon)
+                    self.assertFalse(vi._used_fallback, f"图标 {extra_icon} 退化到了兜底圆圈")  # noqa: SLF001
+                    self.assertGreaterEqual(len(vi.find_all()), 1)
+                    vi.destroy()
+
+                # 侧栏活跃模块指示点（开启时绘制圆点，关闭时清空）
+                engine.superkey.start("attack")
+                app._refresh_ui()  # noqa: SLF001
+                self.assertGreater(len(app._nav_items["superkey"][4].find_all()), 0)  # noqa: SLF001
+                engine.superkey.stop("测试")
+                app._refresh_ui()  # noqa: SLF001
+                self.assertEqual(len(app._nav_items["superkey"][4].find_all()), 0)  # noqa: SLF001
+
+                # 悬浮条宽度压缩至 ~75%（<=110px @1.0x DPI）、OFF 中性灰、FullAuto 天青蓝、顶栏仅保留标题
+                app.floating.update_idletasks()
+                self.assertLessEqual(app.floating.winfo_reqwidth(), int(round(110 * app.floating._scale)))  # noqa: SLF001
+                self.assertFalse(hasattr(app.floating, "conn_dot"))
+                self.assertFalse(hasattr(app.floating, "collapse_btn"))
+                hdr_children = app.floating.header_frame.winfo_children()
+                self.assertEqual(len(hdr_children), 1)
+                self.assertEqual(hdr_children[0].cget("text"), APP_NAME)
+                self.assertEqual(app.floating.sk_btn._bg, COLORS["pill_off_bg"])  # noqa: SLF001
+                engine.superkey.start("full")
+                app.floating.refresh()
+                self.assertEqual(app.floating.sk_btn._bg, COLORS["cyan_soft"])  # noqa: SLF001
+                engine.superkey.stop("测试")
+
+                # 全局设定检索与分类过滤（不销毁 _setting_widgets）
+                app._switch_tab("settings")  # noqa: SLF001
+                app._settings_search_var.set("Telegram")  # noqa: SLF001
+                app.root.update_idletasks()
+                self.assertIn("tg_enabled", app._setting_widgets)  # noqa: SLF001
+                app._settings_search_var.set("")  # noqa: SLF001
+
+                # 运行日志级别过滤与关键字检索
+                app._switch_tab("logs")  # noqa: SLF001
+                log.info("Core", "normal_info_line")
+                log.warn("Popup", "warn_popup_line")
+                app._drain_logs()  # noqa: SLF001
+                app._set_log_level_filter("WARN")  # noqa: SLF001
+                txt_warn = app.full_log.get("1.0", "end-1c")
+                self.assertIn("warn_popup_line", txt_warn)
+                self.assertNotIn("normal_info_line", txt_warn)
+                app._set_log_level_filter("ALL")  # noqa: SLF001
+
+                # 肝度统计 KPI 置顶（位于月历卡片之前）
+                app._switch_tab("farm")  # noqa: SLF001
+                children = app.farm_panel.sf.inner.winfo_children()
+                self.assertLess(children.index(app.farm_panel._kpi_row), children.index(app.farm_panel._cal_card))  # noqa: SLF001
+
                 app._refresh_ui()  # noqa: SLF001
                 app.floating.refresh()
                 app.root.update()

@@ -30,12 +30,14 @@ from core.session import GbfSession
 __all__ = ["LoopModule"]
 
 _RAID_HASH_RE = re.compile(r"#raid(?:_multi)?/(\d+)")
+_RESULT_INDEX_ID_RE = re.compile(r"/result(?:multi)?/content/index/(\d+)", re.I)
+_RESULT_HASH_ID_RE = re.compile(r"#result(?:_multi)?/(\d+)", re.I)
 
 
 class LoopModule:
     RESCUE_COOLDOWN_S = 30.0
     WAVE_COOLDOWN_S = 4.0
-    RESULT_STUCK_GRACE_S = 2.5
+    RESULT_STUCK_GRACE_S = 3.0
 
     def __init__(
         self,
@@ -59,6 +61,9 @@ class LoopModule:
         self._win_is_last_raid = False
         self._win_ev = threading.Event()
         self._decision_gen = 0
+        self._reloaded_for_turn = False
+        self._last_settled_result_rid = ""
+        self._last_settled_result_at = 0.0
 
         # 当前场次信息（由 start.json / hash 更新）
         self._cur_raid_id = ""
@@ -80,6 +85,7 @@ class LoopModule:
         self.session.add_hash_listener(self._on_hash_changed)
         self.network.subscribe_battle_start(self._on_battle_start)
         self.network.subscribe_battle_action(self._on_battle_action)
+        self.network.subscribe_result_index_200(self._on_result_index_200)
 
     # ---------------- helpers ----------------
 
@@ -121,6 +127,14 @@ class LoopModule:
 
     # ---------------- event callbacks ----------------
 
+    def _on_result_index_200(self, path: str) -> None:
+        m = _RESULT_INDEX_ID_RE.search(path or "")
+        if not m:
+            return
+        with self._lock:
+            self._last_settled_result_rid = m.group(1)
+            self._last_settled_result_at = time.monotonic()
+
     def _on_hash_changed(self, old_hash: str, new_hash: str) -> None:
         phase = self._phase_of(new_hash)
         now = time.monotonic()
@@ -130,6 +144,7 @@ class LoopModule:
             self._win_is_last_raid = False
             self._win_ev.clear()
             self._decision_gen += 1
+            self._reloaded_for_turn = False
             self._last_wave_info = {"isWave": False, "current": 0, "max": 0}
             if phase == "result":
                 self._result_entered_at = now
@@ -177,6 +192,7 @@ class LoopModule:
             self._win_is_last_raid = ev.is_last_raid
             self._win_ev.set()
             already_acted = self._acted
+            reloaded_for_turn = self._reloaded_for_turn
             wave_info = dict(self._last_wave_info)
             rid = self._cur_raid_id
             is_m = self._cur_is_multi
@@ -186,12 +202,25 @@ class LoopModule:
         cur_hash = self.session.current_hash or ""
         if "#raid" not in cur_hash or "#result" in cur_hash:
             return
-        if already_acted:
-            return
 
         # 多 Wave 本仅在 is_last_raid=True 时走 WIN 快通道；非 Wave 本直接走 WIN 快通道
         if wave_info.get("isWave") and not ev.is_last_raid:
             self.log.debug("Loop", "多 Wave 非终局 WIN 信号，等待 Wave 流转")
+            return
+
+        if already_acted:
+            if reloaded_for_turn:
+                with self._lock:
+                    if not self._reloaded_for_turn:
+                        return
+                    self._reloaded_for_turn = False
+                    self._decision_gen += 1
+                self.stats["wins"] += 1
+                self.log.info("Loop", f"A出去刷新后迟到 WIN ({ev.kind}) → 接管结算跳")
+                self.navigator.arm_after_reload_win(
+                    self.target_url,
+                    reason=f"迟到WIN接管:{ev.kind}",
+                )
             return
 
         with self._lock:
@@ -285,18 +314,31 @@ class LoopModule:
         if self.navigator.is_navigating:
             return
         now = time.monotonic()
+        m_hash = _RESULT_HASH_ID_RE.search(cur_hash or "")
+        cur_rid = m_hash.group(1) if m_hash else ""
         with self._lock:
             if self._acted:
                 return
             if self._result_entered_at is None:
                 self._result_entered_at = now
                 return
-            if (now - self._result_entered_at) < self.RESULT_STUCK_GRACE_S:
+            stayed = now - self._result_entered_at
+            body_settled = bool(
+                cur_rid
+                and cur_rid == self._last_settled_result_rid
+                and (now - self._last_settled_result_at) < 30.0
+                and stayed >= 0.2
+            )
+            if not body_settled and stayed < self.RESULT_STUCK_GRACE_S:
                 return
             self._acted = True
         self.stats["rescues"] += 1
-        self.log.info("Loop", f"结算页滞留超 {self.RESULT_STUCK_GRACE_S:.1f}s → 补跳目标 URL")
-        self.navigator.jump_single(self.target_url, reason="结算页滞留补跳")
+        if body_settled:
+            self.log.info("Loop", "结算页响应体已入账 → 补跳目标 URL")
+            self.navigator.jump_single(self.target_url, reason="结算页入账补跳")
+        else:
+            self.log.info("Loop", f"结算页滞留超 {self.RESULT_STUCK_GRACE_S:.1f}s → 补跳目标 URL")
+            self.navigator.jump_single(self.target_url, reason="结算页滞留补跳")
 
     def _handle_raid_turn(self, info: dict, cur_hash: str) -> None:
         if self.navigator.is_navigating:
@@ -337,8 +379,8 @@ class LoopModule:
             return
 
         # 非 Wave 本：已 A 出去 → 随机延时后二次裁决（胜→结算跳 / 未胜→F5 刷新跳动画）
-        w_min = int(self.config.get("attack_win_wait_min", 500))
-        w_max = max(w_min, int(self.config.get("attack_win_wait_max", 1000)))
+        w_min = int(self.config.get("attack_win_wait_min", 850))
+        w_max = max(w_min, int(self.config.get("attack_win_wait_max", 1350)))
         wait_ms = random.randint(max(50, w_min), max(50, w_max))
         self.log.debug("Loop", f"检测到已 A 出去，等待 {wait_ms}ms 二次裁决 WIN")
 
@@ -347,14 +389,16 @@ class LoopModule:
             self._win_ev.wait(timeout=wait_ms / 1000.0)
             if self.captcha.is_active or not self.is_locked_active:
                 return
+            if (self.session.current_hash or "") != cur_hash:
+                return
             with self._lock:
                 if self._decision_gen != gen:
                     return
                 won = self._win_received
                 cur_rid = self._cur_raid_id
                 cur_im = self._cur_is_multi
-            if (self.session.current_hash or "") != cur_hash:
-                return
+                if not won:
+                    self._reloaded_for_turn = True
             if won:
                 self.stats["wins"] += 1
                 self.log.info("Loop", "A 出去 + WIN → 周回结算跳")

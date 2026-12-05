@@ -251,7 +251,7 @@ class NetworkBus:
                 self._on_request_sent.append(fn)
 
     def subscribe_result_index_200(self, fn: Callable[[str], None]) -> None:
-        """fn(path) — 在 /result(multi)?/content/index/* 收到 HTTP 200 时毫秒级回调（不阻塞读线程）。"""
+        """fn(path) — 在 /result(multi)?/content/index/* 响应体拉取并派发完 api_json（即肝度统计与出货通知入账后）回调（加载失败或解析异常时亦放行不阻塞）。"""
         with self._lock:
             if fn not in self._on_result_index_200:
                 self._on_result_index_200.append(fn)
@@ -326,8 +326,7 @@ class NetworkBus:
                 if status == 200 and _RESULT_INDEX_RE.match(path):
                     result_hit_path = path
             if result_hit_path:
-                self.log.debug(self._log_module, f"结算消费 200: {result_hit_path}")
-                self._emit(self._on_result_index_200, result_hit_path)
+                self.log.debug(self._log_module, f"结算响应头 200（等待响应体解析）: {result_hit_path}")
             return
 
         if method == "Network.loadingFinished":
@@ -339,11 +338,18 @@ class NetworkBus:
                 self._queue.put_nowait(rec)
             except queue.Full:
                 self.log.warn(self._log_module, "响应解析队列已满，丢弃一条旧响应")
+                if _RESULT_INDEX_RE.match(str(rec.get("path") or "")):
+                    self._emit(self._on_result_index_200, str(rec["path"]))
             return
 
         if method == "Network.loadingFailed":
             with self._lock:
-                self._tracked.pop(rid, None)
+                rec = self._tracked.pop(rid, None)
+            if rec is not None and rec.get("status") == 200:
+                fpath = str(rec.get("path") or "")
+                if _RESULT_INDEX_RE.match(fpath):
+                    self.log.debug(self._log_module, f"结算加载中断（放行）: {fpath}")
+                    self._emit(self._on_result_index_200, fpath)
 
     # ---------------- worker thread (safe to call Network.getResponseBody) ----------------
 
@@ -358,52 +364,69 @@ class NetworkBus:
             self._process_record(rec)
 
     def _process_record(self, rec: dict[str, Any]) -> None:
-        client = self.session.client
-        if client is None or not client.alive:
-            return
         rid = rec["rid"]
         url = rec["url"]
         path = rec["path"]
-
+        is_result_index = bool(_RESULT_INDEX_RE.match(path))
+        api_emitted = False
         post_data = rec.get("postData")
-        if post_data is None and rec.get("hasPostData"):
-            try:
-                pd_res = client.call("Network.getRequestPostData", {"requestId": rid}, timeout=3.0)
-                post_data = pd_res.get("postData")
-            except (CdpError, OSError):
-                pass
+        data: dict[str, Any] | None = None
 
         try:
-            body_res = client.call("Network.getResponseBody", {"requestId": rid}, timeout=5.0)
-        except (CdpError, OSError):
-            return
-
-        raw_body = body_res.get("body")
-        if not raw_body:
-            return
-        if body_res.get("base64Encoded"):
-            try:
-                raw_body = base64.b64decode(raw_body).decode("utf-8", errors="replace")
-            except Exception:  # noqa: BLE001
+            client = self.session.client
+            if client is None or not client.alive:
                 return
 
-        try:
-            data = json.loads(raw_body)
-        except ValueError:
-            return
-        if not isinstance(data, dict):
-            return
+            if post_data is None and rec.get("hasPostData"):
+                try:
+                    pd_res = client.call("Network.getRequestPostData", {"requestId": rid}, timeout=3.0)
+                    post_data = pd_res.get("postData")
+                except (CdpError, OSError):
+                    pass
 
-        self.log.debug(self._log_module, f"200 {path}")
+            try:
+                body_res = client.call("Network.getResponseBody", {"requestId": rid}, timeout=5.0)
+            except (CdpError, OSError):
+                return
 
-        # 1. 全量白名单 API 事件
-        api_ev = ApiJsonEvent(
-            url=url,
-            path=path,
-            request_data=post_data,
-            response_data=data,
-        )
-        self._emit(self._on_api_json, api_ev)
+            raw_body = body_res.get("body")
+            if not raw_body:
+                return
+            if body_res.get("base64Encoded"):
+                try:
+                    raw_body = base64.b64decode(raw_body).decode("utf-8", errors="replace")
+                except Exception:  # noqa: BLE001
+                    return
+
+            try:
+                parsed = json.loads(raw_body)
+            except ValueError:
+                return
+            if not isinstance(parsed, dict):
+                return
+            data = parsed
+
+            self.log.debug(self._log_module, f"200 {path}")
+
+            # 1. 全量白名单 API 事件
+            api_ev = ApiJsonEvent(
+                url=url,
+                path=path,
+                request_data=post_data,
+                response_data=data,
+            )
+            self._emit(self._on_api_json, api_ev)
+            api_emitted = True
+        finally:
+            if is_result_index:
+                if api_emitted:
+                    self.log.debug(self._log_module, f"结算消费 200（响应体已入账）: {path}")
+                else:
+                    self.log.debug(self._log_module, f"结算消费 200（响应体未就绪，放行）: {path}")
+                self._emit(self._on_result_index_200, path)
+
+        if data is None:
+            return
 
         # 2. 战斗进场 start.json（毫秒级 Boss 识别源 + 技能字典 + 开幕贡献）
         if _START_RE.search(path):

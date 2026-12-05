@@ -319,6 +319,21 @@ class Phase1Tests(unittest.TestCase):
 
             app._refresh_ui()  # noqa: SLF001
             app.root.update()
+
+            # 验证 SuperKey 面板「实时动态」(mini_log) 仅输出 SuperKey 相关日志，full_log 保留全量
+            self.log.info("SuperKey", "仅SuperKey可见测试")
+            self.log.info("Loop", "周回测试日志")
+            self.log.info("AutoCollect", "收菜测试日志")
+            self.log.info("Network:main", "网络测试日志")
+            app._drain_logs()  # noqa: SLF001
+            mini_text = app.mini_log.get("1.0", "end")
+            full_text = app.full_log.get("1.0", "end")
+            self.assertIn("仅SuperKey可见测试", mini_text)
+            self.assertNotIn("周回测试日志", mini_text)
+            self.assertNotIn("收菜测试日志", mini_text)
+            self.assertNotIn("网络测试日志", mini_text)
+            for msg in ("仅SuperKey可见测试", "周回测试日志", "收菜测试日志", "网络测试日志"):
+                self.assertIn(msg, full_text)
         finally:
             app.hotkeys.stop()
             app.root.destroy()
@@ -482,6 +497,101 @@ class Phase1Tests(unittest.TestCase):
         sk.on_page_info({"page": "other", "hash": "#result/661122"})
         self.assertFalse(sk.enabled)
         self.assertFalse(sk.is_draining)
+
+    def test_superkey_full_button_score_uses_clip_and_throttles(self) -> None:
+        """FULL 像素检测仅截按钮 clip 局部区域，A 出去时跳过，且亮起后降频到 2s。"""
+        import base64
+        import struct
+        import zlib
+
+        def make_solid_png(w: int, h: int, r: int, g: int, b: int) -> bytes:
+            def chunk(ctype: bytes, data: bytes) -> bytes:
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            row = b"\x00" + bytes([r, g, b]) * w
+            idat = zlib.compress(row * h)
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+        png_b64 = base64.b64encode(make_solid_png(4, 4, 180, 160, 120)).decode("ascii")
+        sess, _net, _nav, sk = self._make_superkey()
+        fake = FakeClient(cur_hash="#raid_multi/777")
+        orig_call = fake.call
+
+        def fake_call(method: str, params: dict | None = None, timeout: float = 10.0) -> dict:
+            res = orig_call(method, params, timeout)
+            if method == "Page.captureScreenshot":
+                return {"data": png_b64}
+            return res
+
+        fake.call = fake_call  # type: ignore[method-assign]
+        sess._client = fake  # noqa: SLF001
+
+        rgb, bright = sk.full_button_score({"x": 100.0, "y": 200.0, "w": 80.0, "h": 40.0, "sx": 10.0, "sy": 20.0})
+        self.assertEqual(rgb, (180, 160, 120))
+        self.assertEqual(bright, 153)
+        shot_calls = [p for m, p in fake.calls if m == "Page.captureScreenshot"]
+        self.assertEqual(len(shot_calls), 1)
+        clip = shot_calls[0]["clip"]
+        self.assertAlmostEqual(clip["x"], 122.0)
+        self.assertAlmostEqual(clip["y"], 230.0)
+        self.assertAlmostEqual(clip["width"], 56.0)
+        self.assertAlmostEqual(clip["height"], 22.0)
+        self.assertEqual(clip["scale"], 1)
+
+        # 验证 _handle_raid：attackDispatched=True 跳过截图；full_state=='on' 后 0.6s 内不再截图，满 2s 才复查
+        fake.calls.clear()
+        sess.update_location(hash_str="#raid_multi/777")
+        sk.start("full")
+        full_box = {"x": 100.0, "y": 200.0, "w": 80.0, "h": 40.0, "sx": 0.0, "sy": 0.0}
+        # 先进入 FIGHTING 态
+        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box})
+        ctx = sk.active_battle
+        assert ctx is not None
+        ctx.full_vis_since = time.monotonic() - 1.0
+
+        # 已 A 出去时不截图
+        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "attackDispatched": True})
+        self.assertEqual(len([m for m, _ in fake.calls if m == "Page.captureScreenshot"]), 0)
+
+        # 未 A 出去且 full_state 未亮：首次检测触发截图并置 full_state="on"
+        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "attackDispatched": False})
+        self.assertEqual(len([m for m, _ in fake.calls if m == "Page.captureScreenshot"]), 1)
+        self.assertEqual(ctx.full_state, "on")
+
+        # 仅过 0.6s（< 2.0s）不触发第二次截图
+        ctx.full_probe_at = time.monotonic() - 0.6
+        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "attackDispatched": False})
+        self.assertEqual(len([m for m, _ in fake.calls if m == "Page.captureScreenshot"]), 1)
+
+        # 超过 2.0s 后允许降频复查
+        ctx.full_probe_at = time.monotonic() - 2.1
+        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "attackDispatched": False})
+        self.assertEqual(len([m for m, _ in fake.calls if m == "Page.captureScreenshot"]), 2)
+
+    def test_superkey_phase2_stays_inside_safe_tap_region(self) -> None:
+        """READY 连点严格内缩在 .main-tap-area 中央安全区，绝不误点左侧 Mobage 栏或底部导航栏。"""
+        from modules.superkey import BattleCtx
+
+        sess, _net, _nav, sk = self._make_superkey()
+        sk.dry_run = False
+        clicks: list[tuple[float, float]] = []
+        sk.click = lambda x, y, hold_ms=0.0: clicks.append((x, y))  # type: ignore[method-assign]
+        sk.sleep_jitter = MagicMock()  # type: ignore[method-assign]
+        sess.update_location(hash_str="#raid_multi/777")
+        sk.start("full")
+        ctx = BattleCtx("#raid_multi/777")
+        tap = {"x": 64.0, "y": 180.0, "w": 480.0, "h": 260.0}
+
+        for _ in range(200):
+            sk._phase2(ctx, tap, vw=657.0, vh=720.0)  # noqa: SLF001
+
+        self.assertEqual(len(clicks), 200)
+        for px, py in clicks:
+            self.assertGreaterEqual(px, 131.0)
+            self.assertLessEqual(px, 477.0)
+            self.assertGreaterEqual(py, 212.0)
+            self.assertLessEqual(py, 408.0)
 
 
 if __name__ == "__main__":

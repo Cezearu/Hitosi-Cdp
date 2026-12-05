@@ -2,6 +2,23 @@
 
 本项目采用 [Semantic Versioning](https://semver.org/lang/zh-CN/)（`vMAJOR.MINOR.PATCH`）。
 
+## [1.1.0] - 2026-12-06
+
+### Added
+- **纯矢量图标体系与 8 页独立导航**（`ui/theme.py`、`ui/hub_window.py`）：引入自绘 `VectorIcon` 矢量图标全面替代 Emoji；将「圣遗物自动强化」独立为专属导航页（共 8 个 Tab），侧边栏新增活跃模块实时指示点。
+- **全局设定检索与运行日志高级筛选**（`ui/hub_window.py`）：全局设定新增关键字检索与分类过滤；运行日志新增日志级别（`ALL` / `INFO` / `WARN` / `ERROR` / `DEBUG`）快捷筛选与关键字搜索。
+- **迟到 WIN 接管机制**（`core/navigator.py`、`modules/loop.py`）：新增 `Navigator.arm_after_reload_win()`，当「A 出去」刚发出单次 F5 刷新后迟到 `WIN` 到达时直接接管结算二段跳，避免重复刷新或滞留结算页。
+
+### Changed
+- **悬浮条紧凑重构**（`ui/floating_panel.py`）：宽度压缩至约 75%，顶栏仅保留程序名，关闭态改用中性灰、FullAuto 改用天青蓝。
+- **信息层级与动态过滤优化**（`ui/farm_panel.py`、`ui/hub_window.py`）：肝度统计四项概览 KPI 卡置顶至月历卡片之前；SuperKey 面板「实时动态」改为仅展示 `SuperKey` 相关日志（完整日志页保留全量）。
+- **稳健周回时序默认值**（`core/config.py`、`core/navigator.py`、`modules/loop.py`）：针对网络波动调优默认时序（`jump_delay` `200~380ms`、`after_result` `120~260ms`、`result_wait_timeout` `6000ms`、`attack_win_wait` `850~1350ms`、结算滞留兜底宽限 `3.0s`）。
+
+### Fixed
+- **消除 FULL 亮度检测引起的 GIL 卡顿**（`modules/superkey.py`）：`full_button_score()` 改用 CDP `Page.captureScreenshot` 的 `clip` 局部截图仅截取按钮内部区域（含页面滚动偏移），并跳过已 A 出去阶段的检测；确认 FULL 亮起后探测间隔从 `0.45s` 降频至 `2.0s`。
+- **根治正常二段跳掉落漏统计**（`core/network_bus.py`、`core/navigator.py`、`modules/loop.py`）：结算 200 放行信号从 `Network.responseReceived` 后移至 `loadingFinished` + `getResponseBody` 解析并派发完 `api_json`（肝度统计与出货通知入账）后触发；意外落入结算页时亦等待响应体入账后再补跳。
+- **修复 READY 连点误触左侧 Mobage 侧边栏与底部导航栏**（`modules/superkey.py`）：`_phase2()` 落点由 `scale_x=1.0, scale_y=3.0` 收紧至 `.main-tap-area` 中央安全区 `scale_x=0.72, scale_y=0.75`，补齐 `.main-tap-area` 高度校验，并将 FULL 兜底点击内缩 `inset=0.10`。
+
 ## [1.0.1] - 2026-12-06
 
 ### Added

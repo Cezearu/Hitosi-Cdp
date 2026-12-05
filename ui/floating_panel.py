@@ -55,92 +55,86 @@ class FloatingPanel(tk.Toplevel):
 
     def _build_ui(self) -> None:
         bg = COLORS["float_bg"]
-        outer = tk.Frame(self, bg=bg, padx=self._s(9), pady=self._s(8))
+        outer = tk.Frame(self, bg=bg, padx=self._s(5), pady=self._s(5))
         outer.pack(padx=1, pady=1, fill="both", expand=True)
 
-        # ---- 顶部拖拽栏 + 状态点 + 隐藏按钮 ----
-        header = tk.Frame(outer, bg=bg, cursor="fleur")
-        header.pack(fill="x", pady=(0, self._s(6)))
+        # ---- 顶部纯标题拖拽栏 ----
+        self.header_frame = tk.Frame(outer, bg=bg, cursor="fleur")
+        self.header_frame.pack(fill="x", pady=(0, self._s(3)))
 
-        self.conn_dot = tk.Label(header, text="●", bg=bg, fg="#565f73", font=(FONT_UI, 9))
-        self.conn_dot.pack(side="left")
-
-        title = tk.Label(
-            header, text=APP_NAME, bg=bg, fg=COLORS["fg"],
-            font=(FONT_UI, 9, "bold"), cursor="fleur",
+        self.title_lbl = tk.Label(
+            self.header_frame, text=APP_NAME, bg=bg, fg=COLORS["fg"],
+            font=(FONT_UI, 8, "bold"), cursor="fleur", anchor="center", padx=0, pady=0, bd=0,
         )
-        title.pack(side="left", padx=(self._s(4), 0))
+        self.title_lbl.pack(fill="x")
 
-        hide_btn = tk.Label(
-            header, text="×", bg=bg, fg=COLORS["muted"],
-            font=(FONT_UI, 10, "bold"), cursor="hand2", padx=self._s(3),
-        )
-        hide_btn.pack(side="right")
-        hide_btn.bind("<Button-1>", lambda _e: self.hide_panel())
-        hide_btn.bind("<Enter>", lambda _e: hide_btn.configure(fg=COLORS["red_fg"]))
-        hide_btn.bind("<Leave>", lambda _e: hide_btn.configure(fg=COLORS["muted"]))
-
-        for w in (header, title, self.conn_dot):
+        for w in (self.header_frame, self.title_lbl):
             w.bind("<ButtonPress-1>", self._drag_start)
             w.bind("<B1-Motion>", self._drag_move)
             w.bind("<ButtonRelease-1>", self._drag_end)
 
-        tk.Frame(outer, bg=COLORS["border"], height=1).pack(fill="x", pady=(0, self._s(6)))
+        self.body_frame = tk.Frame(outer, bg=bg)
+        self.body_frame.pack(fill="x")
 
-        min_w = self._s(94)
+        tk.Frame(self.body_frame, bg=COLORS["border"], height=1).pack(fill="x", pady=(self._s(1), self._s(4)))
+
+        min_w = self._s(90)
 
         # ---- 超级按键快捷块 ----
-        tk.Label(outer, text="超级按键", bg=bg, fg=COLORS["muted"], font=(FONT_UI, 8)).pack()
+        tk.Label(self.body_frame, text="超级按键", bg=bg, fg=COLORS["muted"], font=(FONT_UI, 7)).pack()
         self.sk_btn = ModernButton(
-            outer,
+            self.body_frame,
             text="OFF",
             command=self._click_sk_left,
-            bg="#1d1114",
-            hover_bg="#2b171c",
-            active_bg="#160c0f",
-            fg=COLORS["red_fg"],
-            border="#52222c",
-            font=(FONT_UI, 10, "bold"),
-            padx=self._s(8),
-            pady=self._s(3),
-            radius=self._s(7),
+            bg=COLORS["pill_off_bg"],
+            hover_bg=COLORS["pill_off_hover"],
+            active_bg=COLORS["pill_off_active"],
+            fg=COLORS["pill_off_fg"],
+            border=COLORS["pill_off_border"],
+            font=(FONT_UI, 9, "bold"),
+            padx=self._s(4),
+            pady=self._s(2),
+            radius=self._s(6),
             min_width=min_w,
             expand_width=True,
         )
-        self.sk_btn.pack(fill="x", pady=(self._s(2), self._s(6)))
+        self.sk_btn.pack(fill="x", pady=(self._s(1), self._s(1)))
         self.sk_btn.bind("<Button-3>", self._click_sk_right)
+        tk.Label(
+            self.body_frame, text="左:Auto 右:Full", bg=bg, fg=COLORS["muted_dim"], font=(FONT_UI, 7),
+        ).pack(pady=(0, self._s(4)))
 
         # ---- 自动刷新（周回） ----
-        tk.Label(outer, text="自动刷新", bg=bg, fg=COLORS["muted"], font=(FONT_UI, 8)).pack()
+        tk.Label(self.body_frame, text="自动刷新", bg=bg, fg=COLORS["muted"], font=(FONT_UI, 7)).pack()
         self.loop_btn = ModernButton(
-            outer,
+            self.body_frame,
             text="OFF",
             command=self._toggle_loop,
-            bg="#1d1114",
-            hover_bg="#2b171c",
-            active_bg="#160c0f",
-            fg=COLORS["red_fg"],
-            border="#52222c",
-            font=(FONT_UI, 10, "bold"),
-            padx=self._s(8),
-            pady=self._s(3),
-            radius=self._s(7),
+            bg=COLORS["pill_off_bg"],
+            hover_bg=COLORS["pill_off_hover"],
+            active_bg=COLORS["pill_off_active"],
+            fg=COLORS["pill_off_fg"],
+            border=COLORS["pill_off_border"],
+            font=(FONT_UI, 9, "bold"),
+            padx=self._s(4),
+            pady=self._s(2),
+            radius=self._s(6),
             min_width=min_w,
             expand_width=True,
         )
-        self.loop_btn.pack(fill="x", pady=(self._s(2), self._s(6)))
+        self.loop_btn.pack(fill="x", pady=(self._s(1), self._s(4)))
 
         # ---- 目标 ID（点击跳转） ----
         target_box = tk.Frame(
-            outer, bg=COLORS["float_box"], padx=self._s(5), pady=self._s(5), cursor="hand2",
+            self.body_frame, bg=COLORS["float_box"], padx=self._s(4), pady=self._s(3), cursor="hand2",
             highlightthickness=1, highlightbackground=COLORS["border_strong"],
         )
-        target_box.pack(fill="x", pady=(0, self._s(6)))
-        t_lbl = tk.Label(target_box, text="目标 ID", bg=COLORS["float_box"], fg=COLORS["muted"], font=(FONT_UI, 8), cursor="hand2")
+        target_box.pack(fill="x", pady=(0, self._s(4)))
+        t_lbl = tk.Label(target_box, text="目标 ID", bg=COLORS["float_box"], fg=COLORS["muted"], font=(FONT_UI, 7), cursor="hand2")
         t_lbl.pack()
         self.target_id_lbl = tk.Label(
             target_box, text="未设定", bg=COLORS["float_box"], fg=COLORS["yellow"],
-            font=(FONT_MONO, 9, "bold"), wraplength=self._s(92), cursor="hand2",
+            font=(FONT_MONO, 8, "bold"), wraplength=self._s(78), cursor="hand2",
         )
         self.target_id_lbl.pack()
         for w in (target_box, t_lbl, self.target_id_lbl):
@@ -150,58 +144,58 @@ class FloatingPanel(tk.Toplevel):
 
         # ---- 锁定副本按钮（单击锁定，双击清除） ----
         self.lock_btn = ModernButton(
-            outer,
+            self.body_frame,
             text="请进选人页",
             command=self._click_lock,
             variant="disabled",
-            font=(FONT_UI, 9, "bold"),
-            padx=self._s(6),
-            pady=self._s(4),
-            radius=self._s(7),
+            font=(FONT_UI, 8, "bold"),
+            padx=self._s(3),
+            pady=self._s(3),
+            radius=self._s(6),
             min_width=min_w,
             expand_width=True,
             state="disabled",
         )
-        self.lock_btn.pack(fill="x", pady=(0, self._s(6)))
+        self.lock_btn.pack(fill="x", pady=(0, self._s(4)))
         self.lock_btn.bind("<Double-Button-1>", self._dblclick_lock)
 
         # ---- 河道加入区（受 autojoin_visible 控制显隐） ----
-        self.aj_frame = tk.Frame(outer, bg=bg)
+        self.aj_frame = tk.Frame(self.body_frame, bg=bg)
         self.aj_frame.pack(fill="x")
-        tk.Frame(self.aj_frame, bg=COLORS["border"], height=1).pack(fill="x", pady=(self._s(2), self._s(6)))
-        tk.Label(self.aj_frame, text="河道加入", bg=bg, fg=COLORS["muted"], font=(FONT_UI, 8)).pack()
+        tk.Frame(self.aj_frame, bg=COLORS["border"], height=1).pack(fill="x", pady=(self._s(1), self._s(4)))
+        tk.Label(self.aj_frame, text="河道加入", bg=bg, fg=COLORS["muted"], font=(FONT_UI, 7)).pack()
         self.aj_btn = ModernButton(
             self.aj_frame,
             text="OFF",
             command=self._toggle_aj,
-            bg="#1d1114",
-            hover_bg="#2b171c",
-            active_bg="#160c0f",
-            fg=COLORS["red_fg"],
-            border="#52222c",
-            font=(FONT_UI, 10, "bold"),
-            padx=self._s(8),
-            pady=self._s(3),
-            radius=self._s(7),
+            bg=COLORS["pill_off_bg"],
+            hover_bg=COLORS["pill_off_hover"],
+            active_bg=COLORS["pill_off_active"],
+            fg=COLORS["pill_off_fg"],
+            border=COLORS["pill_off_border"],
+            font=(FONT_UI, 9, "bold"),
+            padx=self._s(4),
+            pady=self._s(2),
+            radius=self._s(6),
             min_width=min_w,
             expand_width=True,
         )
-        self.aj_btn.pack(fill="x", pady=(self._s(2), self._s(6)))
+        self.aj_btn.pack(fill="x", pady=(self._s(1), self._s(4)))
 
         # ---- 打开主设置中心 ----
-        hub_btn = ModernButton(
-            outer,
-            text="⚙ 设置中心",
+        self.hub_btn = ModernButton(
+            self.body_frame,
+            text="设置中心",
             command=self._on_open_hub,
             variant="secondary",
             font=(FONT_UI, 8, "bold"),
-            padx=self._s(6),
-            pady=self._s(4),
-            radius=self._s(7),
+            padx=self._s(4),
+            pady=self._s(3),
+            radius=self._s(6),
             min_width=min_w,
             expand_width=True,
         )
-        hub_btn.pack(fill="x", pady=(self._s(2), 0))
+        self.hub_btn.pack(fill="x", pady=(self._s(1), 0))
 
     # ---------------- drag ----------------
 
@@ -269,8 +263,9 @@ class FloatingPanel(tk.Toplevel):
     # ---------------- periodic refresh ----------------
 
     @staticmethod
-    def _apply_pill_state(btn: ModernButton, active: bool, text: str) -> None:
-        if active:
+    def _apply_pill_state(btn: ModernButton, style_or_active: str | bool, text: str) -> None:
+        mode = style_or_active if isinstance(style_or_active, str) else ("teal" if style_or_active else "off")
+        if mode == "teal":
             btn.configure(
                 text=text,
                 bg="#0f2920",
@@ -279,14 +274,32 @@ class FloatingPanel(tk.Toplevel):
                 fg=COLORS["accent_text"],
                 border=COLORS["accent"],
             )
+        elif mode == "cyan":
+            btn.configure(
+                text=text,
+                bg=COLORS["cyan_soft"],
+                hover_bg="#14354d",
+                active_bg="#0a1c29",
+                fg=COLORS["cyan_fg"],
+                border=COLORS["cyan"],
+            )
+        elif mode == "amber":
+            btn.configure(
+                text=text,
+                bg=COLORS["yellow_soft"],
+                hover_bg="#3b2d10",
+                active_bg="#211808",
+                fg=COLORS["yellow_fg"],
+                border=COLORS["yellow"],
+            )
         else:
             btn.configure(
                 text=text,
-                bg="#1d1114",
-                hover_bg="#2b171c",
-                active_bg="#160c0f",
-                fg=COLORS["red_fg"],
-                border="#52222c",
+                bg=COLORS["pill_off_bg"],
+                hover_bg=COLORS["pill_off_hover"],
+                active_bg=COLORS["pill_off_active"],
+                fg=COLORS["pill_off_fg"],
+                border=COLORS["pill_off_border"],
             )
 
     def refresh(self) -> None:
@@ -296,6 +309,7 @@ class FloatingPanel(tk.Toplevel):
         connected = self.engine.session.connected
         sk_on = self.engine.superkey.enabled
         sk_mode = self.engine.superkey.mode
+        draining = self.engine.superkey.is_draining
         loop_on = bool(self.config.get("loop_enabled", False))
         target_url = str(self.config.get("loop_target_url", "") or "")
         in_supporter = "supporter" in (self.engine.last_hash or "")
@@ -303,24 +317,24 @@ class FloatingPanel(tk.Toplevel):
         aj_vis = bool(self.config.get("autojoin_visible", True))
         aj_on = bool(self.config.get("autojoin_enabled", False))
 
-        render_key = (captcha_on, connected, sk_on, sk_mode, loop_on, target_url, in_supporter, is_same, aj_vis, aj_on)
+        render_key = (
+            sk_on, sk_mode, draining,
+            loop_on, target_url, in_supporter, is_same, aj_vis, aj_on,
+        )
         if render_key == self._last_render_key:
             return
         self._last_render_key = render_key
 
-        if captcha_on:
-            self.conn_dot.configure(fg=COLORS["orange"])
-        elif connected:
-            self.conn_dot.configure(fg=COLORS["accent"])
+        if sk_on and draining:
+            sk_lbl, sk_style = "收尾中", "amber"
+        elif sk_on and sk_mode == "full":
+            sk_lbl, sk_style = "FullAuto", "cyan"
+        elif sk_on:
+            sk_lbl, sk_style = "仅Auto", "teal"
         else:
-            self.conn_dot.configure(fg="#565f73")
+            sk_lbl, sk_style = "OFF", "off"
 
-        if sk_on:
-            lbl = "FullAuto" if sk_mode == "full" else "仅Auto"
-            self._apply_pill_state(self.sk_btn, True, lbl)
-        else:
-            self._apply_pill_state(self.sk_btn, False, "OFF")
-
+        self._apply_pill_state(self.sk_btn, sk_style, sk_lbl)
         self._apply_pill_state(self.loop_btn, loop_on, "ON" if loop_on else "OFF")
 
         self.target_id_lbl.configure(text=parse_quest_id(target_url))
@@ -335,7 +349,7 @@ class FloatingPanel(tk.Toplevel):
             self.lock_btn.configure(text="请进选人页", variant="disabled", state="disabled")
 
         if aj_vis and not self.aj_frame.winfo_ismapped():
-            self.aj_frame.pack(fill="x", before=self.aj_frame.master.winfo_children()[-1])
+            self.aj_frame.pack(fill="x", before=self.hub_btn)
         elif not aj_vis and self.aj_frame.winfo_ismapped():
             self.aj_frame.pack_forget()
 

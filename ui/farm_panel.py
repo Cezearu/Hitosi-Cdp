@@ -161,9 +161,30 @@ class FarmPanel(tk.Frame):
         self.sf.pack(fill="both", expand=True)
         body = self.sf.inner
 
-        # 1. 月历卡片（仿原版 HitosiScript，展示每日 AP / BP，点击日期查看当日详情）
+        # 1. 四项概览 KPI 卡（置顶展示核心结果，再钻取月历日期）
+        kpi_row = tk.Frame(body, bg=COLORS["bg"])
+        kpi_row.pack(fill="x", pady=(0, self._s(8)))
+        self._kpi_row = kpi_row
+        self._kpi_labels: dict[str, tk.Label] = {}
+        kpi_defs = [
+            ("ap", "AP 消耗", COLORS["blue_fg"]),
+            ("aap", "AAP 消耗", COLORS["accent_text"]),
+            ("bp", "BP 消耗（豆子）", COLORS["yellow"]),
+            ("kills", "Boss 总击杀", COLORS["green_fg"]),
+        ]
+        for idx, (k, title, color) in enumerate(kpi_defs):
+            box = make_card(kpi_row, padx=self._s(11), pady=self._s(7))
+            box.pack(side="left", fill="x", expand=True, padx=(0 if idx == 0 else self._s(6), 0))
+            tk.Frame(box, bg=color, height=2).pack(fill="x", pady=(0, self._s(5)))
+            tk.Label(box, text=title, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(anchor="w")
+            val_lbl = tk.Label(box, text="0", bg=COLORS["card"], fg=color, font=(FONT_MONO, 14, "bold"))
+            val_lbl.pack(anchor="w")
+            self._kpi_labels[k] = val_lbl
+
+        # 2. 月历卡片（仿原版 HitosiScript，展示每日 AP / BP，点击日期查看当日详情）
         cal_card = make_card(body, padx=self._s(12), pady=self._s(9))
         cal_card.pack(fill="x", pady=(0, self._s(8)))
+        self._cal_card = cal_card
 
         cal_hdr = tk.Frame(cal_card, bg=COLORS["card"])
         cal_hdr.pack(fill="x", pady=(0, self._s(6)))
@@ -204,24 +225,6 @@ class FarmPanel(tk.Frame):
         self.cal_grid.pack(fill="x")
         for col in range(7):
             self.cal_grid.columnconfigure(col, weight=1, uniform="cal")
-
-        # 2. 四项概览 KPI 卡
-        kpi_row = tk.Frame(body, bg=COLORS["bg"])
-        kpi_row.pack(fill="x", pady=(0, self._s(8)))
-        self._kpi_labels: dict[str, tk.Label] = {}
-        kpi_defs = [
-            ("ap", "AP 消耗", COLORS["blue_fg"]),
-            ("aap", "AAP 消耗", COLORS["accent_text"]),
-            ("bp", "BP 消耗（豆子）", COLORS["yellow"]),
-            ("kills", "Boss 总击杀", COLORS["green_fg"]),
-        ]
-        for idx, (k, title, color) in enumerate(kpi_defs):
-            box = make_card(kpi_row, padx=self._s(11), pady=self._s(8))
-            box.pack(side="left", fill="x", expand=True, padx=(0 if idx == 0 else self._s(6), 0))
-            tk.Label(box, text=title, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(anchor="w")
-            val_lbl = tk.Label(box, text="0", bg=COLORS["card"], fg=color, font=(FONT_MONO, 14, "bold"))
-            val_lbl.pack(anchor="w")
-            self._kpi_labels[k] = val_lbl
 
         # 3. Boss 击杀次数卡片（仅显示头像，悬停气泡显示名称和等级）
         q_card = make_card(body, padx=self._s(12), pady=self._s(9))
@@ -356,7 +359,7 @@ class FarmPanel(tk.Frame):
 
                 num_lbl = tk.Label(
                     cell, text=str(day_dt.day), bg=COLORS["surface"],
-                    fg="#444c5e" if is_other else COLORS["fg"],
+                    fg=COLORS["muted_dim"] if is_other else COLORS["fg"],
                     font=(FONT_MONO, 9, "bold"), anchor="w", cursor="hand2",
                 )
                 num_lbl.pack(fill="x")
@@ -405,7 +408,16 @@ class FarmPanel(tk.Frame):
                 bg = COLORS["accent_soft"]
                 bd = COLORS["accent"]
             elif info:
-                bg = "#131720" if not is_other else "#0d1016"
+                if is_other:
+                    bg = "#0d1016"
+                else:
+                    score = int(info.get("ap", 0) or 0) + int(info.get("bp", 0) or 0) * 3
+                    if score >= 1200:
+                        bg = COLORS["heat_3"]
+                    elif score >= 600:
+                        bg = COLORS["heat_2"]
+                    else:
+                        bg = COLORS["heat_1"]
                 bd = COLORS["yellow"] if is_today else COLORS["border_strong"]
             else:
                 bg = COLORS["surface"] if not is_other else "#08090c"
@@ -414,7 +426,7 @@ class FarmPanel(tk.Frame):
             ref["frame"].configure(bg=bg, highlightbackground=bd)
             ref["num"].configure(
                 bg=bg,
-                fg=COLORS["yellow"] if is_today else ("#444c5e" if is_other else (COLORS["accent_text"] if is_sel else COLORS["fg"])),
+                fg=COLORS["yellow"] if is_today else (COLORS["muted_dim"] if is_other else (COLORS["accent_text"] if is_sel else COLORS["fg"])),
             )
             if info:
                 ap_v = info.get("ap", 0)
@@ -484,10 +496,10 @@ class FarmPanel(tk.Frame):
         nm = self._watch_name_var.get().strip()
         parsed = parse_watch_input(raw, name=nm)
         if not parsed:
-            self.watch_hint_lbl.configure(text="请输入有效的 GBF 物品图片链接或物品 ID", fg="#ff8a80")
+            self.watch_hint_lbl.configure(text="请输入有效的 GBF 物品图片链接或物品 ID", fg=COLORS["red_fg"])
             return
         ok, msg = self.farm.add_watch_item(key=parsed["key"], img_id=parsed["imgId"], name=parsed["name"])
-        self.watch_hint_lbl.configure(text=msg, fg="#81c784" if ok else COLORS["yellow"])
+        self.watch_hint_lbl.configure(text=msg, fg=COLORS["green_fg"] if ok else COLORS["yellow"])
         if ok:
             self._watch_url_var.set("")
             self._watch_name_var.set("")
@@ -502,7 +514,7 @@ class FarmPanel(tk.Frame):
         label = item.get("name") or "该物品"
         self.watch_hint_lbl.configure(
             text=f"{'★ 已加入出货通知' if added else '已移出出货通知'}：{label}",
-            fg="#81c784" if added else COLORS["muted"],
+            fg=COLORS["green_fg"] if added else COLORS["muted"],
         )
         self._sync_watch_visuals_inplace()
 
@@ -792,7 +804,7 @@ class FarmPanel(tk.Frame):
         self._reward_order.append(rk)
 
         watched = self.farm.is_watched(key=rk, img_id=str(rw.get("imgId", "")))
-        bg = "#231b0b" if watched else COLORS["surface"]
+        bg = COLORS["watch_bg"] if watched else COLORS["surface"]
         bd = COLORS["yellow"] if watched else COLORS["border_strong"]
 
         cell = tk.Frame(
@@ -876,7 +888,7 @@ class FarmPanel(tk.Frame):
         for rk, rec in self._reward_cells.items():
             d = rec["data"]
             watched = self.farm.is_watched(key=rk, img_id=str(d.get("imgId", "")))
-            bg = "#231b0b" if watched else COLORS["surface"]
+            bg = COLORS["watch_bg"] if watched else COLORS["surface"]
             bd = COLORS["yellow"] if watched else COLORS["border_strong"]
             prefix = "★" if watched else ""
             rec["frame"].configure(bg=bg, highlightbackground=bd)

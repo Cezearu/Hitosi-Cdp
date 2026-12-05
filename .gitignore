@@ -13,6 +13,7 @@ __pycache__/
 .ruff_cache/
 
 # 临时与系统文件
+prototype/
 *.log
 *.tmp
 *.lnk

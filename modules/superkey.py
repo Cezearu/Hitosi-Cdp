@@ -151,7 +151,7 @@ DETECT_PAGE_JS = r"""
 
   const ta = document.querySelector('.main-tap-area');
   const tr = ta ? ta.getBoundingClientRect() : null;
-  const tap = tr && tr.width > 10
+  const tap = tr && tr.width > 10 && tr.height > 10
     ? { x: tr.left, y: tr.top, w: tr.width, h: tr.height, cls: String(ta.className) }
     : null;
 
@@ -204,7 +204,15 @@ DETECT_PAGE_JS = r"""
     const fr = fa.getBoundingClientRect();
     const fcs = getComputedStyle(fa);
     if (fr.width > 20 && fr.height > 10 && vis(fa) && parseFloat(fcs.opacity || '1') >= 0.9 && fcs.pointerEvents !== 'none') {
-      full = { x: fr.left, y: fr.top, w: fr.width, h: fr.height, cls: String(fa.className) };
+      full = {
+        x: fr.left,
+        y: fr.top,
+        w: fr.width,
+        h: fr.height,
+        sx: window.scrollX || 0,
+        sy: window.scrollY || 0,
+        cls: String(fa.className),
+      };
     }
   }
 
@@ -295,7 +303,7 @@ DETECT_READY_JS = r"""
 
   const ta = document.querySelector('.main-tap-area');
   const tr = ta ? ta.getBoundingClientRect() : null;
-  const tap = tr && tr.width > 10
+  const tap = tr && tr.width > 10 && tr.height > 10
     ? { x: tr.left, y: tr.top, w: tr.width, h: tr.height }
     : null;
 
@@ -992,33 +1000,38 @@ class SuperKeyModule:
     # ---------------- FULL 像素亮度判定 ----------------
 
     def full_button_score(self, box: dict, viewport_w: float | None = None) -> tuple[tuple[int, int, int], int]:
-        raw = self._client().call("Page.captureScreenshot", {"format": "png"}, timeout=8)
+        x0, y0, bw, bh = float(box["x"]), float(box["y"]), float(box["w"]), float(box["h"])
+        sx = float(box.get("sx", 0.0) or 0.0)
+        sy = float(box.get("sy", 0.0) or 0.0)
+        clip_x = max(0.0, sx + x0 + bw * 0.15)
+        clip_y = max(0.0, sy + y0 + bh * 0.25)
+        clip_w = max(2.0, bw * 0.70)
+        clip_h = max(2.0, bh * 0.55)
+        raw = self._client().call(
+            "Page.captureScreenshot",
+            {
+                "format": "png",
+                "clip": {
+                    "x": clip_x,
+                    "y": clip_y,
+                    "width": clip_w,
+                    "height": clip_h,
+                    "scale": 1,
+                },
+            },
+            timeout=8,
+        )
         png_bytes = base64.b64decode(raw["data"])
         if png_bytes[:8] != b"\x89PNG\r\n\x1a\n" or len(png_bytes) < 24:
             raise ValueError("invalid png header")
-        img_w = int.from_bytes(png_bytes[16:20], "big")
-        scale = img_w / float(viewport_w or 657)
-        x0, y0, bw, bh = float(box["x"]), float(box["y"]), float(box["w"]), float(box["h"])
-        left = int(x0 * scale + bw * scale * 0.15)
-        right = int((x0 + bw) * scale - bw * scale * 0.15)
-        top = int(y0 * scale + bh * scale * 0.25)
-        bottom = int((y0 + bh) * scale - bh * scale * 0.20)
 
-        w, h, rgb = decode_png(png_bytes, max_row=max(1, bottom))
-        tot_r = tot_g = tot_b = 0
-        n = 0
-        y_start, y_end = max(0, top), min(h, bottom)
-        x_start, x_end = max(0, left), min(w, right)
-        for y in range(y_start, y_end):
-            base = (y * w + x_start) * 3
-            for _x in range(x_start, x_end):
-                tot_r += rgb[base]
-                tot_g += rgb[base + 1]
-                tot_b += rgb[base + 2]
-                n += 1
-                base += 3
-        if not n:
+        w, h, rgb = decode_png(png_bytes)
+        n = w * h
+        if n <= 0 or len(rgb) < n * 3:
             return (0, 0, 0), 0
+        tot_r = sum(rgb[0:n * 3:3])
+        tot_g = sum(rgb[1:n * 3:3])
+        tot_b = sum(rgb[2:n * 3:3])
         avg = (round(tot_r / n), round(tot_g / n), round(tot_b / n))
         return avg, round(sum(avg) / 3)
 
@@ -1061,7 +1074,7 @@ class SuperKeyModule:
     def _phase2(self, ctx: BattleCtx, tap: dict, vw: float | None = None, vh: float | None = None) -> None:
         if self.is_interrupted():
             return
-        px, py = self.pick_point(tap, inset=0.0, scale_x=1.0, scale_y=3.0, vw=vw, vh=vh)
+        px, py = self.pick_point(tap, inset=0.0, scale_x=0.72, scale_y=0.75, vw=vw, vh=vh)
         if not self.dry_run:
             self.click(px, py)
         ctx.acted = True
@@ -1511,6 +1524,7 @@ class SuperKeyModule:
         if info.get("ready"):
             if ctx.ready_was_off:
                 ctx.ready_was_off = False
+                ctx.full_state = ""
                 if info.get("auto"):
                     self.log.debug("SuperKey", "刷新/回页检测到 READY（AUTO 已开启），跳过点击")
                 elif info.get("tap"):
@@ -1535,12 +1549,14 @@ class SuperKeyModule:
 
         full_cd = int(self.config.get("sk_full_cooldown_ms", 2000)) / 1000.0
         full_bright_th = int(self.config.get("sk_full_bright", 100))
+        probe_interval = 2.0 if ctx.full_state == "on" else 0.45
         if (
             self.mode == "full"
             and full_ready
+            and not info.get("attackDispatched")
             and ctx.full_vis_since is not None
             and (now_m - ctx.full_vis_since) >= 0.3
-            and (now_m - ctx.full_probe_at) >= 0.45
+            and (now_m - ctx.full_probe_at) >= probe_interval
         ):
             ctx.full_probe_at = now_m
             if full_bright_th <= 0:
@@ -1562,7 +1578,7 @@ class SuperKeyModule:
                 ctx.full_off_streak += 1
                 if ctx.full_off_streak >= 2 and (now_m - ctx.last_full_at) >= full_cd:
                     fl = info["full"]
-                    px, py = self.pick_point(fl, inset=0.0, vw=info.get("vw"), vh=info.get("vh"))
+                    px, py = self.pick_point(fl, inset=0.10, vw=info.get("vw"), vh=info.get("vh"))
                     ctx.last_full_at = now_m
                     ctx.full_off_streak = 0
                     ctx.acted = True

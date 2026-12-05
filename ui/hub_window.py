@@ -26,6 +26,7 @@ from ui.theme import (
     ModernButton,
     ScrollableFrame,
     ToggleButton,
+    VectorIcon,
     apply_dark_titlebar,
     configure_ttk_theme,
     make_card,
@@ -37,16 +38,23 @@ __all__ = ["HubApp"]
 
 _INPUT_WIDGET_TYPES = (tk.Entry, tk.Spinbox, tk.Text, ttk.Entry, ttk.Spinbox, ttk.Combobox)
 
+_TAB_GROUPS: dict[str, str] = {
+    "superkey": "战斗控制",
+    "artifact": "后台与养成",
+    "settings": "系统",
+}
+
 
 class HubApp:
     TABS = [
-        ("superkey", "⚡", "超级按键"),
-        ("loop", "↻", "周回助手"),
-        ("autojoin", "援", "河道加入"),
-        ("autocollect", "收", "自动收菜"),
-        ("farm", "📊", "肝度统计"),
-        ("settings", "⚙", "全局设定"),
-        ("logs", "📋", "运行日志"),
+        ("superkey", "zap", "超级按键"),
+        ("loop", "repeat", "周回助手"),
+        ("autojoin", "swords", "河道加入"),
+        ("artifact", "sparkles", "圣遗物强化"),
+        ("autocollect", "inbox", "自动收菜"),
+        ("farm", "chart", "肝度统计"),
+        ("settings", "sliders", "全局设定"),
+        ("logs", "terminal", "运行日志"),
     ]
 
     def __init__(
@@ -121,10 +129,16 @@ class HubApp:
         self._log_q = self.log.subscribe()
         self._ev_q: queue.Queue[str] = queue.Queue()
         self._active_tab = "superkey"
-        self._nav_items: dict[str, tuple[tk.Frame, tk.Frame, tk.Label, tk.Label]] = {}
+        self._nav_items: dict[str, tuple[tk.Frame, tk.Frame, VectorIcon, tk.Label, tk.Canvas]] = {}
         self._panels: dict[str, tk.Frame] = {}
         self._setting_widgets: dict[str, object] = {}
         self._settings_built = False
+        self._settings_search_var = tk.StringVar(value="")
+        self._settings_group_filter = "全部"
+        self._settings_group_refs: list[tuple[str, tk.Frame, list[tuple[ParamDef, tk.Frame]]]] = []
+        self._settings_cat_btns: dict[str, ModernButton] = {}
+        self._settings_sf: ScrollableFrame | None = None
+        self._settings_empty_lbl: tk.Label | None = None
         self._last_ui_key: tuple | None = None
         self._tray_hint_logged = False
 
@@ -136,6 +150,8 @@ class HubApp:
 
         # 日志筛选与自动滚动
         self._log_filter = tk.StringVar(value="ALL")
+        self._log_level_filter = tk.StringVar(value="ALL")
+        self._log_search_var = tk.StringVar(value="")
         self._log_autoscroll = tk.BooleanVar(value=True)
         self._all_logs: list[LogEntry] = []
 
@@ -219,6 +235,8 @@ class HubApp:
                 var.set(str(value))
         if key == "artifact_target_skill" and hasattr(self, "_art_skill_var"):
             self._art_skill_var.set(int(value))
+            if hasattr(self, "_art_skill_cards"):
+                self._refresh_art_skill_cards()
         elif key == "artifact_target_level" and hasattr(self, "_art_target_lv_var"):
             self._art_target_lv_var.set(f"Lv {int(value)}")
         elif key == "artifact_strategy" and hasattr(self, "_art_strat_var"):
@@ -239,7 +257,8 @@ class HubApp:
         """兜底提交当前激活页输入框中的编辑值，防止非当前页的旧缓存反写覆盖 config。"""
         active = tab or self._active_tab
         tab_var_map = {
-            "superkey": getattr(self, "_art_param_vars", {}),
+            "superkey": {},
+            "artifact": getattr(self, "_art_param_vars", {}),
             "loop": getattr(self, "_loop_cycle_vars", {}),
             "autojoin": getattr(self, "_aj_param_vars", {}),
             "autocollect": getattr(self, "_ac_param_vars", {}),
@@ -273,8 +292,8 @@ class HubApp:
         container = tk.Frame(self.root, bg=COLORS["bg"])
         container.pack(fill="both", expand=True)
 
-        # ---- 左侧导航栏（现代横向图标+文字布局，低窗高下底部按钮也始终完整可见） ----
-        nav = tk.Frame(container, bg=COLORS["nav_bg"], width=self._s(158))
+        # ---- 左侧导航栏（分组矢量图标布局，低窗高下底部按钮也始终完整可见） ----
+        nav = tk.Frame(container, bg=COLORS["nav_bg"], width=self._s(164))
         nav.pack(side="left", fill="y")
         nav.pack_propagate(False)
 
@@ -282,7 +301,7 @@ class HubApp:
         tk.Frame(container, bg=COLORS["border"], width=1).pack(side="left", fill="y")
 
         # 顶部品牌纹章区
-        brand = tk.Frame(nav, bg=COLORS["nav_bg"], pady=self._s(12), padx=self._s(10))
+        brand = tk.Frame(nav, bg=COLORS["nav_bg"], pady=self._s(11), padx=self._s(10))
         brand.pack(fill="x")
         if self._brand_icon_photo is not None:
             tk.Label(brand, image=self._brand_icon_photo, bg=COLORS["nav_bg"]).pack(side="left")
@@ -298,34 +317,54 @@ class HubApp:
             font=(FONT_MONO, 7), anchor="w",
         )
         self.brand_ver_lbl.pack(fill="x")
-        tk.Frame(nav, bg=COLORS["border"], height=1).pack(fill="x", padx=self._s(10), pady=(0, self._s(8)))
+        tk.Frame(nav, bg=COLORS["border"], height=1).pack(fill="x", padx=self._s(10), pady=(0, self._s(4)))
 
-        for key, icon, label in self.TABS:
+        for key, icon_name, label in self.TABS:
+            grp_title = _TAB_GROUPS.get(key)
+            if grp_title:
+                tk.Label(
+                    nav, text=grp_title, bg=COLORS["nav_bg"], fg=COLORS["muted_dim"],
+                    font=(FONT_UI, 7, "bold"), anchor="w", padx=self._s(12), pady=self._s(3),
+                ).pack(fill="x", pady=(self._s(4), 0))
+
             row = tk.Frame(nav, bg=COLORS["nav_bg"], cursor="hand2")
-            row.pack(fill="x", padx=self._s(8), pady=self._s(2))
+            row.pack(fill="x", padx=self._s(8), pady=self._s(1))
 
             bar = tk.Frame(row, bg=COLORS["nav_bg"], width=self._s(3))
             bar.pack(side="left", fill="y")
 
-            inner = tk.Frame(row, bg=COLORS["nav_bg"], padx=self._s(8), pady=self._s(8))
+            inner = tk.Frame(row, bg=COLORS["nav_bg"], padx=self._s(7), pady=self._s(6))
             inner.pack(side="left", fill="both", expand=True)
 
-            ic_lbl = tk.Label(inner, text=icon, bg=COLORS["nav_bg"], fg=COLORS["muted"], font=(FONT_UI, 11), width=2, anchor="center")
-            ic_lbl.pack(side="left")
-            tx_lbl = tk.Label(inner, text=label, bg=COLORS["nav_bg"], fg=COLORS["muted"], font=(FONT_UI, 9, "bold"), anchor="w")
-            tx_lbl.pack(side="left", padx=(self._s(5), 0), fill="x", expand=True)
+            ic_widget = VectorIcon(
+                inner, icon_name, size=self._s(15), fg=COLORS["muted"], bg=COLORS["nav_bg"], cursor="hand2",
+            )
+            ic_widget.pack(side="left", padx=(0, self._s(6)))
 
-            for w in (row, inner, ic_lbl, tx_lbl):
+            dot_sz = self._s(7)
+            dot_cv = tk.Canvas(
+                inner, width=dot_sz, height=dot_sz, bg=COLORS["nav_bg"],
+                highlightthickness=0, borderwidth=0, cursor="hand2",
+            )
+            dot_cv.pack(side="right", padx=(self._s(3), 0))
+
+            tx_lbl = tk.Label(
+                inner, text=label, bg=COLORS["nav_bg"], fg=COLORS["muted"],
+                font=(FONT_UI, 9, "bold"), anchor="w", cursor="hand2",
+            )
+            tx_lbl.pack(side="left", fill="x", expand=True)
+
+            for w in (row, inner, ic_widget, tx_lbl, dot_cv):
                 w.bind("<Button-1>", lambda _e, k=key: self._switch_tab(k))
                 w.bind("<Enter>", lambda _e, k=key: self._hover_nav(k, True))
                 w.bind("<Leave>", lambda _e, k=key: self._hover_nav(k, False))
 
-            self._nav_items[key] = (row, bar, ic_lbl, tx_lbl)
+            self._nav_items[key] = (row, bar, ic_widget, tx_lbl, dot_cv)
 
         # 导航栏底部：清晰的悬浮条显/隐按钮 + 退出程序按钮
-        nav_bottom = tk.Frame(nav, bg=COLORS["nav_bg"], pady=self._s(10), padx=self._s(10))
+        nav_bottom = tk.Frame(nav, bg=COLORS["nav_bg"], pady=self._s(9), padx=self._s(10))
         nav_bottom.pack(side="bottom", fill="x")
-        tk.Frame(nav_bottom, bg=COLORS["border"], height=1).pack(fill="x", pady=(0, self._s(9)))
+        tk.Frame(nav_bottom, bg=COLORS["border"], height=1).pack(fill="x", pady=(0, self._s(8)))
 
         self.float_toggle_btn = ModernButton(
             nav_bottom, text="隐藏悬浮条", command=self._toggle_floating,
@@ -346,15 +385,52 @@ class HubApp:
         self.main_area.pack(side="left", fill="both", expand=True)
 
         # 验证码最高优先级横幅（平时隐藏）
-        self.captcha_banner = tk.Label(
-            self.main_area,
-            text="⚠ 检测到「画像認証」弹窗，已冻结所有自动操作，请到 Chrome 手动处理！",
-            bg="#991b1b", fg="#ffffff", font=(FONT_UI, 10, "bold"), pady=self._s(7),
+        self.captcha_banner = tk.Frame(self.main_area, bg="#991b1b", pady=self._s(6), padx=self._s(12))
+        cap_inner = tk.Frame(self.captcha_banner, bg="#991b1b")
+        cap_inner.pack()
+        VectorIcon(cap_inner, "alert", size=self._s(15), fg="#ffffff", bg="#991b1b").pack(side="left", padx=(0, self._s(6)))
+        tk.Label(
+            cap_inner,
+            text="检测到「画像認証」弹窗，已冻结所有自动操作，请到 Chrome 手动处理！",
+            bg="#991b1b", fg="#ffffff", font=(FONT_UI, 10, "bold"),
+        ).pack(side="left")
+
+        # 跨 Tab 全局状态顶栏
+        self.topbar_frame = tk.Frame(self.main_area, bg=COLORS["surface"], padx=self._s(14), pady=self._s(7))
+        self.topbar_frame.pack(fill="x")
+        tk.Frame(self.main_area, bg=COLORS["border"], height=1).pack(fill="x")
+
+        self.topbar_title_lbl = tk.Label(
+            self.topbar_frame, text="超级按键", bg=COLORS["surface"], fg=COLORS["fg"],
+            font=(FONT_UI, 11, "bold"),
         )
+        self.topbar_title_lbl.pack(side="left")
+
+        self.cdp_badge = tk.Label(
+            self.topbar_frame, text="CDP 未连接", bg=COLORS["red_soft"], fg=COLORS["red_fg"],
+            font=(FONT_UI, 8, "bold"), padx=self._s(8), pady=self._s(2),
+        )
+        self.cdp_badge.pack(side="right")
+
+        self.sk_countdown = tk.Label(
+            self.topbar_frame, text="", bg=COLORS["surface"], fg=COLORS["yellow"],
+            font=(FONT_MONO, 9, "bold"),
+        )
+        self.sk_countdown.pack(side="right", padx=(0, self._s(8)))
+
+        self.sk_status = tk.Label(
+            self.topbar_frame, text="超级按键 · 已停止", bg=COLORS["surface"], fg=COLORS["fg_sub"],
+            font=(FONT_UI, 9, "bold"),
+        )
+        self.sk_status.pack(side="right", padx=(self._s(4), self._s(8)))
+
+        self.sk_dot = tk.Label(self.topbar_frame, text="●", bg=COLORS["surface"], fg=COLORS["muted_dim"], font=(FONT_UI, 10))
+        self.sk_dot.pack(side="right")
 
         self._panels["superkey"] = self._build_superkey_panel(self.main_area)
         self._panels["loop"] = self._build_loop_panel(self.main_area)
         self._panels["autojoin"] = self._build_autojoin_panel(self.main_area)
+        self._panels["artifact"] = self._build_artifact_panel(self.main_area)
         self._panels["autocollect"] = self._build_autocollect_panel(self.main_area)
         self.farm_panel = FarmPanel(
             self.main_area,
@@ -371,17 +447,19 @@ class HubApp:
     def _hover_nav(self, key: str, entering: bool) -> None:
         if key == self._active_tab or key not in self._nav_items:
             return
-        row, bar, ic_lbl, tx_lbl = self._nav_items[key]
+        row, bar, ic_widget, tx_lbl, dot_cv = self._nav_items[key]
         bg = COLORS["nav_hover"] if entering else COLORS["nav_bg"]
         fg = COLORS["fg"] if entering else COLORS["muted"]
         row.configure(bg=bg)
         bar.configure(bg=bg)
-        ic_lbl.master.configure(bg=bg)
-        ic_lbl.configure(bg=bg, fg=fg)
+        tx_lbl.master.configure(bg=bg)
+        ic_widget.set_bg(bg)
+        ic_widget.set_color(fg)
         tx_lbl.configure(bg=bg, fg=fg)
+        dot_cv.configure(bg=bg)
 
     def _switch_tab(self, key: str) -> None:
-        if self._active_tab in ("superkey", "settings", "loop", "autojoin", "autocollect") and key != self._active_tab:
+        if self._active_tab in ("superkey", "artifact", "settings", "loop", "autojoin", "autocollect") and key != self._active_tab:
             self._commit_all_settings(self._active_tab)
         if key == "settings":
             if not self._settings_built:
@@ -392,16 +470,22 @@ class HubApp:
         if key == "farm":
             self.farm_panel.refresh()
         self._active_tab = key
-        for k, (row, bar, ic_lbl, tx_lbl) in self._nav_items.items():
+        for tkey, _, tlabel in self.TABS:
+            if tkey == key:
+                self.topbar_title_lbl.configure(text=tlabel)
+                break
+        for k, (row, bar, ic_widget, tx_lbl, dot_cv) in self._nav_items.items():
             active = k == key
             bg = COLORS["nav_active"] if active else COLORS["nav_bg"]
             ic_fg = COLORS["accent_text"] if active else COLORS["muted"]
             tx_fg = COLORS["fg"] if active else COLORS["muted"]
             row.configure(bg=bg)
             bar.configure(bg=COLORS["accent"] if active else bg)
-            ic_lbl.master.configure(bg=bg)
-            ic_lbl.configure(bg=bg, fg=ic_fg)
+            tx_lbl.master.configure(bg=bg)
+            ic_widget.set_bg(bg)
+            ic_widget.set_color(ic_fg)
             tx_lbl.configure(bg=bg, fg=tx_fg)
+            dot_cv.configure(bg=bg)
         for k, panel in self._panels.items():
             if k == key:
                 panel.pack(fill="both", expand=True)
@@ -449,7 +533,7 @@ class HubApp:
             self.log.info("Core", "主窗口已最小化到右下角系统托盘（双击托盘图标或点悬浮条「设置中心」可随时唤回）")
 
     # ==========================================================================
-    # Tab 1: 超级按键（SuperKey + 圣遗物自动强化）
+    # Tab 1: 超级按键（SuperKey）
     # ==========================================================================
 
     def _build_superkey_panel(self, parent: tk.Misc) -> tk.Frame:
@@ -457,24 +541,6 @@ class HubApp:
         sf = ScrollableFrame(frame, bg=COLORS["bg"])
         sf.pack(fill="both", expand=True)
         inner = sf.inner
-
-        top = tk.Frame(inner, bg=COLORS["bg"])
-        top.pack(fill="x", pady=(0, self._s(8)))
-
-        self.sk_dot = tk.Label(top, text="●", bg=COLORS["bg"], fg="#565f73", font=(FONT_UI, 14))
-        self.sk_dot.pack(side="left")
-        self.sk_status = tk.Label(top, text="超级按键 · 已停止", bg=COLORS["bg"], fg=COLORS["fg"],
-                                  font=(FONT_UI, 12, "bold"))
-        self.sk_status.pack(side="left", padx=(self._s(6), self._s(12)))
-        self.sk_countdown = tk.Label(top, text="", bg=COLORS["bg"], fg=COLORS["yellow"],
-                                     font=(FONT_MONO, 10, "bold"))
-        self.sk_countdown.pack(side="left")
-
-        self.cdp_badge = tk.Label(
-            top, text="CDP 未连接", bg=COLORS["red_soft"], fg=COLORS["red_fg"],
-            font=(FONT_UI, 9, "bold"), padx=self._s(9), pady=self._s(3),
-        )
-        self.cdp_badge.pack(side="right")
 
         ctrl_card = make_card(inner, padx=self._s(12), pady=self._s(11))
         ctrl_card.pack(fill="x", pady=(0, self._s(10)))
@@ -494,7 +560,7 @@ class HubApp:
         )
         self.sk_btn_attack.pack(side="left")
         self.sk_btn_full = self._mk_btn(
-            btn_row, "F9（FullAuto）", "teal",
+            btn_row, "F9（FullAuto）", "cyan",
             lambda: self.start_superkey("full"),
         )
         self.sk_btn_full.pack(side="left", padx=self._s(8))
@@ -536,8 +602,11 @@ class HubApp:
         cheer_card.pack(fill="x", pady=(0, self._s(10)))
         cheer_hdr = tk.Frame(cheer_card, bg=COLORS["card"])
         cheer_hdr.pack(fill="x", pady=(0, self._s(4)))
+        VectorIcon(cheer_hdr, "mail", size=self._s(14), fg=COLORS["accent_text"], bg=COLORS["card"]).pack(
+            side="left", padx=(0, self._s(6))
+        )
         tk.Label(
-            cheer_hdr, text="✉ 自动胜利信", bg=COLORS["card"], fg=COLORS["fg"],
+            cheer_hdr, text="自动胜利信", bg=COLORS["card"], fg=COLORS["fg"],
             font=(FONT_UI, 10, "bold"),
         ).pack(side="left")
         self.sk_auto_cheer_toggle = ToggleButton(
@@ -553,9 +622,6 @@ class HubApp:
         )
         self.sk_cheer_desc_lbl.pack(fill="x")
 
-        # ---- 圣遗物自动强化（归属 SuperKey，独立标签页绑定） ----
-        self._build_artifact_card(inner)
-
         log_hdr = tk.Frame(inner, bg=COLORS["bg"])
         log_hdr.pack(fill="x", pady=(self._s(2), self._s(4)))
         tk.Label(log_hdr, text="实时动态", bg=COLORS["bg"], fg=COLORS["muted"],
@@ -569,12 +635,15 @@ class HubApp:
             inner, bg=COLORS["log_bg"],
             highlightthickness=1, highlightbackground=COLORS["border"],
         )
-        box.pack(fill="x")
+        box.pack(fill="both", expand=True)
         self.mini_log = tk.Text(
-            box, height=8, wrap="word", state="disabled",
+            box, height=13, wrap="word", state="disabled",
             font=(FONT_MONO, 9), bg=COLORS["log_bg"], fg=COLORS["fg_sub"],
             insertbackground=COLORS["accent"], relief="flat", padx=self._s(8), pady=self._s(6),
         )
+        self.mini_log.tag_configure("WARN", foreground=COLORS["yellow"])
+        self.mini_log.tag_configure("ERROR", foreground=COLORS["red_fg"])
+        self.mini_log.tag_configure("DEBUG", foreground=COLORS["muted"])
         scr = ttk.Scrollbar(box, orient="vertical", command=self.mini_log.yview, style="Log.Vertical.TScrollbar")
         self.mini_log.configure(yscrollcommand=scr.set)
         self.mini_log.pack(side="left", fill="both", expand=True)
@@ -582,15 +651,27 @@ class HubApp:
 
         return frame
 
-    def _build_artifact_card(self, parent: tk.Misc) -> None:
-        card = make_card(parent, padx=self._s(12), pady=self._s(10))
+    # ==========================================================================
+    # Tab 4: 圣遗物自动强化（独立标签页绑定，与战斗/收菜隔离）
+    # ==========================================================================
+
+    def _build_artifact_panel(self, parent: tk.Misc) -> tk.Frame:
+        frame = tk.Frame(parent, bg=COLORS["bg"], padx=self._s(14), pady=self._s(12))
+        sf = ScrollableFrame(frame, bg=COLORS["bg"])
+        sf.pack(fill="both", expand=True)
+        inner = sf.inner
+
+        card = make_card(inner, padx=self._s(12), pady=self._s(10))
         card.pack(fill="x", pady=(0, self._s(10)))
 
         # 顶栏：标题 + 标签 + 绑定状态徽章
         hdr = tk.Frame(card, bg=COLORS["card"])
         hdr.pack(fill="x", pady=(0, self._s(6)))
+        VectorIcon(hdr, "sparkles", size=self._s(14), fg=COLORS["accent_text"], bg=COLORS["card"]).pack(
+            side="left", padx=(0, self._s(6))
+        )
         tk.Label(
-            hdr, text="✦ 圣遗物自动强化", bg=COLORS["card"], fg=COLORS["fg"],
+            hdr, text="圣遗物自动强化", bg=COLORS["card"], fg=COLORS["fg"],
             font=(FONT_UI, 10, "bold"),
         ).pack(side="left")
         tk.Label(
@@ -625,9 +706,9 @@ class HubApp:
         self._mk_btn(brow, "开始强化", "success", self._on_start_artifact).pack(side="left", padx=(self._s(12), 0))
         self._mk_btn(brow, "停止强化", "danger", self._on_stop_artifact).pack(side="left", padx=(self._s(6), 0))
 
-        # 4 条词条选择区（实时读取圣遗物 4 条词条内容与等级）
+        # 4 条词条卡片式选择区（带圆点单选与 5 格等级条）
         sk_box = tk.Frame(
-            card, bg=COLORS["surface"], padx=self._s(8), pady=self._s(6),
+            card, bg=COLORS["surface"], padx=self._s(8), pady=self._s(7),
             highlightthickness=1, highlightbackground=COLORS["border"],
         )
         sk_box.pack(fill="x", pady=(0, self._s(8)))
@@ -637,26 +718,41 @@ class HubApp:
         ).pack(fill="x", pady=(0, self._s(4)))
 
         self._art_skill_var = tk.IntVar(value=int(self.config.get("artifact_target_skill", 4)))
-        self._art_skill_radios: list[tk.Radiobutton] = []
+        self._art_skill_cards: list[dict[str, object]] = []
+        r_sz = self._s(14)
+        pip_w = self._s(44)
+        pip_h = self._s(10)
         for idx in range(1, 5):
             default_txt = f"词条 {idx}（{'默认目标 · ' if idx == 4 else ''}绑定后自动读取）"
-            rb = tk.Radiobutton(
-                sk_box,
-                text=default_txt,
-                variable=self._art_skill_var,
-                value=idx,
-                bg=COLORS["surface"],
-                fg=COLORS["fg"],
-                selectcolor=COLORS["input_bg"],
-                activebackground=COLORS["surface"],
-                activeforeground=COLORS["accent_text"],
-                font=(FONT_UI, 9),
-                anchor="w",
-                justify="left",
-                command=lambda i=idx: self._on_artifact_skill_selected(i),
+            row = tk.Frame(
+                sk_box, bg=COLORS["card"], padx=self._s(8), pady=self._s(6),
+                highlightthickness=1, highlightbackground=COLORS["border"], cursor="hand2",
             )
-            rb.pack(fill="x", pady=1)
-            self._art_skill_radios.append(rb)
+            row.pack(fill="x", pady=self._s(2))
+
+            ring = tk.Canvas(
+                row, width=r_sz, height=r_sz, bg=COLORS["card"],
+                highlightthickness=0, borderwidth=0, cursor="hand2",
+            )
+            ring.pack(side="left", padx=(0, self._s(8)))
+
+            lbl = tk.Label(
+                row, text=default_txt, bg=COLORS["card"], fg=COLORS["fg"],
+                font=(FONT_UI, 9), anchor="w", justify="left", cursor="hand2",
+            )
+            lbl.pack(side="left", fill="x", expand=True)
+
+            pips = tk.Canvas(
+                row, width=pip_w, height=pip_h, bg=COLORS["card"],
+                highlightthickness=0, borderwidth=0, cursor="hand2",
+            )
+            pips.pack(side="right", padx=(self._s(8), 0))
+
+            for w in (row, ring, lbl, pips):
+                w.bind("<Button-1>", lambda _e, i=idx: self._on_artifact_skill_selected(i))
+
+            self._art_skill_cards.append({"idx": idx, "row": row, "ring": ring, "lbl": lbl, "pips": pips, "lv": 0})
+        self._refresh_art_skill_cards()
 
         # 策略 + 目标等级行
         opt_row1 = tk.Frame(card, bg=COLORS["card"])
@@ -717,22 +813,30 @@ class HubApp:
             self._art_param_vars[key] = v
 
         self._art_win_notify_var = tk.BooleanVar(value=bool(self.config.get("artifact_notify_win", True)))
-        tk.Checkbutton(
-            opt_row2, text="Windows 通知", variable=self._art_win_notify_var,
-            bg=COLORS["card"], fg=COLORS["fg"], selectcolor=COLORS["input_bg"],
-            activebackground=COLORS["card"], activeforeground=COLORS["fg"],
-            font=(FONT_UI, 8),
-            command=lambda: self.config.set("artifact_notify_win", self._art_win_notify_var.get()),
-        ).pack(side="left", padx=(self._s(4), self._s(6)))
+        tk.Label(opt_row2, text="Windows 通知", bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8)).pack(
+            side="left", padx=(self._s(4), self._s(4))
+        )
+        self.art_win_notify_toggle = ToggleButton(
+            opt_row2,
+            value=self._art_win_notify_var.get(),
+            on_toggle=self._on_art_win_notify_toggled,
+            width=4,
+            font=(FONT_UI, 8, "bold"),
+        )
+        self.art_win_notify_toggle.pack(side="left", padx=(0, self._s(10)))
 
         self._art_push_notify_var = tk.BooleanVar(value=bool(self.config.get("artifact_notify_pushdeer", False)))
-        tk.Checkbutton(
-            opt_row2, text="远程推送", variable=self._art_push_notify_var,
-            bg=COLORS["card"], fg=COLORS["fg"], selectcolor=COLORS["input_bg"],
-            activebackground=COLORS["card"], activeforeground=COLORS["fg"],
-            font=(FONT_UI, 8),
-            command=lambda: self.config.set("artifact_notify_pushdeer", self._art_push_notify_var.get()),
-        ).pack(side="left")
+        tk.Label(opt_row2, text="远程推送", bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8)).pack(
+            side="left", padx=(0, self._s(4))
+        )
+        self.art_push_notify_toggle = ToggleButton(
+            opt_row2,
+            value=self._art_push_notify_var.get(),
+            on_toggle=self._on_art_push_notify_toggled,
+            width=4,
+            font=(FONT_UI, 8, "bold"),
+        )
+        self.art_push_notify_toggle.pack(side="left")
 
         # 底部状态与统计
         self.art_status_lbl = tk.Label(
@@ -742,8 +846,81 @@ class HubApp:
         )
         self.art_status_lbl.pack(fill="x")
 
+        return frame
+
+    def _on_art_win_notify_toggled(self, val: bool) -> None:
+        self._art_win_notify_var.set(bool(val))
+        self.config.set("artifact_notify_win", bool(val))
+
+    def _on_art_push_notify_toggled(self, val: bool) -> None:
+        self._art_push_notify_var.set(bool(val))
+        self.config.set("artifact_notify_pushdeer", bool(val))
+
+    def _refresh_art_skill_cards(self, skills: list[dict] | None = None) -> None:
+        cards = getattr(self, "_art_skill_cards", None)
+        if not cards:
+            return
+        sel_idx = int(self._art_skill_var.get())
+        sk_list = skills if skills is not None else []
+        for i, rec in enumerate(cards):
+            idx = int(rec["idx"])  # type: ignore[arg-type]
+            row = rec["row"]  # type: ignore[assignment]
+            ring = rec["ring"]  # type: ignore[assignment]
+            lbl = rec["lbl"]  # type: ignore[assignment]
+            pips = rec["pips"]  # type: ignore[assignment]
+            is_sel = idx == sel_idx
+            bg = "#1b170b" if is_sel else COLORS["card"]
+            bd = COLORS["yellow"] if is_sel else COLORS["border"]
+            row.configure(bg=bg, highlightbackground=bd)
+            ring.configure(bg=bg)
+            pips.configure(bg=bg)
+
+            lv = 0
+            if i < len(sk_list):
+                sk = sk_list[i]
+                lv = int(sk.get("lv", 1))
+                sk_txt = str(sk.get("text", "") or "")
+                if len(sk_txt) > 52:
+                    sk_txt = sk_txt[:51] + "…"
+                star = " ★" if is_sel else ""
+                lbl.configure(
+                    text=f"词条 {idx} [Lv {lv}]{star}  {sk_txt}",
+                    bg=bg,
+                    fg=COLORS["yellow_fg"] if is_sel else COLORS["fg"],
+                )
+            else:
+                lbl.configure(
+                    text=f"词条 {idx}（{'默认目标 · ' if idx == 4 else ''}绑定后自动读取）",
+                    bg=bg,
+                    fg=COLORS["yellow"] if is_sel else COLORS["muted"],
+                )
+            rec["lv"] = lv
+
+            ring.delete("all")
+            rsz = int(float(ring.cget("width")))
+            ring.create_oval(
+                2, 2, rsz - 2, rsz - 2,
+                outline=COLORS["yellow"] if is_sel else COLORS["muted"],
+                width=1.5,
+            )
+            if is_sel:
+                ins = max(4, rsz // 3)
+                ring.create_oval(ins, ins, rsz - ins, rsz - ins, fill=COLORS["yellow"], outline="")
+
+            pips.delete("all")
+            pw = int(float(pips.cget("width")))
+            ph = int(float(pips.cget("height")))
+            gap = 2
+            bw = max(4, (pw - gap * 4) // 5)
+            for p_idx in range(5):
+                x1 = p_idx * (bw + gap)
+                x2 = x1 + bw
+                filled = p_idx < lv
+                fill_c = (COLORS["yellow"] if is_sel else COLORS["accent"]) if filled else COLORS["border_strong"]
+                pips.create_rectangle(x1, 2, x2, ph - 2, fill=fill_c, outline="")
+
     def _on_bind_artifact(self) -> None:
-        self._commit_all_settings()
+        self._commit_all_settings("artifact")
         ok, msg = self.engine.artifact.bind_artifact_tab()
         if not ok:
             messagebox.showwarning("绑定圣遗物页", msg)
@@ -752,7 +929,7 @@ class HubApp:
         self.engine.artifact.unbind_tab()
 
     def _on_start_artifact(self) -> None:
-        self._commit_all_settings()
+        self._commit_all_settings("artifact")
         ok, msg = self.engine.artifact.start_enhance()
         if not ok:
             messagebox.showwarning("启动圣遗物强化", msg)
@@ -761,8 +938,10 @@ class HubApp:
         self.engine.artifact.stop_enhance("手动停止按钮")
 
     def _on_artifact_skill_selected(self, idx: int) -> None:
+        self._art_skill_var.set(int(idx))
         saved = self.config.set("artifact_target_skill", idx)
         self._sync_setting_widget("artifact_target_skill", saved)
+        self._refresh_art_skill_cards(self.engine.artifact.skills if hasattr(self, "engine") else None)
 
     def _on_artifact_target_lv_selected(self, _e=None) -> None:
         raw = self._art_target_lv_var.get().replace("Lv", "").strip()
@@ -991,7 +1170,7 @@ class HubApp:
         self.config.set("boss_refresh_list", bosses)
         if explicit_name is None:
             self._boss_input_var.set("")
-        self.boss_capture_hint.configure(text=f"已添加：{name}", fg="#81c784")
+        self.boss_capture_hint.configure(text=f"已添加：{name}", fg=COLORS["green_fg"])
         self._render_boss_list()
 
     def _remove_boss_name(self, idx: int) -> None:
@@ -1005,7 +1184,7 @@ class HubApp:
     def _capture_and_add_boss(self) -> None:
         ok, res = self.engine.boss_refresh.capture_current_boss_name()
         if not ok:
-            self.boss_capture_hint.configure(text=res, fg="#ff8a80")
+            self.boss_capture_hint.configure(text=res, fg=COLORS["red_fg"])
             return
         self._boss_input_var.set(res)
         self._add_boss_name(res)
@@ -1157,31 +1336,53 @@ class HubApp:
         sf.pack(fill="both", expand=True)
         inner = sf.inner
 
-        # ---- 1. 三开关 + 统计卡片 ----
+        # ---- 1. 2×2 开关矩阵 + 可折叠说明 + 统计 ----
         sw_card = make_card(inner, padx=self._s(12), pady=self._s(10))
         sw_card.pack(fill="x", pady=(0, self._s(10)))
 
-        def add_sw_row(title: str, key: str) -> ToggleButton:
-            r = tk.Frame(sw_card, bg=COLORS["card"], pady=self._s(3))
-            r.pack(fill="x")
-            tk.Label(r, text=title, bg=COLORS["card"], fg=COLORS["fg"], font=(FONT_UI, 10, "bold")).pack(side="left")
-            btn = ToggleButton(r, value=bool(self.config.get(key, False)), on_toggle=lambda v, k=key: self.config.set(k, v))
+        sw_grid = tk.Frame(sw_card, bg=COLORS["card"])
+        sw_grid.pack(fill="x", pady=(0, self._s(4)))
+        sw_grid.columnconfigure(0, weight=1, uniform="aj_sw")
+        sw_grid.columnconfigure(1, weight=1, uniform="aj_sw")
+
+        sw_defs = [
+            ("河道自动加入 · 总开关", "autojoin_enabled", "aj_enabled_toggle"),
+            ("悬浮条显示「河道加入」", "autojoin_visible", "aj_visible_toggle"),
+            ("自动回归河道", "autojoin_auto_return", "aj_autoreturn_toggle"),
+            ("河道速刷模式", "autojoin_fast_refresh", "aj_fast_refresh_toggle"),
+        ]
+        gap = self._s(8)
+        for idx, (title, key, attr) in enumerate(sw_defs):
+            r, c = divmod(idx, 2)
+            cell = tk.Frame(
+                sw_grid, bg=COLORS["surface"], padx=self._s(9), pady=self._s(6),
+                highlightthickness=1, highlightbackground=COLORS["border"],
+            )
+            cell.grid(row=r, column=c, sticky="ew", padx=(0, gap) if c == 0 else (0, 0), pady=self._s(2))
+            tk.Label(cell, text=title, bg=COLORS["surface"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold")).pack(side="left")
+            btn = ToggleButton(
+                cell, value=bool(self.config.get(key, False)),
+                on_toggle=lambda v, k=key: self.config.set(k, v),
+                width=4,
+            )
             btn.pack(side="right")
-            return btn
+            setattr(self, attr, btn)
 
-        self.aj_enabled_toggle = add_sw_row("河道自动加入 · 功能总开关", "autojoin_enabled")
-        self.aj_visible_toggle = add_sw_row("悬浮条显示「河道加入」区块", "autojoin_visible")
-        self.aj_autoreturn_toggle = add_sw_row("自动回归河道", "autojoin_auto_return")
-        self.aj_fast_refresh_toggle = add_sw_row("河道速刷模式（A出去无WIN/结算即F5刷新跳过动画）", "autojoin_fast_refresh")
-
-        tk.Label(
+        self._aj_note_expanded = False
+        self._aj_note_toggle_lbl = tk.Label(
+            sw_card, text="受控项说明 ▸", bg=COLORS["card"], fg=COLORS["muted"],
+            font=(FONT_UI, 8), anchor="w", cursor="hand2",
+        )
+        self._aj_note_toggle_lbl.pack(fill="x", pady=(self._s(2), self._s(4)))
+        self._aj_note_box = tk.Label(
             sw_card,
             text=(
                 "受控项：战斗胜利/后台收菜确认回河道 / 团灭回河道 / 战斗无心跳回河道 / 归属结算页回河道 / 选人页满员与エラー。\n"
                 "不受控（总开关开即生效）：选人页「副本已结束」回河道 / 処理待機刷新 / 河道原地BP补豆 / 堵车超时 / 战斗页エラー / 验证码打断。"
             ),
             bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), justify="left", anchor="w", wraplength=self._s(620),
-        ).pack(fill="x", pady=(self._s(4), self._s(6)))
+        )
+        self._aj_note_toggle_lbl.bind("<Button-1>", self._toggle_aj_note)
 
         self.aj_stats_lbl = tk.Label(
             sw_card, text="统计：抢入 0 | 回河道 0 | 速刷刷新 0 | 定制刷新 0 | 定制撤退 0 | 补豆 0 | 兜底 0",
@@ -1344,6 +1545,15 @@ class HubApp:
 
         return frame
 
+    def _toggle_aj_note(self, _e=None) -> None:
+        self._aj_note_expanded = not self._aj_note_expanded
+        if self._aj_note_expanded:
+            self._aj_note_toggle_lbl.configure(text="受控项说明 ▾", fg=COLORS["accent_text"])
+            self._aj_note_box.pack(fill="x", after=self._aj_note_toggle_lbl, pady=(0, self._s(5)))
+        else:
+            self._aj_note_toggle_lbl.configure(text="受控项说明 ▸", fg=COLORS["muted"])
+            self._aj_note_box.pack_forget()
+
     def _render_aj_raid_list(self) -> None:
         for w in self.aj_raid_list_frame.winfo_children():
             w.destroy()
@@ -1357,7 +1567,7 @@ class HubApp:
             bg = COLORS["accent_soft"] if is_editing else COLORS["surface"]
             bd = COLORS["accent"] if is_editing else COLORS["border"]
             row = tk.Frame(
-                self.aj_raid_list_frame, bg=bg, padx=self._s(7), pady=self._s(5),
+                self.aj_raid_list_frame, bg=bg, padx=self._s(8), pady=self._s(6),
                 highlightthickness=1, highlightbackground=bd,
             )
             row.pack(fill="x", pady=2)
@@ -1376,31 +1586,37 @@ class HubApp:
             nm = tk.Label(info_box, text=cfg.get("name", ""), bg=bg, fg=COLORS["fg"],
                           font=(FONT_UI, 9, "bold"), anchor="w", cursor="hand2")
             nm.pack(fill="x")
-            custom_parts: list[str] = []
+
+            tags_row = tk.Frame(info_box, bg=bg, cursor="hand2")
+            tags_row.pack(fill="x", pady=(self._s(2), 0))
+            tag_specs: list[tuple[str, str, str]] = [
+                (f"HP {cfg.get('hpMin', 0)}~{cfg.get('hpMax', 100)}%", COLORS["card_alt"], COLORS["fg_sub"]),
+                (f"<{cfg.get('maxPlayers', 30)}人", COLORS["card_alt"], COLORS["fg_sub"]),
+            ]
             if cfg.get("summonRefresh"):
-                custom_parts.append("Q召刷")
+                tag_specs.append(("Q召刷", COLORS["accent_soft"], COLORS["accent_text"]))
             sk_cnt = int(cfg.get("skillRefreshCount", 0) or 0)
             if sk_cnt > 0:
-                custom_parts.append(f"技刷{sk_cnt}次")
+                tag_specs.append((f"技刷{sk_cnt}次", COLORS["cyan_soft"], COLORS["cyan_fg"]))
             rt = int(cfg.get("retreatTurns", 0) or 0)
             if rt > 0:
-                custom_parts.append(f"{rt}T撤")
+                tag_specs.append((f"{rt}T撤", COLORS["yellow_soft"], COLORS["yellow_fg"]))
             mh = int(cfg.get("minHonor", 0) or 0)
             if mh > 0:
                 mh_wan = mh / 10000.0
                 mh_str = f"{int(mh_wan)}" if abs(mh_wan - round(mh_wan)) < 1e-6 else f"{mh_wan:.1f}"
-                custom_parts.append(f"≥{mh_str}万")
-            custom_suffix = f"   |   定制：{' · '.join(custom_parts)}" if custom_parts else ""
-            meta = tk.Label(
-                info_box,
-                text=(
-                    f"HP {cfg.get('hpMin', 0)}% ~ {cfg.get('hpMax', 100)}%   <{cfg.get('maxPlayers', 30)}人"
-                    f"{custom_suffix}（点击编辑）"
-                ),
-                bg=bg, fg=COLORS["accent_text"] if custom_parts else COLORS["muted"], font=(FONT_UI, 8), anchor="w", cursor="hand2",
-            )
-            meta.pack(fill="x")
-            for w in (info_box, nm, meta):
+                tag_specs.append((f"≥{mh_str}万", COLORS["yellow_soft"], COLORS["yellow_fg"]))
+
+            clickable_widgets: list[tk.Misc] = [info_box, nm, tags_row]
+            for txt, tbg, tfg in tag_specs:
+                tag_lbl = tk.Label(
+                    tags_row, text=txt, bg=tbg, fg=tfg,
+                    font=(FONT_MONO, 7), padx=self._s(5), pady=1, cursor="hand2",
+                )
+                tag_lbl.pack(side="left", padx=(0, self._s(4)))
+                clickable_widgets.append(tag_lbl)
+
+            for w in clickable_widgets:
                 w.bind("<Button-1>", lambda _e, i=idx: self._enter_aj_edit(i))
 
             del_btn = tk.Label(row, text="×", bg=bg, fg=COLORS["muted"], font=(FONT_UI, 11, "bold"),
@@ -1500,7 +1716,7 @@ class HubApp:
             })
             self.config.set("autojoin_raid_configs", raids)
             self._cancel_aj_edit()
-            self.aj_fetch_hint.configure(text=f"已更新：{name}", fg="#81c784")
+            self.aj_fetch_hint.configure(text=f"已更新：{name}", fg=COLORS["green_fg"])
             return
 
         if any(r.get("name") == name for r in raids):
@@ -1512,7 +1728,7 @@ class HubApp:
         })
         self.config.set("autojoin_raid_configs", raids)
         self._cancel_aj_edit()
-        self.aj_fetch_hint.configure(text=f"已添加：{name}", fg="#81c784")
+        self.aj_fetch_hint.configure(text=f"已添加：{name}", fg=COLORS["green_fg"])
 
     def _delete_aj_raid(self, idx: int) -> None:
         raids = self.config.get("autojoin_raid_configs", []) or []
@@ -1530,7 +1746,7 @@ class HubApp:
     def _capture_aj_chapter(self) -> None:
         ok, res = self.engine.autojoin.capture_current_chapter_name()
         if not ok:
-            self.aj_fetch_hint.configure(text=res, fg="#ff8a80")
+            self.aj_fetch_hint.configure(text=res, fg=COLORS["red_fg"])
             return
         self._aj_name_var.set(res)
         try:
@@ -1538,7 +1754,7 @@ class HubApp:
             self.root.clipboard_append(res)
         except Exception:  # noqa: BLE001
             pass
-        self.aj_fetch_hint.configure(text=f"已填入并复制：{res}", fg="#81c784")
+        self.aj_fetch_hint.configure(text=f"已填入并复制：{res}", fg=COLORS["green_fg"])
 
     def _toggle_aj_slot(self, slot_key: str, val: bool) -> None:
         sc = self.config.get("autojoin_slot_refresh", {}) or {}
@@ -1665,7 +1881,7 @@ class HubApp:
 
     def _on_ac_open_tab(self) -> None:
         ok, msg = self.engine.autocollect.open_or_bind_collect_tab()
-        self.ac_action_hint.configure(text=msg, fg="#81c784" if ok else "#ff8a80")
+        self.ac_action_hint.configure(text=msg, fg=COLORS["green_fg"] if ok else COLORS["red_fg"])
 
     def _on_ac_rebind_tab(self) -> None:
         self.engine.autocollect.rebind_collect_tab()
@@ -1721,13 +1937,58 @@ class HubApp:
         self._mk_btn(hdr, "测试 Telegram", "primary", self._on_test_telegram).pack(side="right", padx=(self._s(6), 0))
         self._mk_btn(hdr, "测试 PushDeer", "secondary", self._on_test_pushdeer).pack(side="right")
 
-        sf = ScrollableFrame(frame, bg=COLORS["bg"])
-        sf.pack(fill="both", expand=True)
+        # 检索与分类筛选条
+        flt_bar = tk.Frame(frame, bg=COLORS["bg"])
+        flt_bar.pack(fill="x", pady=(0, self._s(8)))
+
+        s_box = tk.Frame(
+            flt_bar, bg=COLORS["input_bg"], padx=self._s(7), pady=self._s(2),
+            highlightthickness=1, highlightbackground=COLORS["input_border"],
+        )
+        s_box.pack(fill="x", pady=(0, self._s(6)))
+        VectorIcon(s_box, "search", size=self._s(13), fg=COLORS["muted"], bg=COLORS["input_bg"]).pack(
+            side="left", padx=(0, self._s(6))
+        )
+        s_ent = tk.Entry(
+            s_box, textvariable=self._settings_search_var, font=(FONT_UI, 9),
+            bg=COLORS["input_bg"], fg=COLORS["fg"], insertbackground=COLORS["accent"],
+            relief="flat", highlightthickness=0, borderwidth=0,
+        )
+        s_ent.pack(side="left", fill="x", expand=True, ipady=self._s(3))
+        clr_lbl = tk.Label(
+            s_box, text="×", bg=COLORS["input_bg"], fg=COLORS["muted"],
+            font=(FONT_UI, 10, "bold"), cursor="hand2", padx=self._s(3),
+        )
+        clr_lbl.pack(side="right")
+        clr_lbl.bind("<Button-1>", lambda _e: self._settings_search_var.set(""))
 
         groups: list[str] = []
         for p in PARAM_DEFS:
             if p.group not in groups:
                 groups.append(p.group)
+
+        cat_bar = tk.Frame(flt_bar, bg=COLORS["bg"])
+        cat_bar.pack(fill="x")
+        self._settings_cat_btns.clear()
+        for grp_name in ["全部", *groups]:
+            short_lbl = grp_name.split("（", 1)[0]
+            btn = ModernButton(
+                cat_bar,
+                text=short_lbl,
+                command=lambda g=grp_name: self._select_settings_group(g),
+                variant="teal" if grp_name == self._settings_group_filter else "ghost",
+                font=(FONT_UI, 8, "bold"),
+                padx=self._s(8),
+                pady=self._s(3),
+                radius=self._s(6),
+            )
+            btn.pack(side="left", padx=(0, self._s(4)))
+            self._settings_cat_btns[grp_name] = btn
+
+        sf = ScrollableFrame(frame, bg=COLORS["bg"])
+        sf.pack(fill="both", expand=True)
+        self._settings_sf = sf
+        self._settings_group_refs.clear()
 
         for grp in groups:
             sect = make_card(sf.inner, padx=self._s(12), pady=self._s(9))
@@ -1743,12 +2004,71 @@ class HubApp:
                 self._tg_creds_status_lbl.pack(fill="x", pady=(0, self._s(4)))
                 self._refresh_tg_creds_status()
 
+            row_refs: list[tuple[ParamDef, tk.Frame]] = []
             for p in PARAM_DEFS:
                 if p.group != grp:
                     continue
-                self._render_param_row(sect, p)
+                row_f = self._render_param_row(sect, p)
+                row_refs.append((p, row_f))
+            self._settings_group_refs.append((grp, sect, row_refs))
 
-    def _render_param_row(self, parent: tk.Misc, p: ParamDef) -> None:
+        self._settings_empty_lbl = tk.Label(
+            sf.inner, text="未找到匹配的参数项", bg=COLORS["bg"], fg=COLORS["muted"],
+            font=(FONT_UI, 9), pady=self._s(16),
+        )
+        self._settings_search_var.trace_add("write", lambda *_a: self._apply_settings_filter())
+
+    def _select_settings_group(self, grp_name: str) -> None:
+        self._settings_group_filter = grp_name
+        for g, btn in self._settings_cat_btns.items():
+            btn.set_variant("teal" if g == grp_name else "ghost")
+        self._apply_settings_filter()
+
+    def _apply_settings_filter(self) -> None:
+        if not self._settings_built:
+            return
+        q = self._settings_search_var.get().strip().lower()
+        target_grp = self._settings_group_filter
+        any_visible = False
+
+        if self._settings_empty_lbl is not None and self._settings_empty_lbl.winfo_ismapped():
+            self._settings_empty_lbl.pack_forget()
+
+        for grp, sect, row_refs in self._settings_group_refs:
+            grp_match = target_grp == "全部" or grp == target_grp
+            matched_rows = 0
+            for p, row_f in row_refs:
+                if not grp_match:
+                    if row_f.winfo_ismapped():
+                        row_f.pack_forget()
+                    continue
+                hay = f"{p.label} {p.key} {p.desc} {p.group}".lower()
+                ok = (not q) or (q in hay)
+                if ok:
+                    matched_rows += 1
+                    if not row_f.winfo_ismapped():
+                        row_f.pack(fill="x")
+                else:
+                    if row_f.winfo_ismapped():
+                        row_f.pack_forget()
+
+            if grp_match and matched_rows > 0:
+                any_visible = True
+                if not sect.winfo_ismapped():
+                    sect.pack(fill="x", pady=(0, self._s(10)))
+            else:
+                if sect.winfo_ismapped():
+                    sect.pack_forget()
+
+        if not any_visible and self._settings_empty_lbl is not None:
+            self._settings_empty_lbl.pack(fill="x")
+
+        if self._settings_sf is not None:
+            self._settings_sf.inner.update_idletasks()
+            self._settings_sf._on_inner_configure()  # noqa: SLF001
+            self._settings_sf.canvas.yview_moveto(0)
+
+    def _render_param_row(self, parent: tk.Misc, p: ParamDef) -> tk.Frame:
         row = tk.Frame(parent, bg=COLORS["card"], pady=self._s(3))
         row.pack(fill="x")
 
@@ -1810,6 +2130,7 @@ class HubApp:
         if p.desc:
             tk.Label(row, text=p.desc, bg=COLORS["card"], fg=COLORS["muted"],
                      font=(FONT_UI, 8), anchor="w").pack(fill="x")
+        return row
 
     def _on_test_pushdeer(self) -> None:
         self._commit_all_settings()
@@ -1829,7 +2150,7 @@ class HubApp:
         ok, desc = self.engine.captcha.notifier.telegram_status_summary()
         lbl.configure(
             text=f"Telegram 本地凭据：{desc}",
-            fg="#81c784" if ok else "#ffb74d",
+            fg=COLORS["green_fg"] if ok else COLORS["yellow"],
         )
 
     def _on_test_telegram(self) -> None:
@@ -1853,13 +2174,10 @@ class HubApp:
         frame = tk.Frame(parent, bg=COLORS["bg"], padx=self._s(14), pady=self._s(12))
 
         bar = tk.Frame(frame, bg=COLORS["bg"])
-        bar.pack(fill="x", pady=(0, self._s(8)))
-
-        tk.Label(bar, text="运行日志 / Debug", bg=COLORS["bg"], fg=COLORS["fg"],
-                 font=(FONT_UI, 12, "bold")).pack(side="left")
+        bar.pack(fill="x", pady=(0, self._s(6)))
 
         tk.Label(bar, text="Debug:", bg=COLORS["bg"], fg=COLORS["muted"],
-                 font=(FONT_UI, 9)).pack(side="left", padx=(self._s(12), self._s(4)))
+                 font=(FONT_UI, 9)).pack(side="left")
         self.log_debug_toggle = ToggleButton(
             bar,
             value=bool(self.config.get("debug_mode", False)),
@@ -1867,10 +2185,10 @@ class HubApp:
             width=4,
             font=(FONT_UI, 8, "bold"),
         )
-        self.log_debug_toggle.pack(side="left")
+        self.log_debug_toggle.pack(side="left", padx=(self._s(4), self._s(10)))
 
         tk.Label(bar, text="模块:", bg=COLORS["bg"], fg=COLORS["muted"],
-                 font=(FONT_UI, 9)).pack(side="left", padx=(self._s(10), self._s(4)))
+                 font=(FONT_UI, 9)).pack(side="left", padx=(0, self._s(4)))
         cb = ttk.Combobox(
             bar, textvariable=self._log_filter, width=12, state="readonly",
             values=["ALL", "Core", "SuperKey", "Artifact", "Loop", "BossRefresh", "SkillRefresh", "CustomRefresh", "Network", "Network:main", "Network:collect", "Nav", "Captcha", "Popup", "AutoJoin", "AutoCollect", "Farm", "Hotkey"],
@@ -1882,12 +2200,49 @@ class HubApp:
         self._mk_btn(bar, "复制全部", "primary", self._copy_logs).pack(side="right", padx=self._s(6))
         self._mk_btn(bar, "日志目录", "secondary", self._open_log_dir).pack(side="right")
 
-        tk.Checkbutton(
-            bar, text="自动滚底", variable=self._log_autoscroll,
-            bg=COLORS["bg"], fg=COLORS["muted"], selectcolor=COLORS["input_bg"],
-            activebackground=COLORS["bg"], activeforeground=COLORS["fg"],
-            font=(FONT_UI, 8),
-        ).pack(side="right", padx=self._s(6))
+        self.log_autoscroll_toggle = ToggleButton(
+            bar,
+            value=bool(self._log_autoscroll.get()),
+            on_toggle=lambda v: self._log_autoscroll.set(bool(v)),
+            width=4,
+            font=(FONT_UI, 8, "bold"),
+        )
+        self.log_autoscroll_toggle.pack(side="right", padx=(self._s(4), self._s(8)))
+        tk.Label(bar, text="自动滚底", bg=COLORS["bg"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="right")
+
+        # 第二行：级别筛选胶囊 + 关键字过滤
+        bar2 = tk.Frame(frame, bg=COLORS["bg"])
+        bar2.pack(fill="x", pady=(0, self._s(8)))
+        self._log_level_btns: dict[str, ModernButton] = {}
+        for lv in ("ALL", "INFO", "WARN", "ERROR", "DEBUG"):
+            b = ModernButton(
+                bar2,
+                text=lv,
+                command=lambda lvl=lv: self._set_log_level_filter(lvl),
+                variant="teal" if lv == self._log_level_filter.get() else "ghost",
+                font=(FONT_UI, 8, "bold"),
+                padx=self._s(8),
+                pady=self._s(2),
+                radius=self._s(5),
+            )
+            b.pack(side="left", padx=(0, self._s(4)))
+            self._log_level_btns[lv] = b
+
+        s_box = tk.Frame(
+            bar2, bg=COLORS["input_bg"], padx=self._s(6), pady=self._s(1),
+            highlightthickness=1, highlightbackground=COLORS["input_border"],
+        )
+        s_box.pack(side="right", fill="x", expand=True, padx=(self._s(12), 0))
+        VectorIcon(s_box, "search", size=self._s(12), fg=COLORS["muted"], bg=COLORS["input_bg"]).pack(
+            side="left", padx=(0, self._s(5))
+        )
+        l_ent = tk.Entry(
+            s_box, textvariable=self._log_search_var, font=(FONT_UI, 8),
+            bg=COLORS["input_bg"], fg=COLORS["fg"], insertbackground=COLORS["accent"],
+            relief="flat", highlightthickness=0, borderwidth=0,
+        )
+        l_ent.pack(side="left", fill="x", expand=True, ipady=self._s(2))
+        self._log_search_var.trace_add("write", lambda *_a: self._rebuild_full_log())
 
         box = tk.Frame(
             frame, bg=COLORS["log_bg"],
@@ -1908,6 +2263,12 @@ class HubApp:
         scr.pack(side="right", fill="y")
 
         return frame
+
+    def _set_log_level_filter(self, lv: str) -> None:
+        self._log_level_filter.set(lv)
+        for k, btn in self._log_level_btns.items():
+            btn.set_variant("teal" if k == lv else "ghost")
+        self._rebuild_full_log()
 
     def _toggle_debug_from_log(self, val: bool) -> None:
         self.config.set("debug_mode", val)
@@ -1938,6 +2299,10 @@ class HubApp:
             self.log.warn("Core", f"无法打开日志目录 ({log_dir}): {exc}")
 
     @staticmethod
+    def _entry_matches_mini_log(entry: LogEntry) -> bool:
+        return entry.module == "SuperKey"
+
+    @staticmethod
     def _log_matches_filter(entry_module: str, flt: str) -> bool:
         if flt == "ALL" or entry_module == flt:
             return True
@@ -1945,12 +2310,22 @@ class HubApp:
             return True
         return False
 
+    def _entry_matches_full_log(self, entry: LogEntry) -> bool:
+        if not self._log_matches_filter(entry.module, self._log_filter.get()):
+            return False
+        lvl = self._log_level_filter.get()
+        if lvl != "ALL" and entry.level != lvl:
+            return False
+        q = self._log_search_var.get().strip().lower()
+        if q and q not in f"{entry.module} {entry.message}".lower():
+            return False
+        return True
+
     def _rebuild_full_log(self) -> None:
-        flt = self._log_filter.get()
         self.full_log.configure(state="normal")
         self.full_log.delete("1.0", "end")
         for entry in self._all_logs:
-            if self._log_matches_filter(entry.module, flt):
+            if self._entry_matches_full_log(entry):
                 self._insert_entry(self.full_log, entry)
         if self._log_autoscroll.get():
             self.full_log.see("end")
@@ -1989,13 +2364,15 @@ class HubApp:
         if len(self._all_logs) > 1500:
             self._all_logs = self._all_logs[-1500:]
 
-        flt = self._log_filter.get()
         self.full_log.configure(state="normal")
         self.mini_log.configure(state="normal")
+        mini_added = False
         for entry in batch:
-            if self._log_matches_filter(entry.module, flt):
+            if self._entry_matches_mini_log(entry):
+                self._insert_entry(self.mini_log, entry)
+                mini_added = True
+            if self._entry_matches_full_log(entry):
                 self._insert_entry(self.full_log, entry)
-            self._insert_entry(self.mini_log, entry)
 
         for widget, limit in ((self.full_log, 1500), (self.mini_log, 300)):
             lines = int(widget.index("end-1c").split(".")[0])
@@ -2004,7 +2381,8 @@ class HubApp:
 
         if self._log_autoscroll.get():
             self.full_log.see("end")
-        self.mini_log.see("end")
+        if mini_added:
+            self.mini_log.see("end")
         self.full_log.configure(state="disabled")
         self.mini_log.configure(state="disabled")
 
@@ -2200,7 +2578,7 @@ class HubApp:
 
             if captcha_on:
                 if not self.captcha_banner.winfo_ismapped():
-                    self.captcha_banner.pack(fill="x", before=self.main_area.winfo_children()[0])
+                    self.captcha_banner.pack(fill="x", before=self.topbar_frame)
             elif self.captcha_banner.winfo_ismapped():
                 self.captcha_banner.pack_forget()
 
@@ -2208,11 +2586,26 @@ class HubApp:
                 self.sk_dot.configure(fg=COLORS["yellow"])
                 self.sk_status.configure(text=f"超级按键 · 收尾中（{mode_str}）")
             elif running:
-                self.sk_dot.configure(fg=COLORS["accent"])
+                self.sk_dot.configure(fg=COLORS["cyan"] if self.engine.superkey.mode == "full" else COLORS["accent"])
                 self.sk_status.configure(text=f"超级按键 · 运行中（{mode_str}）")
             else:
-                self.sk_dot.configure(fg="#565f73")
+                self.sk_dot.configure(fg=COLORS["muted_dim"])
                 self.sk_status.configure(text="超级按键 · 已停止")
+
+            # 更新侧栏活跃模块指示点
+            dot_colors = {
+                "superkey": (COLORS["yellow"] if draining else (COLORS["cyan"] if self.engine.superkey.mode == "full" else COLORS["accent"])) if running else "",
+                "loop": COLORS["accent"] if loop_on else "",
+                "autojoin": COLORS["accent"] if aj_on else "",
+                "artifact": COLORS["yellow"] if art.enhancing else "",
+                "autocollect": COLORS["accent"] if ac_on else "",
+            }
+            for nav_k, (_, _, _, _, dot_cv) in self._nav_items.items():
+                dot_cv.delete("all")
+                dc = dot_colors.get(nav_k, "")
+                if dc:
+                    dsz = int(float(dot_cv.cget("width")))
+                    dot_cv.create_oval(1, 1, dsz - 1, dsz - 1, fill=dc, outline="")
 
             if connected:
                 self.cdp_badge.configure(text="CDP 已连接", bg=COLORS["green_soft"], fg=COLORS["green_fg"])
@@ -2320,25 +2713,14 @@ class HubApp:
 
             if self._art_skill_var.get() != art_target_skill:
                 self._art_skill_var.set(art_target_skill)
-            for i, rb in enumerate(self._art_skill_radios):
-                idx = i + 1
-                is_sel = idx == art_target_skill
-                if i < len(art.skills):
-                    sk = art.skills[i]
-                    sk_lv = int(sk.get("lv", 1))
-                    sk_txt = str(sk.get("text", "") or "")
-                    if len(sk_txt) > 52:
-                        sk_txt = sk_txt[:51] + "…"
-                    star = " ★" if is_sel else ""
-                    rb.configure(
-                        text=f"词条 {idx} [Lv {sk_lv}]{star}  {sk_txt}",
-                        fg=COLORS["yellow"] if is_sel else COLORS["fg"],
-                    )
-                else:
-                    rb.configure(
-                        text=f"词条 {idx}（{'默认目标 · ' if idx == 4 else ''}绑定后自动读取）",
-                        fg=COLORS["yellow"] if is_sel else COLORS["muted"],
-                    )
+            self._refresh_art_skill_cards(art.skills)
+
+            art_win_on = bool(self.config.get("artifact_notify_win", True))
+            art_push_on = bool(self.config.get("artifact_notify_pushdeer", False))
+            self._art_win_notify_var.set(art_win_on)
+            self.art_win_notify_toggle.set_value(art_win_on)
+            self._art_push_notify_var.set(art_push_on)
+            self.art_push_notify_toggle.set_value(art_push_on)
 
             tlv_txt = f"Lv {art_target_lv}"
             if self._art_target_lv_var.get() != tlv_txt:

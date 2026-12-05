@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import time
@@ -23,14 +24,18 @@ from modules.loop import LoopModule
 
 
 class FakeClient:
-    def __init__(self, cur_hash: str = "#raid_multi/1001") -> None:
+    def __init__(self, cur_hash: str = "#raid_multi/1001", responses: dict[str, dict] | None = None) -> None:
         self.alive = True
         self.cur_hash = cur_hash
+        self.responses: dict[str, dict] = responses or {}
         self.calls: list[tuple[str, dict]] = []
 
     def call(self, method: str, params: dict | None = None, timeout: float = 10.0) -> dict:
         params = params or {}
         self.calls.append((method, params))
+        if method == "Network.getResponseBody":
+            rid = params["requestId"]
+            return {"body": json.dumps(self.responses.get(rid, {})), "base64Encoded": False}
         if method == "Page.navigate":
             url = str(params.get("url", ""))
             if "#" in url:
@@ -70,6 +75,7 @@ class Phase2Tests(unittest.TestCase):
         self.sess.update_location(url="https://game.granbluefantasy.jp/#raid_multi/1001")
 
         self.bus = NetworkBus(self.sess, self.log)
+        self.bus.start()
         self.guard = CaptchaGuard(self.cfg, self.log)
         self.nav = Navigator(self.sess, self.cfg, self.log, network=self.bus, is_blocked=lambda: self.guard.is_active)
         self.boss = BossRefreshModule(self.sess, self.bus, self.nav, self.cfg, self.log, self.guard)
@@ -81,11 +87,17 @@ class Phase2Tests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.nav.cancel_pending()
+        self.bus.stop()
         self._tmp.cleanup()
 
     def test_reload_event_mode_r_waits_exact_result_index_200(self) -> None:
-        """默认方案 R：WIN -> Page.reload() -> 忽略静态 /assets/ -> 收到 /resultmulti/content/index/ 200 -> 跳目标页。"""
+        """默认方案 R：WIN -> Page.reload() -> 忽略静态 /assets/ -> 响应体解析入账后再跳目标页。"""
         self.assertEqual(self.cfg.get("loop_jump_mode"), "reload_event")
+        api_events: list = []
+        self.bus.subscribe_api_json(api_events.append)
+        self.fake.responses["res1"] = {
+            "option": {"result_data": {"rewards": {"reward_list": {"1": [{"type": "10", "id": "79", "count": 1}]}}}}
+        }
 
         # 触发 WIN 快通道
         self.loop._on_battle_action(  # noqa: SLF001
@@ -101,16 +113,127 @@ class Phase2Tests(unittest.TestCase):
             "method": "Network.responseReceived",
             "params": {"requestId": "js1", "response": {"status": 200, "url": "https://game.granbluefantasy.jp/assets/123/js/view/result/index-main.js"}},
         })
+        self.sess._on_cdp_event({  # noqa: SLF001
+            "method": "Network.loadingFinished",
+            "params": {"requestId": "js1"},
+        })
         time.sleep(0.06)
         self.assertNotIn("Page.navigate", [m for m, _ in self.fake.calls])
 
-        # 模拟真正的 /resultmulti/content/index/1001 返回 200 → 应立刻跳目标页
+        # 仅收到 /resultmulti/content/index/1001 响应头 200 时，尚未拉完响应体，不能抢跳
         self.fake.cur_hash = "#result_multi/1001"
+        self.sess._on_cdp_event({  # noqa: SLF001
+            "method": "Network.requestWillBeSent",
+            "params": {"requestId": "res1", "request": {"url": "https://game.granbluefantasy.jp/resultmulti/content/index/1001"}},
+        })
         self.sess._on_cdp_event({  # noqa: SLF001
             "method": "Network.responseReceived",
             "params": {"requestId": "res1", "response": {"status": 200, "url": "https://game.granbluefantasy.jp/resultmulti/content/index/1001"}},
         })
+        time.sleep(0.08)
+        self.assertNotIn("Page.navigate", [m for m, _ in self.fake.calls])
+
+        # loadingFinished 后拉取响应体并派发 api_json，随后才跳目标页
+        self.sess._on_cdp_event({  # noqa: SLF001
+            "method": "Network.loadingFinished",
+            "params": {"requestId": "res1"},
+        })
+        deadline = time.monotonic() + 1.5
+        while not any(m == "Page.navigate" for m, _ in self.fake.calls) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        nav_calls = [p["url"] for m, p in self.fake.calls if m == "Page.navigate"]
+        self.assertEqual(nav_calls, [self.target])
+        self.assertTrue(any("/resultmulti/content/index/1001" in ev.path for ev in api_events))
+
+    def test_late_win_after_reload_arms_step2(self) -> None:
+        """A 出去未胜刚发出 F5 刷新后迟到 WIN 到达：不再二次 reload，直接接管结算跳。"""
+        self.fake.responses["res_late"] = {"option": {"result_data": {"rewards": {}}}}
+        self.loop.on_page_info({
+            "page": "raid",
+            "hash": "#raid_multi/1001",
+            "href": "https://game.granbluefantasy.jp/#raid_multi/1001",
+            "popupHeader": "",
+            "attackDispatched": True,
+            "wave": {"isWave": False, "current": 0, "max": 0},
+        })
+        deadline = time.monotonic() + 0.8
+        while not any(m == "Page.reload" for m, _ in self.fake.calls) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len([m for m, _ in self.fake.calls if m == "Page.reload"]), 1)
+
+        # 刷新刚发出后迟到的 WIN 到达
+        self.loop._on_battle_action(  # noqa: SLF001
+            BattleActionEvent(url="x", kind="attack", has_win=True, is_last_raid=True, scenario=[], raw={})
+        )
+        time.sleep(0.05)
+        self.assertEqual(len([m for m, _ in self.fake.calls if m == "Page.reload"]), 1)
+        self.assertNotIn("Page.navigate", [m for m, _ in self.fake.calls])
+
+        # 结算响应体入账后 Step#2 自动跳回目标页
+        self.fake.cur_hash = "#result_multi/1001"
+        self.sess._on_cdp_event({  # noqa: SLF001
+            "method": "Network.requestWillBeSent",
+            "params": {"requestId": "res_late", "request": {"url": "https://game.granbluefantasy.jp/resultmulti/content/index/1001"}},
+        })
+        self.sess._on_cdp_event({  # noqa: SLF001
+            "method": "Network.responseReceived",
+            "params": {"requestId": "res_late", "response": {"status": 200, "url": "https://game.granbluefantasy.jp/resultmulti/content/index/1001"}},
+        })
+        self.sess._on_cdp_event({  # noqa: SLF001
+            "method": "Network.loadingFinished",
+            "params": {"requestId": "res_late"},
+        })
+        deadline = time.monotonic() + 1.5
+        while not any(m == "Page.navigate" for m, _ in self.fake.calls) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        nav_calls = [p["url"] for m, p in self.fake.calls if m == "Page.navigate"]
+        self.assertEqual(nav_calls, [self.target])
+
+    def test_result_stuck_waits_for_body_or_grace(self) -> None:
+        """意外落入结算页时：响应体未入账前不抢跳，响应体入账后快速补跳回目标页。"""
+        self.fake.responses["res_stuck"] = {"option": {"result_data": {"rewards": {}}}}
+        self.fake.cur_hash = "#result_multi/1001"
+        self.sess.update_location(url="https://game.granbluefantasy.jp/#result_multi/1001")
+
+        self.loop.on_page_info({
+            "page": "other",
+            "hash": "#result_multi/1001",
+            "href": "https://game.granbluefantasy.jp/#result_multi/1001",
+            "popupHeader": "",
+        })
+        time.sleep(0.25)
+        self.loop.on_page_info({
+            "page": "other",
+            "hash": "#result_multi/1001",
+            "href": "https://game.granbluefantasy.jp/#result_multi/1001",
+            "popupHeader": "",
+        })
+        self.assertNotIn("Page.navigate", [m for m, _ in self.fake.calls])
+
+        self.sess._on_cdp_event({  # noqa: SLF001
+            "method": "Network.requestWillBeSent",
+            "params": {"requestId": "res_stuck", "request": {"url": "https://game.granbluefantasy.jp/resultmulti/content/index/1001"}},
+        })
+        self.sess._on_cdp_event({  # noqa: SLF001
+            "method": "Network.responseReceived",
+            "params": {"requestId": "res_stuck", "response": {"status": 200, "url": "https://game.granbluefantasy.jp/resultmulti/content/index/1001"}},
+        })
+        self.sess._on_cdp_event({  # noqa: SLF001
+            "method": "Network.loadingFinished",
+            "params": {"requestId": "res_stuck"},
+        })
         deadline = time.monotonic() + 1.0
+        while self.loop._last_settled_result_rid != "1001" and time.monotonic() < deadline:  # noqa: SLF001
+            time.sleep(0.02)
+        self.assertEqual(self.loop._last_settled_result_rid, "1001")  # noqa: SLF001
+
+        self.loop.on_page_info({
+            "page": "other",
+            "hash": "#result_multi/1001",
+            "href": "https://game.granbluefantasy.jp/#result_multi/1001",
+            "popupHeader": "",
+        })
+        deadline = time.monotonic() + 0.8
         while not any(m == "Page.navigate" for m, _ in self.fake.calls) and time.monotonic() < deadline:
             time.sleep(0.02)
         nav_calls = [p["url"] for m, p in self.fake.calls if m == "Page.navigate"]
