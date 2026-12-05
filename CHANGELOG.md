@@ -2,6 +2,17 @@
 
 本项目采用 [Semantic Versioning](https://semver.org/lang/zh-CN/)（`vMAJOR.MINOR.PATCH`）。
 
+## [1.0.1] - 2026-12-06
+
+### Added
+- **SuperKey 定时结束本场收尾兜底**（`modules/superkey.py`、`ui/hub_window.py`、`core/engine.py`）：倒计时归零时若仍在战斗页（含 READY 加载态）或刚点完选人页 OK 正在进本，自动进入「收尾中」状态，继续完成当前战斗的仅Auto / FullAuto 触发并禁止再次点击选人页 OK，待通过胜利/团灭/结算跳转/弹窗/路由离开或后台自动收菜确认结束后再彻底停止（Chrome 断连超时 5 秒自动兜底停止）；界面状态同步显示「超级按键 · 收尾中（仅Auto / FullAuto）」与「定时到 · 等待本场结束」。
+- **锁定副本元数据采集能力**（`core/engine.py`、`core/network_bus.py`、`modules/farm_stats.py`、`core/config.py`）：锁定选人页 URL 时汇总选人页 DOM、`/quest/quest_data`、`/quest/content/supporter`、`start.json` 与肝度历史库元数据并缓存。
+
+### Changed
+- **品牌名称与标题统一**（`core/version.py`、`ui/hub_window.py`、`ui/floating_panel.py`、`core/tray.py`、`main.py`、`core/logger.py`）：程序名改为 `ウインザート`，小标题改为 `Hitosi CDP GBF Assist Tool`；左上角仅展示程序名与版本号（加宽侧栏防片假名截断），窗口标题展示小标题与版本号，悬浮条、托盘、CLI 与日志启动横幅同步更新。
+- **超级按键面板精简与定时开关改造**（`ui/hub_window.py`、`core/config.py`）：按钮改为 `F10（仅Auto）`、`F9（FullAuto）`、`F8（停止）`，状态栏与托盘/悬浮条模式文案同步；移除「当前页面」行与统计卡片；定时结束改为与三按钮同行的胶囊开关（去掉「定时结束」四字及多余括号说明，保留 `1~360` 分钟实时校验与配置钳制）；「自动胜利信」移除绿色标签并将描述精简为「多人本团灭时刷新并自动发送胜利信后回归河道。」
+- **周回助手面板精简与双列紧凑网格**（`ui/hub_window.py`）：标题精简为「周回助手」，移除锁定目标操作、结算跳转模式下拉与统计行；「进场 Boss 识别刷新」与「特定技能刷新」均移除绿色标签、精简描述，Boss 清单与已登记技能重构为等宽双列紧凑网格。
+
 ## [1.0.0] - 2026-12-04
 
 ### Added

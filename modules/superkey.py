@@ -415,6 +415,8 @@ SCROLL_SEED_BTN_JS = r"""
 
 _SUPPORTER_RAID_RE = re.compile(r"supporter_raid", re.I)
 _MULTI_RAID_ID_RE = re.compile(r"#raid_multi/(\d+)")
+_ANY_RAID_ID_RE = re.compile(r"#raid(?:_multi)?/([\w-]+)", re.I)
+_RAID_HASH_RE = re.compile(r"(^#|/)raid", re.I)
 
 
 class BattleCtx:
@@ -490,6 +492,17 @@ class SuperKeyModule:
 
         self._cursor: tuple[float, float] | None = None
         self._stop_flag = False
+
+        # 定时结束「本场收尾兜底」状态：倒计时归零若仍在副本中（含 READY 界面），继续完成当前战斗后再彻底停止
+        self._drain_lock = threading.Lock()
+        self._drain_pending = False
+        self._drain_reason = ""
+        self._drain_raid_id = ""
+        self._drain_raid_hash = ""
+        self._drain_started_at = 0.0
+        self._drain_awaiting_raid_until = 0.0
+        self._last_wave_info: dict[str, Any] = {"isWave": False, "current": 0, "max": 0}
+
         self.stats = {
             "cycles": 0,
             "phase1": 0,
@@ -500,6 +513,7 @@ class SuperKeyModule:
             "bp_refills": 0,
             "errors": 0,
         }
+        self.session.add_hash_listener(self._on_hash_changed)
         if self.network is not None:
             self.network.subscribe_battle_action(self._on_battle_action)
 
@@ -513,6 +527,132 @@ class SuperKeyModule:
     def _extract_multi_raid_id(hash_str: str) -> str:
         m = _MULTI_RAID_ID_RE.search(hash_str or "")
         return m.group(1) if m else ""
+
+    @staticmethod
+    def _extract_any_raid_id(hash_str: str) -> str:
+        m = _ANY_RAID_ID_RE.search(hash_str or "")
+        return m.group(1) if m else ""
+
+    @staticmethod
+    def _is_raid_hash(hash_str: str) -> bool:
+        h = hash_str or ""
+        return bool(h and "#result" not in h and _RAID_HASH_RE.search(h))
+
+    @property
+    def is_draining(self) -> bool:
+        return bool(self.enabled and self._drain_pending)
+
+    def _clear_drain_state(self) -> None:
+        with self._drain_lock:
+            self._drain_pending = False
+            self._drain_reason = ""
+            self._drain_raid_id = ""
+            self._drain_raid_hash = ""
+            self._drain_started_at = 0.0
+            self._drain_awaiting_raid_until = 0.0
+
+    def _finish_drain_stop(self, detail: str) -> None:
+        with self._drain_lock:
+            if not self._drain_pending:
+                return
+            reason = self._drain_reason or "定时到"
+        self.stop(f"{reason}·{detail}")
+
+    def _check_drain_hash_change(self, new_hash: str) -> bool:
+        """检查收尾期间页面路由变化：若已离开当前战斗或切换至其他副本则立即彻底停止。"""
+        if not self.enabled or not self._drain_pending:
+            return False
+        now = time.monotonic()
+        with self._drain_lock:
+            awaiting = self._drain_awaiting_raid_until
+            target_rid = self._drain_raid_id
+        if awaiting > 0:
+            if self._is_raid_hash(new_hash):
+                rid = self._extract_any_raid_id(new_hash)
+                with self._drain_lock:
+                    self._drain_raid_hash = new_hash
+                    self._drain_raid_id = rid
+                    self._drain_awaiting_raid_until = 0.0
+                self.log.info("SuperKey", f"定时收尾：已进入刚发起的副本 ({new_hash})，待本场结束后自动停止")
+                return False
+            if now >= awaiting:
+                self._finish_drain_stop("未进入副本")
+                return True
+            return False
+
+        if not self._is_raid_hash(new_hash):
+            self._finish_drain_stop("本场战斗已结束")
+            return True
+        new_rid = self._extract_any_raid_id(new_hash)
+        if target_rid and new_rid and new_rid != target_rid:
+            self._finish_drain_stop("已离开原副本")
+            return True
+        return False
+
+    def _on_hash_changed(self, _old_hash: str, new_hash: str) -> None:
+        if self.enabled and self._drain_pending:
+            self._check_drain_hash_change(new_hash)
+
+    def on_external_raid_finished(self, raid_id: str) -> None:
+        """接收后台自动收菜等外部结算通知：若正是正在收尾的副本，立刻结束 SuperKey。"""
+        rid = str(raid_id or "").strip()
+        if not rid or not self.enabled or not self._drain_pending:
+            return
+        with self._drain_lock:
+            target_rid = self._drain_raid_id
+        if target_rid and rid == target_rid:
+            self._finish_drain_stop("本场战斗已结算")
+
+    def request_graceful_stop(self, reason: str = "定时到") -> bool:
+        """定时结束兜底入口：若当前处于副本中（含 READY 界面或刚点完 OK 正在进本），
+        保持运行直至本场战斗彻底结束后再停止；否则立即停止。
+
+        返回 True 表示已立即停止，False 表示进入收尾等待状态。
+        """
+        if not self.enabled:
+            self._clear_drain_state()
+            return True
+
+        now = time.monotonic()
+        cur_hash = self.session.current_hash or self._last_raid_hash or ""
+        in_raid = self._is_raid_hash(cur_hash) and (self._last_page in ("", "raid"))
+        just_clicked_ok = (
+            not in_raid
+            and self._last_page == "supporter"
+            and self._supporter_ok_clicked
+            and (now - self._last_ok_at) < 4.0
+        )
+
+        if not in_raid and not just_clicked_ok:
+            self.stop(reason)
+            return True
+
+        with self._drain_lock:
+            if self._drain_pending:
+                return False
+            self._drain_pending = True
+            self._drain_reason = reason
+            self._drain_started_at = now
+            if in_raid:
+                self._drain_raid_hash = cur_hash
+                self._drain_raid_id = self._extract_any_raid_id(cur_hash)
+                self._drain_awaiting_raid_until = 0.0
+            else:
+                self._drain_raid_hash = ""
+                self._drain_raid_id = ""
+                self._drain_awaiting_raid_until = now + 5.0
+
+        if in_raid:
+            self.log.info(
+                "SuperKey",
+                f"{reason}，检测到当前副本尚未结束 ({cur_hash})，保持运行直至本场战斗结束后自动停止",
+            )
+        else:
+            self.log.info(
+                "SuperKey",
+                f"{reason}，刚点击选人页 OK，等待进入并完成本场战斗后自动停止",
+            )
+        return False
 
     def _is_raid_cheered(self, raid_id: str) -> bool:
         if not raid_id:
@@ -530,39 +670,55 @@ class SuperKeyModule:
                 self._cheered_raid_ids.popitem(last=False)
 
     def _on_battle_action(self, ev: BattleActionEvent) -> None:
-        """自动胜利信网络监听：河道多人本收到团灭 lose 信号时自动 F5 跳过全灭过场，直接弹出应援弹窗。"""
-        if not ev.has_lose or ev.has_win:
-            return
-        if not self.auto_cheer_enabled or self.captcha.is_active:
-            return
-        cur_hash = self.session.current_hash or ""
-        if "#raid_multi/" not in cur_hash or "#result" in cur_hash:
-            return
-        raid_id = str(ev.raid_id or self._extract_multi_raid_id(cur_hash) or "").strip()
-        if not raid_id or self._is_raid_cheered(raid_id):
-            return
+        """监听战斗动作回包：1) 自动胜利信团灭 F5；2) 定时收尾期间检测终局 WIN / 团灭 / 结算跳转即彻底停止。"""
+        # 1. 自动胜利信（独立于 SuperKey 开关状态）
+        if ev.has_lose and not ev.has_win and self.auto_cheer_enabled and not self.captcha.is_active:
+            cur_hash = self.session.current_hash or ""
+            if "#raid_multi/" in cur_hash and "#result" not in cur_hash:
+                raid_id = str(ev.raid_id or self._extract_multi_raid_id(cur_hash) or "").strip()
+                if raid_id and not self._is_raid_cheered(raid_id):
+                    now = time.monotonic()
+                    should_reload = False
+                    with self._cheer_lock:
+                        prev_reload = self._cheer_reloaded_ids.get(raid_id)
+                        if prev_reload is None or (now - prev_reload) >= 3.0:
+                            self._cheer_reloaded_ids[raid_id] = now
+                            self._cheer_reloaded_ids.move_to_end(raid_id)
+                            while len(self._cheer_reloaded_ids) > 100:
+                                self._cheer_reloaded_ids.popitem(last=False)
+                            should_reload = True
+                    if should_reload:
+                        ev.claimed = True
+                        delay_ms = random.randint(350, 650)
+                        self.log.info(
+                            "SuperKey",
+                            f"自动胜利信：检测到团灭信号 (lose/{ev.kind}, raid={raid_id}) → {delay_ms}ms 后 F5 弹出应援窗",
+                        )
+                        self.navigator.reload(
+                            expected_hash=cur_hash,
+                            delay_ms=delay_ms,
+                            reason="SuperKey:自动胜利信团灭刷新",
+                        )
 
-        now = time.monotonic()
-        with self._cheer_lock:
-            prev_reload = self._cheer_reloaded_ids.get(raid_id)
-            if prev_reload is not None and (now - prev_reload) < 3.0:
-                return
-            self._cheer_reloaded_ids[raid_id] = now
-            self._cheer_reloaded_ids.move_to_end(raid_id)
-            while len(self._cheer_reloaded_ids) > 100:
-                self._cheer_reloaded_ids.popitem(last=False)
-
-        ev.claimed = True
-        delay_ms = random.randint(350, 650)
-        self.log.info(
-            "SuperKey",
-            f"自动胜利信：检测到团灭信号 (lose/{ev.kind}, raid={raid_id}) → {delay_ms}ms 后 F5 弹出应援窗",
-        )
-        self.navigator.reload(
-            expected_hash=cur_hash,
-            delay_ms=delay_ms,
-            reason="SuperKey:自动胜利信团灭刷新",
-        )
+        # 2. 定时结束收尾兜底：确认当前战斗结束即停止 SuperKey
+        if self.enabled and self._drain_pending:
+            with self._drain_lock:
+                awaiting = self._drain_awaiting_raid_until
+                target_rid = self._drain_raid_id
+            if awaiting == 0.0:
+                same_raid = (not target_rid) or (not ev.raid_id) or (str(ev.raid_id) == target_rid)
+                if same_raid:
+                    if ev.has_win:
+                        is_mid_wave = bool(self._last_wave_info.get("isWave")) and not ev.is_last_raid
+                        if not is_mid_wave:
+                            self._finish_drain_stop("本场战斗已胜利结束")
+                            return
+                    elif ev.has_lose:
+                        self._finish_drain_stop("本场战斗已结束（团灭）")
+                        return
+                    elif isinstance(ev.raw, dict) and "#result" in str(ev.raw.get("redirect") or ""):
+                        self._finish_drain_stop("本场战斗已结束（结算跳转）")
+                        return
 
     def _schedule_cheer_return(self, raid_id: str) -> None:
         with self._cheer_lock:
@@ -654,12 +810,14 @@ class SuperKeyModule:
     # ---------------- lifecycle ----------------
 
     def start(self, mode: str = "attack") -> None:
+        self._clear_drain_state()
         self.mode = "full" if mode == "full" else "attack"
         self._stop_flag = False
         self.enabled = True
         self.log.info("SuperKey", f"启动监控（兜底：{'FULL' if self.mode == 'full' else '攻擊'}）")
 
     def stop(self, reason: str = "") -> None:
+        self._clear_drain_state()
         was = self.enabled
         self.enabled = False
         self._stop_flag = True
@@ -1169,6 +1327,8 @@ class SuperKeyModule:
             ctx.tap_started_at = None
             self.active_battle = None
             self._last_raid_hash = ""
+            if self._drain_pending:
+                self._check_drain_hash_change(cur_hash)
             return
         if not info.get("ready"):
             self._enter_fighting(ctx, f"READY 已消失（本场 {ctx.tap_count} 击）")
@@ -1186,12 +1346,51 @@ class SuperKeyModule:
 
     def on_page_info(self, info: dict) -> None:
         """接收 UnifiedEngine 的页面探测结果；自动胜利信独立运行，常规点击仅在 SuperKey 启用时执行。"""
+        page = info.get("page", "other")
+        h = str(info.get("hash") or "")
+        if page == "raid" and isinstance(info.get("wave"), dict):
+            self._last_wave_info = dict(info["wave"])
+
         if self._handle_auto_cheer(info):
+            if self.enabled and self._drain_pending:
+                popup_hdr = str(info.get("popupHeader", "") or "")
+                popup_body = str(info.get("popupBody", "") or "")
+                if "コンティニュー" in popup_hdr or ("応援" in popup_hdr and "応援しました" in popup_body):
+                    self._finish_drain_stop("本场战斗已结束（弹窗）")
             return
+
+        # 定时收尾兜底裁决：先于一切新进本动作检查，确保离开战斗即立刻彻底停止且绝不补点选人页 OK
+        if self.enabled and self._drain_pending:
+            with self._drain_lock:
+                awaiting = self._drain_awaiting_raid_until
+            if awaiting > 0:
+                if page == "raid" and self._is_raid_hash(h):
+                    self._check_drain_hash_change(h)
+                elif time.monotonic() >= awaiting:
+                    self._finish_drain_stop("未进入副本")
+                    return
+                else:
+                    return
+            else:
+                if page != "raid" or self._check_drain_hash_change(h):
+                    if self._drain_pending:
+                        self._finish_drain_stop("本场战斗已结束")
+                    return
+                popup_hdr = str(info.get("popupHeader", "") or "")
+                popup_body = str(info.get("popupBody", "") or "")
+                combined = f"{popup_hdr} {popup_body}"
+                if (
+                    "終了しました" in combined
+                    or "討伐" in popup_hdr
+                    or "撤退" in popup_hdr
+                    or "コンティニュー" in popup_hdr
+                ):
+                    self._finish_drain_stop("本场战斗已结束（弹窗）")
+                    return
+
         if self.is_interrupted():
             return
 
-        page = info.get("page", "other")
         if page == "supporter":
             self._handle_supporter(info)
         elif page == "extra":

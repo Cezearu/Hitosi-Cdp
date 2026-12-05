@@ -247,6 +247,44 @@ class FarmStatsModule:
     def data_version(self) -> int:
         return self._version
 
+    def lookup_quest_meta(self, quest_id: str) -> dict[str, Any] | None:
+        """按 questId 从今日与历史肝度记录中反查 Boss 名称、头像 ID、AP/AAP 与累计击杀数。"""
+        qid = str(quest_id or "").strip()
+        if not qid:
+            return None
+        with self._lock:
+            all_days = [self._farm_today] + list(self._farm_history)
+            boss_name = ""
+            boss_img_id = ""
+            ap = 0
+            is_replicard = False
+            total_count = 0
+            found = False
+            for day in all_days:
+                for q in day.get("quests") or []:
+                    if str(q.get("questId", "")).strip() != qid:
+                        continue
+                    found = True
+                    if not boss_name and q.get("bossName"):
+                        boss_name = str(q["bossName"])
+                    if not boss_img_id and q.get("bossImgId"):
+                        boss_img_id = str(q["bossImgId"])
+                    if not ap and q.get("ap"):
+                        ap = int(q["ap"] or 0)
+                    if q.get("isReplicard"):
+                        is_replicard = True
+                    total_count += int(q.get("count", 0) or 0)
+            if not found:
+                return None
+            return {
+                "quest_id": qid,
+                "boss_name": boss_name,
+                "boss_img_id": boss_img_id,
+                "ap": ap,
+                "is_replicard": is_replicard,
+                "total_count": total_count,
+            }
+
     # ---------------- persistence ----------------
 
     def load(self) -> None:

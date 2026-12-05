@@ -242,6 +242,7 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     # 周回助手
     "loop_enabled": False,
     "loop_target_url": "",
+    "loop_target_meta": {},
     "loop_cycle_enabled": True,
     "loop_cycle_raid_timeout": 180,
     "loop_cycle_result_timeout": 60,
@@ -398,6 +399,11 @@ class ConfigStore:
             if key in ("loop_cycle_raid_timeout", "loop_cycle_result_timeout", "loop_cycle_supporter_timeout"):
                 try:
                     return max(10, min(1800, int(float(value))))
+                except (TypeError, ValueError):
+                    return EXTRA_DEFAULTS[key]
+            if key == "sk_timer_minutes":
+                try:
+                    return max(1, min(360, int(float(value))))
                 except (TypeError, ValueError):
                     return EXTRA_DEFAULTS[key]
             return value

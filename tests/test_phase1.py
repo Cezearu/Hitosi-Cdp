@@ -323,6 +323,166 @@ class Phase1Tests(unittest.TestCase):
             app.hotkeys.stop()
             app.root.destroy()
 
+    def _make_superkey(self) -> tuple[GbfSession, NetworkBus, Navigator, SuperKeyModule]:
+        sess = GbfSession(self.cfg, self.log)
+        net = NetworkBus(sess, self.log)
+        cap = CaptchaGuard(self.cfg, self.log)
+        nav = Navigator(sess, self.cfg, self.log, network=net, is_blocked=lambda: cap.is_active)
+        sk = SuperKeyModule(sess, self.cfg, self.log, nav, cap, network=net)
+        sk.dry_run = True
+        return sess, net, nav, sk
+
+    def test_superkey_timer_graceful_stop_outside_raid(self) -> None:
+        """定时结束时若不在战斗中（且非刚点完 OK），直接停止 SuperKey。"""
+        sess, _net, _nav, sk = self._make_superkey()
+        sess.update_location(hash_str="#quest/supporter/980521/5")
+        sk.start("attack")
+        sk.on_page_info({"page": "supporter", "hash": "#quest/supporter/980521/5"})
+        self.assertTrue(sk.request_graceful_stop("定时到"))
+        self.assertFalse(sk.enabled)
+        self.assertFalse(sk.is_draining)
+
+    def test_superkey_timer_graceful_stop_waits_ready_and_finishes_on_leave_or_signals(self) -> None:
+        """定时结束时若卡在 READY 或战斗中（仅Auto / FullAuto），继续收尾直至确认结束。"""
+        # 1. attack 模式卡在 READY：到期后继续连点 READY，离开战斗页才彻底停止，且不误点新选人页 OK
+        sess, _net, _nav, sk = self._make_superkey()
+        sk.click = MagicMock()  # type: ignore[method-assign]
+        sk._phase1 = MagicMock()  # type: ignore[method-assign]
+        sk._phase2 = MagicMock()  # type: ignore[method-assign]
+        sess.update_location(hash_str="#raid_multi/55001122")
+        sk.start("attack")
+        sk.on_page_info({
+            "page": "raid",
+            "hash": "#raid_multi/55001122",
+            "ready": True,
+            "auto": False,
+            "tap": {"x": 100, "y": 200, "w": 80, "h": 80},
+            "vw": 1280,
+            "vh": 720,
+        })
+        self.assertFalse(sk.request_graceful_stop("定时到"))
+        self.assertTrue(sk.enabled)
+        self.assertTrue(sk.is_draining)
+
+        # 收尾期间继续触发 READY 点击（真实引擎在 READY_TAP 态调用 step_ready_tap）
+        self.assertTrue(sk.is_in_ready_tap())
+        sk._phase2.reset_mock()  # type: ignore[attr-defined]
+        sess.eval_json = MagicMock(return_value={  # type: ignore[method-assign]
+            "hash": "#raid_multi/55001122",
+            "ready": True,
+            "auto": False,
+            "tap": {"x": 100, "y": 200, "w": 80, "h": 80},
+            "vw": 1280,
+            "vh": 720,
+        })
+        sk.step_ready_tap()
+        self.assertTrue(sk.enabled)
+        sk._phase2.assert_called_once()  # type: ignore[attr-defined]
+
+        # 跳回选人页（周回自动结算跳）→ 立刻停止且不点选人页 OK
+        sess.update_location(hash_str="#quest/supporter/980521/5")
+        sk.on_page_info({
+            "page": "supporter",
+            "hash": "#quest/supporter/980521/5",
+            "ok": {"x": 500, "y": 500, "w": 100, "h": 40},
+        })
+        self.assertFalse(sk.enabled)
+        self.assertFalse(sk.is_draining)
+        sk._phase1.assert_not_called()  # type: ignore[attr-defined]
+
+        # 2. full 模式多 Wave：中途 Wave WIN 不停，终局 is_last_raid WIN 才停
+        sess2, _net2, _nav2, sk2 = self._make_superkey()
+        sess2.update_location(hash_str="#raid/770011")
+        sk2.start("full")
+        sk2.on_page_info({
+            "page": "raid",
+            "hash": "#raid/770011",
+            "ready": False,
+            "wave": {"isWave": True, "current": 1, "max": 2},
+        })
+        self.assertFalse(sk2.request_graceful_stop("定时到"))
+        sk2._on_battle_action(BattleActionEvent(  # noqa: SLF001
+            url="https://game.granbluefantasy.jp/rest/raid/normal_attack_result.json",
+            kind="attack",
+            has_win=True,
+            is_last_raid=False,
+            scenario=[{"cmd": "win", "is_last_raid": 0}],
+            raw={},
+            raid_id="770011",
+        ))
+        self.assertTrue(sk2.enabled)
+        self.assertTrue(sk2.is_draining)
+
+        sk2._on_battle_action(BattleActionEvent(  # noqa: SLF001
+            url="https://game.granbluefantasy.jp/rest/raid/normal_attack_result.json",
+            kind="attack",
+            has_win=True,
+            is_last_raid=True,
+            scenario=[{"cmd": "win", "is_last_raid": 1}],
+            raw={},
+            raid_id="770011",
+        ))
+        self.assertFalse(sk2.enabled)
+        self.assertFalse(sk2.is_draining)
+
+        # 3. 团灭 / redirect / 结束弹窗 / 后台收菜结算 / 切换副本 / 手动 F8 停止
+        for trigger_fn in (
+            lambda s: s._on_battle_action(BattleActionEvent(  # noqa: SLF001
+                url="https://game.granbluefantasy.jp/rest/multiraid/normal_attack_result.json",
+                kind="attack", has_win=False, is_last_raid=False,
+                scenario=[{"cmd": "lose"}], raw={}, raid_id="880011", has_lose=True,
+            )),
+            lambda s: s._on_battle_action(BattleActionEvent(  # noqa: SLF001
+                url="https://game.granbluefantasy.jp/rest/multiraid/ability_result.json",
+                kind="ability", has_win=False, is_last_raid=False,
+                scenario=[], raw={"redirect": "#result_multi/880011"}, raid_id="880011",
+            )),
+            lambda s: s.on_page_info({
+                "page": "raid", "hash": "#raid_multi/880011",
+                "popupHeader": "確認", "popupBody": "このマルチバトルは終了しました。",
+            }),
+            lambda s: s.on_external_raid_finished("880011"),
+            lambda s: s._on_hash_changed("#raid_multi/880011", "#raid_multi/999999"),  # noqa: SLF001
+            lambda s: s.stop("F8"),
+        ):
+            sess3, _net3, _nav3, sk3 = self._make_superkey()
+            sess3.update_location(hash_str="#raid_multi/880011")
+            sk3.start("full")
+            sk3.on_page_info({"page": "raid", "hash": "#raid_multi/880011", "ready": False})
+            self.assertFalse(sk3.request_graceful_stop("定时到"))
+            self.assertTrue(sk3.is_draining)
+            trigger_fn(sk3)
+            self.assertFalse(sk3.enabled)
+            self.assertFalse(sk3.is_draining)
+
+    def test_superkey_timer_graceful_stop_just_clicked_ok(self) -> None:
+        """刚点完选人页 OK 正在进本瞬间定时到：等待进本并完成该场后停止，绝不重新点 OK。"""
+        sess, _net, _nav, sk = self._make_superkey()
+        sk._phase1 = MagicMock()  # type: ignore[method-assign]
+        sess.update_location(hash_str="#quest/supporter/980521/5")
+        sk.start("attack")
+        sk._last_page = "supporter"  # noqa: SLF001
+        sk._supporter_ok_clicked = True  # noqa: SLF001
+        sk._last_ok_at = time.monotonic()  # noqa: SLF001
+
+        self.assertFalse(sk.request_graceful_stop("定时到"))
+        self.assertTrue(sk.is_draining)
+        # 仍在选人页加载期间不会再次点 OK
+        sk.on_page_info({"page": "supporter", "hash": "#quest/supporter/980521/5", "ok": {"x": 1, "y": 1, "w": 10, "h": 10}})
+        sk._phase1.assert_not_called()  # type: ignore[attr-defined]
+        self.assertTrue(sk.enabled)
+
+        # 进本后正常等待结束，离开后停止
+        sess.update_location(hash_str="#raid/661122")
+        sk.on_page_info({"page": "raid", "hash": "#raid/661122", "ready": True})
+        self.assertTrue(sk.enabled)
+        self.assertTrue(sk.is_draining)
+
+        sess.update_location(hash_str="#result/661122")
+        sk.on_page_info({"page": "other", "hash": "#result/661122"})
+        self.assertFalse(sk.enabled)
+        self.assertFalse(sk.is_draining)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -16,7 +16,7 @@ from core.engine import UnifiedEngine
 from core.hotkeys import HotkeyManager
 from core.logger import LogBus, LogEntry
 from core.tray import TrayIcon, ensure_default_ico
-from core.version import __version__
+from core.version import APP_NAME, APP_SUBTITLE, __version__
 from ui.farm_panel import FarmPanel
 from ui.floating_panel import FloatingPanel
 from ui.theme import (
@@ -69,7 +69,7 @@ class HubApp:
         self._last_pump_err_at = 0.0
         self._last_sk_countdown_text = ""
         self.root.report_callback_exception = self._on_tk_exception
-        self.root.title(f"Hitosi CDP v{__version__} · GBF 一体化助手")
+        self.root.title(f"{APP_SUBTITLE} v{__version__}")
 
         # DPI 适配初始窗口尺寸
         min_w, min_h = self._s(780), self._s(540)
@@ -131,7 +131,8 @@ class HubApp:
         # SuperKey 定时停止状态
         self._sk_deadline: float | None = None
         self._sk_timer_enabled = tk.BooleanVar(value=bool(self.config.get("sk_timer_enabled", False)))
-        self._sk_timer_minutes = tk.IntVar(value=int(self.config.get("sk_timer_minutes", 10)))
+        init_timer_mins = max(1, min(360, int(self.config.get("sk_timer_minutes", 10))))
+        self._sk_timer_minutes = tk.StringVar(value=str(init_timer_mins))
 
         # 日志筛选与自动滚动
         self._log_filter = tk.StringVar(value="ALL")
@@ -161,7 +162,7 @@ class HubApp:
 
         self.tray: TrayIcon | None = None
         if enable_tray and sys.platform == "win32":
-            self.tray = TrayIcon(self._ev_q, ico_path, tooltip=f"Hitosi CDP v{__version__} · GBF 助手")
+            self.tray = TrayIcon(self._ev_q, ico_path, tooltip=f"{APP_NAME} · {APP_SUBTITLE} v{__version__}")
             self.tray.start()
         self.engine.farm_stats.set_win_notifier(self._send_win_notification)
         self.engine.artifact.set_win_notifier(self._send_win_notification)
@@ -223,9 +224,6 @@ class HubApp:
         elif key == "artifact_strategy" and hasattr(self, "_art_strat_var"):
             lbl = self._art_strat_label_by_key.get(str(value), ARTIFACT_STRATEGIES[0][1])
             self._art_strat_var.set(lbl)
-        elif key == "loop_jump_mode" and hasattr(self, "_loop_mode_var"):
-            lbl = self._jump_mode_label_by_key.get(str(value), LOOP_JUMP_MODES[0][1])
-            self._loop_mode_var.set(lbl)
 
     def _refresh_settings_widgets_from_config(self) -> None:
         """切回「全局设定」页时以 config 最新值刷新各控件，防止陈旧显示。"""
@@ -247,6 +245,8 @@ class HubApp:
             "autocollect": getattr(self, "_ac_param_vars", {}),
         }
         if active in tab_var_map:
+            if active == "superkey" and hasattr(self, "_sk_timer_minutes"):
+                self._commit_sk_timer_minutes()
             for key, var in tab_var_map[active].items():
                 raw = var.get().strip()
                 saved = self.config.set(key, raw)
@@ -274,7 +274,7 @@ class HubApp:
         container.pack(fill="both", expand=True)
 
         # ---- 左侧导航栏（现代横向图标+文字布局，低窗高下底部按钮也始终完整可见） ----
-        nav = tk.Frame(container, bg=COLORS["nav_bg"], width=self._s(140))
+        nav = tk.Frame(container, bg=COLORS["nav_bg"], width=self._s(158))
         nav.pack(side="left", fill="y")
         nav.pack_propagate(False)
 
@@ -288,14 +288,16 @@ class HubApp:
             tk.Label(brand, image=self._brand_icon_photo, bg=COLORS["nav_bg"]).pack(side="left")
         brand_txt = tk.Frame(brand, bg=COLORS["nav_bg"])
         brand_txt.pack(side="left", padx=(self._s(8), 0), fill="x", expand=True)
-        tk.Label(
-            brand_txt, text="Hitosi", bg=COLORS["nav_bg"], fg=COLORS["fg"],
+        self.brand_name_lbl = tk.Label(
+            brand_txt, text=APP_NAME, bg=COLORS["nav_bg"], fg=COLORS["fg"],
             font=(FONT_UI, 10, "bold"), anchor="w",
-        ).pack(fill="x")
-        tk.Label(
-            brand_txt, text=f"CDP v{__version__}", bg=COLORS["nav_bg"], fg=COLORS["accent_text"],
+        )
+        self.brand_name_lbl.pack(fill="x")
+        self.brand_ver_lbl = tk.Label(
+            brand_txt, text=f"v{__version__}", bg=COLORS["nav_bg"], fg=COLORS["accent_text"],
             font=(FONT_MONO, 7), anchor="w",
-        ).pack(fill="x")
+        )
+        self.brand_ver_lbl.pack(fill="x")
         tk.Frame(nav, bg=COLORS["border"], height=1).pack(fill="x", padx=self._s(10), pady=(0, self._s(8)))
 
         for key, icon, label in self.TABS:
@@ -474,63 +476,62 @@ class HubApp:
         )
         self.cdp_badge.pack(side="right")
 
-        route_card = make_card(inner, padx=self._s(12), pady=self._s(7))
-        route_card.pack(fill="x", pady=(0, self._s(8)))
-        self.route_lbl = tk.Label(
-            route_card, text="当前页面：等待连接 Chrome (http://127.0.0.1:9222)",
-            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_MONO, 9), anchor="w",
-        )
-        self.route_lbl.pack(fill="x")
-
         ctrl_card = make_card(inner, padx=self._s(12), pady=self._s(11))
-        ctrl_card.pack(fill="x", pady=(0, self._s(8)))
+        ctrl_card.pack(fill="x", pady=(0, self._s(10)))
 
         tk.Label(
             ctrl_card,
-            text="全局热键（任意窗口有效）：  F10 启动(兜底:攻擊)    F9 启动(兜底:FULL)    F8 停止",
+            text="全局热键（任意窗口有效）：  F10 启动(仅Auto)    F9 启动(FullAuto)    F8 停止",
             bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 9), anchor="w",
         ).pack(fill="x", pady=(0, self._s(9)))
 
         btn_row = tk.Frame(ctrl_card, bg=COLORS["card"])
         btn_row.pack(fill="x")
 
-        self._mk_btn(btn_row, "启动 F10 · 攻擊", "primary",
-                     lambda: self.start_superkey("attack")).pack(side="left")
-        self._mk_btn(btn_row, "启动 F9 · FULL", "teal",
-                     lambda: self.start_superkey("full")).pack(side="left", padx=self._s(8))
-        self._mk_btn(btn_row, "停止 (F8)", "danger",
-                     lambda: self.stop_superkey("停止按钮")).pack(side="left")
-
-        timer_row = tk.Frame(ctrl_card, bg=COLORS["card"])
-        timer_row.pack(fill="x", pady=(self._s(10), 0))
-        tk.Checkbutton(
-            timer_row, text="定时结束", variable=self._sk_timer_enabled,
-            bg=COLORS["card"], fg=COLORS["fg"], selectcolor=COLORS["input_bg"],
-            activebackground=COLORS["card"], activeforeground=COLORS["fg"],
-            font=(FONT_UI, 9),
-            command=lambda: self.config.set("sk_timer_enabled", self._sk_timer_enabled.get()),
-        ).pack(side="left")
-        spin = tk.Spinbox(
-            timer_row, from_=1, to=360, width=5, textvariable=self._sk_timer_minutes,
-            buttonbackground=COLORS["card_alt"], font=(FONT_MONO, 9),
+        self.sk_btn_attack = self._mk_btn(
+            btn_row, "F10（仅Auto）", "primary",
+            lambda: self.start_superkey("attack"),
         )
-        style_entry(spin)
-        spin.pack(side="left", padx=(self._s(6), self._s(4)))
+        self.sk_btn_attack.pack(side="left")
+        self.sk_btn_full = self._mk_btn(
+            btn_row, "F9（FullAuto）", "teal",
+            lambda: self.start_superkey("full"),
+        )
+        self.sk_btn_full.pack(side="left", padx=self._s(8))
+        self.sk_btn_stop = self._mk_btn(
+            btn_row, "F8（停止）", "danger",
+            lambda: self.stop_superkey("停止按钮"),
+        )
+        self.sk_btn_stop.pack(side="left")
+
+        # 定时停止：胶囊型开关 + 数字输入框 (1~360) + 描述，与三个按钮同行并列于右侧
+        timer_box = tk.Frame(btn_row, bg=COLORS["card"])
+        timer_box.pack(side="left", padx=(self._s(14), 0))
+        self.sk_timer_toggle = ToggleButton(
+            timer_box,
+            value=bool(self.config.get("sk_timer_enabled", False)),
+            on_toggle=self._on_sk_timer_toggled,
+        )
+        self.sk_timer_toggle.pack(side="left")
+
+        vcmd = (self.root.register(self._validate_sk_timer_input), "%P")
+        self.sk_timer_spin = tk.Spinbox(
+            timer_box, from_=1, to=360, width=4, textvariable=self._sk_timer_minutes,
+            buttonbackground=COLORS["card_alt"], font=(FONT_MONO, 9), justify="right",
+            validate="key", validatecommand=vcmd,
+            command=self._commit_sk_timer_minutes,
+        )
+        style_entry(self.sk_timer_spin)
+        self.sk_timer_spin.pack(side="left", padx=(self._s(8), self._s(4)))
+        self.sk_timer_spin.bind("<FocusOut>", self._commit_sk_timer_minutes)
+        self.sk_timer_spin.bind("<Return>", self._commit_sk_timer_minutes)
+
         tk.Label(
-            timer_row, text="分钟后自动停止（按 F10 / F9 启动时开始计时）",
+            timer_box, text="分钟后自动停止",
             bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9),
         ).pack(side="left")
 
-        stat_card = make_card(inner, padx=self._s(12), pady=self._s(8))
-        stat_card.pack(fill="x", pady=(0, self._s(10)))
-        self.sk_stats_lbl = tk.Label(
-            stat_card,
-            text="统计：0 场 | OK 0 击 | READY 0 击 | 兜底攻擊 0 | 兜底FULL 0 | 胜利信 0 | 补豆 0",
-            bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 9), anchor="w",
-        )
-        self.sk_stats_lbl.pack(fill="x")
-
-        # ---- 自动胜利信（SuperKey 下属独立开关，无需按 F8/F9/F10） ----
+        # ---- 自动胜利信 ----
         cheer_card = make_card(inner, padx=self._s(12), pady=self._s(10))
         cheer_card.pack(fill="x", pady=(0, self._s(10)))
         cheer_hdr = tk.Frame(cheer_card, bg=COLORS["card"])
@@ -539,21 +540,18 @@ class HubApp:
             cheer_hdr, text="✉ 自动胜利信", bg=COLORS["card"], fg=COLORS["fg"],
             font=(FONT_UI, 10, "bold"),
         ).pack(side="left")
-        tk.Label(
-            cheer_hdr, text="独立运行 · 无需按 F8/F9/F10", bg=COLORS["accent_soft"], fg=COLORS["accent_text"],
-            font=(FONT_UI, 8), padx=self._s(7), pady=self._s(2),
-        ).pack(side="left", padx=(self._s(8), 0))
         self.sk_auto_cheer_toggle = ToggleButton(
             cheer_hdr,
             value=bool(self.config.get("sk_auto_cheer", False)),
             on_toggle=lambda v: self.config.set("sk_auto_cheer", v),
         )
         self.sk_auto_cheer_toggle.pack(side="right")
-        tk.Label(
+        self.sk_cheer_desc_lbl = tk.Label(
             cheer_card,
-            text="多人本（#raid_multi）团灭时自动 F5 弹应援窗、点击「応援する」并在确认后跳回河道；按 raid_id 防重复，绝不触碰大红续关。",
+            text="多人本团灭时刷新并自动发送胜利信后回归河道。",
             bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w", justify="left", wraplength=self._s(640),
-        ).pack(fill="x")
+        )
+        self.sk_cheer_desc_lbl.pack(fill="x")
 
         # ---- 圣遗物自动强化（归属 SuperKey，独立标签页绑定） ----
         self._build_artifact_card(inner)
@@ -792,49 +790,18 @@ class HubApp:
         loop_card.pack(fill="x", pady=(0, self._s(10)))
 
         top = tk.Frame(loop_card, bg=COLORS["card"])
-        top.pack(fill="x", pady=(0, self._s(8)))
-        tk.Label(top, text="周回助手（自动刷新 / 结算跳转）", bg=COLORS["card"], fg=COLORS["fg"],
-                 font=(FONT_UI, 11, "bold")).pack(side="left")
+        top.pack(fill="x")
+        self.loop_title_lbl = tk.Label(
+            top, text="周回助手", bg=COLORS["card"], fg=COLORS["fg"],
+            font=(FONT_UI, 11, "bold"),
+        )
+        self.loop_title_lbl.pack(side="left")
         self.loop_enabled_toggle = ToggleButton(
             top,
             value=bool(self.config.get("loop_enabled", False)),
             on_toggle=lambda v: self.config.set("loop_enabled", v),
         )
         self.loop_enabled_toggle.pack(side="right")
-
-        # 锁定目标显示 + 操作
-        trow = tk.Frame(loop_card, bg=COLORS["card"])
-        trow.pack(fill="x", pady=(0, self._s(6)))
-        self.loop_target_lbl = tk.Label(
-            trow, text="锁定目标：未设定", bg=COLORS["card"], fg=COLORS["yellow"],
-            font=(FONT_MONO, 9), anchor="w",
-        )
-        self.loop_target_lbl.pack(side="left", fill="x", expand=True)
-        self._mk_btn(trow, "立即跳转", "primary", self.engine.jump_to_locked_url).pack(side="right", padx=(self._s(6), 0))
-        self._mk_btn(trow, "清除锁定", "secondary", self.engine.clear_locked_url).pack(side="right")
-
-        # 结算跳转模式下拉选择
-        mrow = tk.Frame(loop_card, bg=COLORS["card"])
-        mrow.pack(fill="x", pady=(self._s(4), self._s(4)))
-        tk.Label(mrow, text="结算跳转模式：", bg=COLORS["card"], fg=COLORS["fg"],
-                 font=(FONT_UI, 9)).pack(side="left")
-        self._jump_mode_label_by_key = {k: lbl for k, lbl in LOOP_JUMP_MODES}
-        self._jump_mode_key_by_label = {lbl: k for k, lbl in LOOP_JUMP_MODES}
-        cur_mode = str(self.config.get("loop_jump_mode", "reload_event"))
-        self._loop_mode_var = tk.StringVar(value=self._jump_mode_label_by_key.get(cur_mode, LOOP_JUMP_MODES[0][1]))
-        mode_cb = ttk.Combobox(
-            mrow, textvariable=self._loop_mode_var, state="readonly", width=38,
-            values=[lbl for _, lbl in LOOP_JUMP_MODES],
-        )
-        mode_cb.pack(side="left", padx=(self._s(4), 0))
-        mode_cb.bind("<<ComboboxSelected>>", self._on_loop_mode_selected)
-
-        # 周回运行统计
-        self.loop_stats_lbl = tk.Label(
-            loop_card, text="统计：完成周回 0 | A出去刷新 0 | 兜底补救 0 | Boss进场刷新 0",
-            bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 9), anchor="w",
-        )
-        self.loop_stats_lbl.pack(fill="x", pady=(self._s(6), 0))
 
         # ---- 2. 全局进场 Boss 识别刷新卡 ----
         boss_card = make_card(inner, padx=self._s(12), pady=self._s(10))
@@ -844,8 +811,6 @@ class HubApp:
         bhdr.pack(fill="x", pady=(0, self._s(4)))
         tk.Label(bhdr, text="进场 Boss 识别刷新", bg=COLORS["card"], fg=COLORS["fg"],
                  font=(FONT_UI, 11, "bold")).pack(side="left")
-        tk.Label(bhdr, text="全局生效 · 周回/河道通用", bg=COLORS["accent_soft"], fg=COLORS["accent_text"],
-                 font=(FONT_UI, 8), padx=self._s(7), pady=self._s(2)).pack(side="left", padx=(self._s(8), 0))
         self.boss_enabled_toggle = ToggleButton(
             bhdr,
             value=bool(self.config.get("boss_refresh_enabled", False)),
@@ -853,15 +818,16 @@ class HubApp:
         )
         self.boss_enabled_toggle.pack(side="right")
 
-        tk.Label(
+        self.boss_desc_lbl = tk.Label(
             boss_card,
-            text="基于 start.json 进战瞬间毫秒级识别，无需等 READY 动画；同 raid_id 仅刷新一次。",
+            text="识别到指定boss后自动刷新，全局启用。",
             bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w",
-        ).pack(fill="x", pady=(0, self._s(8)))
+        )
+        self.boss_desc_lbl.pack(fill="x", pady=(0, self._s(8)))
 
         # 添加栏 + 一键抓取当前副本 Boss 名
         add_row = tk.Frame(boss_card, bg=COLORS["card"])
-        add_row.pack(fill="x", pady=(0, self._s(8)))
+        add_row.pack(fill="x", pady=(0, self._s(6)))
         self._boss_input_var = tk.StringVar()
         boss_ent = tk.Entry(
             add_row, textvariable=self._boss_input_var,
@@ -880,7 +846,7 @@ class HubApp:
         )
         self.boss_capture_hint.pack(fill="x")
 
-        # Boss 名单容器
+        # Boss 名单容器（双列紧凑网格）
         self.boss_list_frame = tk.Frame(boss_card, bg=COLORS["card"])
         self.boss_list_frame.pack(fill="x", pady=(self._s(4), 0))
         self._render_boss_list()
@@ -893,8 +859,6 @@ class HubApp:
         shdr.pack(fill="x", pady=(0, self._s(4)))
         tk.Label(shdr, text="特定技能刷新", bg=COLORS["card"], fg=COLORS["fg"],
                  font=(FONT_UI, 11, "bold")).pack(side="left")
-        tk.Label(shdr, text="默认周回生效 · 可同步河道", bg=COLORS["accent_soft"], fg=COLORS["accent_text"],
-                 font=(FONT_UI, 8), padx=self._s(7), pady=self._s(2)).pack(side="left", padx=(self._s(8), 0))
         self.skill_enabled_toggle = ToggleButton(
             shdr,
             value=bool(self.config.get("skill_refresh_enabled", False)),
@@ -904,11 +868,12 @@ class HubApp:
 
         saj_row = tk.Frame(skill_card, bg=COLORS["card"])
         saj_row.pack(fill="x", pady=(self._s(2), self._s(6)))
-        tk.Label(
+        self.skill_aj_lbl = tk.Label(
             saj_row,
-            text="在「河道加入」中也生效（开启后打河道释放以下启用技能时同样自动刷新）",
+            text="在「河道加入」中也生效。",
             bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8), anchor="w",
-        ).pack(side="left", fill="x", expand=True)
+        )
+        self.skill_aj_lbl.pack(side="left", fill="x", expand=True)
         self.skill_aj_toggle = ToggleButton(
             saj_row,
             value=bool(self.config.get("skill_refresh_in_autojoin", False)),
@@ -983,14 +948,6 @@ class HubApp:
 
         return frame
 
-    def _on_loop_mode_selected(self, _e=None) -> None:
-        lbl = self._loop_mode_var.get()
-        key = self._jump_mode_key_by_label.get(lbl, "reload_event")
-        self.config.set("loop_jump_mode", key)
-        w = self._setting_widgets.get("loop_jump_mode")
-        if isinstance(w, tk.StringVar):
-            w.set(lbl)
-
     def _render_boss_list(self) -> None:
         for w in self.boss_list_frame.winfo_children():
             w.destroy()
@@ -999,18 +956,23 @@ class HubApp:
             tk.Label(self.boss_list_frame, text="暂无 Boss，请手动添加或进本后点击「一键抓取」",
                      bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9), pady=self._s(6)).pack(fill="x")
             return
+        self.boss_list_frame.columnconfigure(0, weight=1, uniform="boss_col")
+        self.boss_list_frame.columnconfigure(1, weight=1, uniform="boss_col")
+        gap = self._s(6)
         for idx, name in enumerate(bosses):
-            row = tk.Frame(
-                self.boss_list_frame, bg=COLORS["surface"], padx=self._s(9), pady=self._s(5),
+            r, c = divmod(idx, 2)
+            chip = tk.Frame(
+                self.boss_list_frame, bg=COLORS["surface"], padx=self._s(8), pady=self._s(3),
                 highlightthickness=1, highlightbackground=COLORS["border"],
             )
-            row.pack(fill="x", pady=2)
-            tk.Label(row, text=name, bg=COLORS["surface"], fg=COLORS["fg"], font=(FONT_UI, 9), anchor="w").pack(
-                side="left", fill="x", expand=True
-            )
+            chip.grid(row=r, column=c, sticky="ew", padx=(0, gap) if c == 0 else (0, 0), pady=2)
+            tk.Label(
+                chip, text=name, bg=COLORS["surface"], fg=COLORS["fg"],
+                font=(FONT_UI, 8), anchor="w",
+            ).pack(side="left", fill="x", expand=True)
             del_btn = tk.Label(
-                row, text="×", bg=COLORS["surface"], fg=COLORS["muted"],
-                font=(FONT_UI, 11, "bold"), cursor="hand2", padx=self._s(6),
+                chip, text="×", bg=COLORS["surface"], fg=COLORS["muted"],
+                font=(FONT_UI, 10, "bold"), cursor="hand2", padx=self._s(4),
             )
             del_btn.pack(side="right")
             del_btn.bind("<Button-1>", lambda _e, i=idx: self._remove_boss_name(i))
@@ -1085,31 +1047,35 @@ class HubApp:
             ).pack(fill="x")
             return
 
-        icon_px = self._s(34)
+        icon_px = self._s(26)
+        self.skill_list_frame.columnconfigure(0, weight=1, uniform="skill_col")
+        self.skill_list_frame.columnconfigure(1, weight=1, uniform="skill_col")
+        gap = self._s(6)
         for idx, item in enumerate(skills):
             aid = str(item.get("ability_id") or "")
             icon_id = str(item.get("icon_id") or "")
             note = str(item.get("note") or item.get("name") or aid)
             enabled = bool(item.get("enabled", True))
+            r, c = divmod(idx, 2)
 
-            row = tk.Frame(
-                self.skill_list_frame, bg=COLORS["surface"], padx=self._s(7), pady=self._s(5),
+            cell = tk.Frame(
+                self.skill_list_frame, bg=COLORS["surface"], padx=self._s(6), pady=self._s(3),
                 highlightthickness=1, highlightbackground=COLORS["border"],
             )
-            row.pack(fill="x", pady=2)
+            cell.grid(row=r, column=c, sticky="ew", padx=(0, gap) if c == 0 else (0, 0), pady=2)
 
             # 独立开关
             tb = ToggleButton(
-                row,
+                cell,
                 value=enabled,
                 on_toggle=lambda v, i=idx: self._toggle_skill_item(i, v),
                 width=4,
                 font=(FONT_UI, 8, "bold"),
             )
-            tb.pack(side="left", padx=(0, self._s(8)))
+            tb.pack(side="left", padx=(0, self._s(5)))
 
             # 真实技能图标（复用 ImageCache 本地异步缓存）
-            ico_lbl = tk.Label(row, bg=COLORS["card_alt"], fg=COLORS["muted"], font=(FONT_MONO, 7))
+            ico_lbl = tk.Label(cell, bg=COLORS["card_alt"], fg=COLORS["muted"], font=(FONT_MONO, 7))
             png_path = None
             if icon_id:
                 png_path = self.engine.image_cache.get_ability_png(
@@ -1123,16 +1089,16 @@ class HubApp:
                     self._skill_photo_refs[aid] = photo
                     ico_lbl.configure(image=photo, width=icon_px, height=icon_px)
                 except tk.TclError:
-                    ico_lbl.configure(text="技", width=4)
+                    ico_lbl.configure(text="技", width=3)
             else:
-                ico_lbl.configure(text="技", width=4)
-            ico_lbl.pack(side="left", padx=(0, self._s(8)))
+                ico_lbl.configure(text="技", width=3)
+            ico_lbl.pack(side="left", padx=(0, self._s(5)))
 
             # 自定义备注输入（失焦/回车自动保存）
             nv = tk.StringVar(value=note)
-            ent = tk.Entry(row, textvariable=nv, font=(FONT_UI, 9))
+            ent = tk.Entry(cell, textvariable=nv, width=8, font=(FONT_UI, 8))
             style_entry(ent)
-            ent.pack(side="left", fill="x", expand=True, ipady=self._s(3), padx=(0, self._s(6)))
+            ent.pack(side="left", fill="x", expand=True, ipady=self._s(2), padx=(0, self._s(4)))
 
             def _save_note(event=None, i=idx, var=nv) -> None:
                 self._update_skill_note(i, var.get())
@@ -1143,13 +1109,13 @@ class HubApp:
             ent.bind("<Return>", _save_note)
 
             tk.Label(
-                row, text=f"ID:{aid}", bg=COLORS["surface"], fg=COLORS["muted"],
-                font=(FONT_MONO, 8),
-            ).pack(side="left", padx=(0, self._s(6)))
+                cell, text=f"#{aid}", bg=COLORS["surface"], fg=COLORS["muted"],
+                font=(FONT_MONO, 7),
+            ).pack(side="left", padx=(0, self._s(3)))
 
             del_btn = tk.Label(
-                row, text="×", bg=COLORS["surface"], fg=COLORS["muted"],
-                font=(FONT_UI, 11, "bold"), cursor="hand2", padx=self._s(6),
+                cell, text="×", bg=COLORS["surface"], fg=COLORS["muted"],
+                font=(FONT_UI, 10, "bold"), cursor="hand2", padx=self._s(3),
             )
             del_btn.pack(side="right")
             del_btn.bind("<Button-1>", lambda _e, i=idx: self._delete_skill_item(i))
@@ -2046,17 +2012,36 @@ class HubApp:
     # SuperKey 启停与热键调度
     # ==========================================================================
 
+    def _on_sk_timer_toggled(self, val: bool) -> None:
+        self._sk_timer_enabled.set(bool(val))
+        self.config.set("sk_timer_enabled", bool(val))
+
+    @staticmethod
+    def _validate_sk_timer_input(proposed: str) -> bool:
+        if proposed == "":
+            return True
+        if not proposed.isdigit() or proposed.startswith("0"):
+            return False
+        return 1 <= int(proposed) <= 360
+
+    def _commit_sk_timer_minutes(self, event=None) -> int:
+        raw = self._sk_timer_minutes.get().strip()
+        try:
+            mins = int(raw)
+        except (TypeError, ValueError):
+            mins = int(self.config.get("sk_timer_minutes", 10))
+        mins = max(1, min(360, mins))
+        saved = int(self.config.set("sk_timer_minutes", mins))
+        self._sk_timer_minutes.set(str(saved))
+        if event is not None and getattr(event, "keysym", "") == "Return":
+            self.root.focus_set()
+        return saved
+
     def start_superkey(self, mode: str = "attack") -> None:
         self.engine.superkey.start(mode)
         self._sk_deadline = None
         if self._sk_timer_enabled.get():
-            try:
-                mins = int(self._sk_timer_minutes.get())
-            except Exception:  # noqa: BLE001
-                mins = 10
-            mins = max(1, min(360, mins))
-            self._sk_timer_minutes.set(mins)
-            self.config.set("sk_timer_minutes", mins)
+            mins = self._commit_sk_timer_minutes()
             self._sk_deadline = time.monotonic() + mins * 60
             self.log.info("SuperKey", f"定时结束：{mins} 分钟后自动停止")
         self._update_sk_countdown()
@@ -2069,17 +2054,29 @@ class HubApp:
         self._refresh_ui()
 
     def _update_sk_countdown(self) -> None:
+        txt = ""
         if self._sk_deadline and self.engine.superkey.enabled:
             left = self._sk_deadline - time.monotonic()
             if left <= 0:
-                self.stop_superkey("定时到")
-                return
-            if left >= 3600:
+                self._sk_deadline = None
+                stopped_now = self.engine.superkey.request_graceful_stop("定时到")
+                if not stopped_now and self.engine.superkey.is_draining:
+                    txt = "定时到 · 等待本场结束"
+                self._refresh_ui()
+            elif left >= 3600:
                 txt = f"剩余 {int(left // 3600)}:{int(left % 3600 // 60):02d}:{int(left % 60):02d}"
             else:
                 txt = f"剩余 {int(left // 60):02d}:{int(left % 60):02d}"
-        else:
-            txt = ""
+        elif self.engine.superkey.is_draining:
+            if (
+                not self.engine.session.connected
+                and self.engine.last_page == "disconnected"
+                and (time.monotonic() - getattr(self.engine.superkey, "_drain_started_at", 0.0)) >= 5.0
+            ):
+                self.engine.superkey.stop("定时到·Chrome已断开")
+                txt = ""
+            else:
+                txt = "定时到 · 等待本场结束"
         if txt != self._last_sk_countdown_text:
             self._last_sk_countdown_text = txt
             self.sk_countdown.configure(text=txt)
@@ -2132,22 +2129,15 @@ class HubApp:
     def _refresh_ui(self) -> None:
         captcha_on = self.engine.captcha.is_active
         running = self.engine.superkey.enabled
-        mode_str = "FULL" if self.engine.superkey.mode == "full" else "攻擊"
+        draining = self.engine.superkey.is_draining
+        mode_str = "FullAuto" if self.engine.superkey.mode == "full" else "仅Auto"
         connected = self.engine.session.connected
-        last_page = self.engine.last_page
-        last_hash = self.engine.last_hash or "(无 hash)"
-        ep = self.config.get("cdp_endpoint", "http://127.0.0.1:9222")
-        s = self.engine.superkey.stats
         sk_cheer = bool(self.config.get("sk_auto_cheer", False))
-        stats_tuple = (
-            s["cycles"], s["phase1"], s["phase2"], s["attacks"], s["fulls"],
-            s.get("cheers", 0), s["bp_refills"], sk_cheer,
-        )
+        sk_timer_on = bool(self.config.get("sk_timer_enabled", False))
+        stats_tuple = (sk_cheer, sk_timer_on)
         dbg = bool(self.config.get("debug_mode", False))
         float_vis = bool(self.config.get("floating_visible", True))
         loop_on = bool(self.config.get("loop_enabled", False))
-        loop_target = str(self.config.get("loop_target_url", "") or "")
-        loop_mode = str(self.config.get("loop_jump_mode", "reload_event"))
         boss_on = bool(self.config.get("boss_refresh_enabled", False))
         sr = self.engine.skill_refresh
         sr_on = bool(self.config.get("skill_refresh_enabled", False))
@@ -2156,8 +2146,6 @@ class HubApp:
         sr_left = sr.record_remaining_s() if sr_rec else 0
         sr_tuple = (sr_on, sr_aj, sr_rec, sr_left, sr.record_version, sr.last_record_status, sr.refresh_count)
         loop_cyc_on = bool(self.config.get("loop_cycle_enabled", True))
-        ls = self.engine.loop.stats
-        loop_stats_tuple = (ls["wins"], ls["reloads"], ls["rescues"], self.engine.boss_refresh.refresh_count, sr.refresh_count)
         aj_on = bool(self.config.get("autojoin_enabled", False))
         aj_vis = bool(self.config.get("autojoin_visible", True))
         aj_ar = bool(self.config.get("autojoin_auto_return", True))
@@ -2202,9 +2190,9 @@ class HubApp:
         )
 
         ui_key = (
-            captcha_on, running, mode_str, connected, last_page, last_hash, ep,
-            stats_tuple, dbg, float_vis, loop_on, loop_target, loop_mode,
-            boss_on, sr_tuple, loop_cyc_on, loop_stats_tuple,
+            captcha_on, running, draining, mode_str, connected,
+            stats_tuple, dbg, float_vis, loop_on,
+            boss_on, sr_tuple, loop_cyc_on,
             aj_on, aj_vis, aj_ar, aj_fr, aj_stats_tuple, aj_live_tuple, ac_tuple, art_tuple,
         )
         if ui_key != self._last_ui_key:
@@ -2216,24 +2204,23 @@ class HubApp:
             elif self.captcha_banner.winfo_ismapped():
                 self.captcha_banner.pack_forget()
 
-            self.sk_dot.configure(fg=COLORS["accent"] if running else "#565f73")
-            self.sk_status.configure(
-                text=f"超级按键 · 运行中（{mode_str}）" if running else "超级按键 · 已停止"
-            )
+            if running and draining:
+                self.sk_dot.configure(fg=COLORS["yellow"])
+                self.sk_status.configure(text=f"超级按键 · 收尾中（{mode_str}）")
+            elif running:
+                self.sk_dot.configure(fg=COLORS["accent"])
+                self.sk_status.configure(text=f"超级按键 · 运行中（{mode_str}）")
+            else:
+                self.sk_dot.configure(fg="#565f73")
+                self.sk_status.configure(text="超级按键 · 已停止")
 
             if connected:
                 self.cdp_badge.configure(text="CDP 已连接", bg=COLORS["green_soft"], fg=COLORS["green_fg"])
-                self.route_lbl.configure(text=f"当前页面：[{last_page}]  {last_hash[:72]}")
             else:
                 self.cdp_badge.configure(text="CDP 未连接", bg=COLORS["red_soft"], fg=COLORS["red_fg"])
-                self.route_lbl.configure(text=f"当前页面：等待连接 Chrome ({ep})")
 
-            self.sk_stats_lbl.configure(
-                text=(
-                    f"统计：{s['cycles']} 场 | OK {s['phase1']} 击 | READY {s['phase2']} 击 | "
-                    f"兜底攻擊 {s['attacks']} | 兜底FULL {s['fulls']} | 胜利信 {s.get('cheers', 0)} | 补豆 {s['bp_refills']}"
-                )
-            )
+            self._sk_timer_enabled.set(sk_timer_on)
+            self.sk_timer_toggle.set_value(sk_timer_on)
             self.sk_auto_cheer_toggle.set_value(sk_cheer)
 
             self.log_debug_toggle.set_value(dbg)
@@ -2262,21 +2249,6 @@ class HubApp:
                 self._render_skill_list()
 
             self.loop_cycle_toggle.set_value(loop_cyc_on)
-            if loop_target:
-                qid = parse_quest_id(loop_target)
-                short_u = loop_target if len(loop_target) <= 58 else loop_target[:55] + "…"
-                self.loop_target_lbl.configure(text=f"锁定目标：[{qid}] {short_u}", fg=COLORS["yellow"])
-            else:
-                self.loop_target_lbl.configure(text="锁定目标：未设定（请进选人页点击悬浮条「锁定副本」）", fg=COLORS["muted"])
-            mode_lbl = self._jump_mode_label_by_key.get(loop_mode, LOOP_JUMP_MODES[0][1])
-            if self._loop_mode_var.get() != mode_lbl:
-                self._loop_mode_var.set(mode_lbl)
-            self.loop_stats_lbl.configure(
-                text=(
-                    f"统计：完成周回 {ls['wins']} | A出去刷新 {ls['reloads']} | "
-                    f"特定技能刷新 {sr.refresh_count} | Boss进场刷新 {self.engine.boss_refresh.refresh_count} | 兜底 {ls['rescues']}"
-                )
-            )
 
             # 同步河道自动加入面板状态
             self.aj_enabled_toggle.set_value(aj_on)

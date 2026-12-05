@@ -42,6 +42,7 @@ _RESULT_INDEX_RE = re.compile(r"^/result(?:multi)?/content/index/")
 _WATCH_SUBSTRINGS = (
     "/rest/",
     "/quest/quest_data",
+    "/quest/content/supporter",
     "/quest/create_quest",
     "/quest/raid_deck_data_create",
     "/result/",

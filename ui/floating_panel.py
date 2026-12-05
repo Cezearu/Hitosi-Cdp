@@ -7,6 +7,7 @@ from typing import Callable
 
 from core.config import ConfigStore
 from core.engine import UnifiedEngine
+from core.version import APP_NAME
 from ui.theme import COLORS, FONT_MONO, FONT_UI, ModernButton, parse_quest_id
 
 __all__ = ["FloatingPanel"]
@@ -65,7 +66,7 @@ class FloatingPanel(tk.Toplevel):
         self.conn_dot.pack(side="left")
 
         title = tk.Label(
-            header, text="Hitosi", bg=bg, fg=COLORS["fg"],
+            header, text=APP_NAME, bg=bg, fg=COLORS["fg"],
             font=(FONT_UI, 9, "bold"), cursor="fleur",
         )
         title.pack(side="left", padx=(self._s(4), 0))
@@ -315,7 +316,7 @@ class FloatingPanel(tk.Toplevel):
             self.conn_dot.configure(fg="#565f73")
 
         if sk_on:
-            lbl = "FULL" if sk_mode == "full" else "攻擊"
+            lbl = "FullAuto" if sk_mode == "full" else "仅Auto"
             self._apply_pill_state(self.sk_btn, True, lbl)
         else:
             self._apply_pill_state(self.sk_btn, False, "OFF")

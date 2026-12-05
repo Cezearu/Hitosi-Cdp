@@ -17,6 +17,8 @@ import zlib
 from ctypes import wintypes
 from pathlib import Path
 
+from core.version import APP_NAME, APP_SUBTITLE
+
 __all__ = ["TrayIcon", "ensure_default_ico", "wake_existing_instance", "TRAY_WINDOW_TITLE"]
 
 TRAY_WINDOW_TITLE = "HitosiCdpTrayHost"
@@ -197,7 +199,12 @@ def ensure_default_ico(path: Path) -> Path:
 class TrayIcon(threading.Thread):
     """独立消息循环线程运行 Windows 托盘图标，所有操作以事件名投递到 GUI 队列。"""
 
-    def __init__(self, events: queue.Queue[str], ico_path: Path, tooltip: str = "Hitosi CDP · GBF 助手") -> None:
+    def __init__(
+        self,
+        events: queue.Queue[str],
+        ico_path: Path,
+        tooltip: str = f"{APP_NAME} · {APP_SUBTITLE}",
+    ) -> None:
         super().__init__(name="tray-icon", daemon=True)
         self.events = events
         self.ico_path = ico_path
@@ -219,7 +226,7 @@ class TrayIcon(threading.Thread):
             nid.hWnd = hwnd
             nid.uID = 1
             nid.uFlags = NIF_INFO
-            nid.szInfoTitle = str(title or "Hitosi CDP")[:63]
+            nid.szInfoTitle = str(title or APP_NAME)[:63]
             nid.szInfo = str(message or "")[:255]
             nid.dwInfoFlags = NIIF_INFO
             return bool(shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
@@ -242,8 +249,8 @@ class TrayIcon(threading.Thread):
             user32.AppendMenuW(hmenu, MF_STRING, CMD_OPEN, "打开主面板")
             user32.AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_FLOAT, "显示 / 隐藏 左侧悬浮条")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
-            user32.AppendMenuW(hmenu, MF_STRING, CMD_SK_ATTACK, "启动超级按键 (F10 · 攻擊)")
-            user32.AppendMenuW(hmenu, MF_STRING, CMD_SK_FULL, "启动超级按键 (F9 · FULL)")
+            user32.AppendMenuW(hmenu, MF_STRING, CMD_SK_ATTACK, "启动超级按键 (F10 · 仅Auto)")
+            user32.AppendMenuW(hmenu, MF_STRING, CMD_SK_FULL, "启动超级按键 (F9 · FullAuto)")
             user32.AppendMenuW(hmenu, MF_STRING, CMD_SK_STOP, "停止超级按键 (F8)")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(hmenu, MF_STRING, CMD_QUIT, "退出程序")

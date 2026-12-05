@@ -113,9 +113,112 @@ class TestUiThemeAndIcons(unittest.TestCase):
 
             app = HubApp(engine, cfg, log, base_dir=APP_ROOT, enable_tray=False)
             try:
+                from core.version import APP_NAME, APP_SUBTITLE, __version__
+                from ui.theme import ToggleButton
+
                 self.assertEqual(app.root.cget("bg"), COLORS["bg"])
                 self.assertIsNotNone(app._app_icon_photo)  # noqa: SLF001
                 self.assertIsNotNone(app._brand_icon_photo)  # noqa: SLF001
+
+                # 品牌名称、小标题与版本号校验
+                self.assertEqual(app.root.title(), f"{APP_SUBTITLE} v{__version__}")
+                self.assertEqual(app.brand_name_lbl.cget("text"), APP_NAME)
+                self.assertEqual(app.brand_ver_lbl.cget("text"), f"v{__version__}")
+
+                # 三个主控制按钮与胶囊定时开关校验
+                self.assertEqual(app.sk_btn_attack.cget("text"), "F10（仅Auto）")
+                self.assertEqual(app.sk_btn_full.cget("text"), "F9（FullAuto）")
+                self.assertEqual(app.sk_btn_stop.cget("text"), "F8（停止）")
+                self.assertIsInstance(app.sk_timer_toggle, ToggleButton)
+
+                # 当前页面行与统计行已移除
+                self.assertFalse(hasattr(app, "route_lbl"))
+                self.assertFalse(hasattr(app, "sk_stats_lbl"))
+
+                # 自动胜利信文案与绿色独立运行标签移除校验
+                self.assertEqual(
+                    app.sk_cheer_desc_lbl.cget("text"),
+                    "多人本团灭时刷新并自动发送胜利信后回归河道。",
+                )
+
+                # 运行状态括号文案同步校验
+                engine.superkey.start("attack")
+                app._refresh_ui()  # noqa: SLF001
+                self.assertEqual(app.sk_status.cget("text"), "超级按键 · 运行中（仅Auto）")
+                engine.superkey.start("full")
+                app._refresh_ui()  # noqa: SLF001
+                self.assertEqual(app.sk_status.cget("text"), "超级按键 · 运行中（FullAuto）")
+                engine.superkey.stop("测试")
+                app._refresh_ui()  # noqa: SLF001
+                self.assertEqual(app.sk_status.cget("text"), "超级按键 · 已停止")
+
+                # 定时停止输入校验（仅允许 1~360）与提交钳制
+                self.assertTrue(app._validate_sk_timer_input(""))  # noqa: SLF001
+                self.assertTrue(app._validate_sk_timer_input("1"))  # noqa: SLF001
+                self.assertTrue(app._validate_sk_timer_input("360"))  # noqa: SLF001
+                self.assertFalse(app._validate_sk_timer_input("0"))  # noqa: SLF001
+                self.assertFalse(app._validate_sk_timer_input("361"))  # noqa: SLF001
+                self.assertFalse(app._validate_sk_timer_input("-5"))  # noqa: SLF001
+                self.assertFalse(app._validate_sk_timer_input("abc"))  # noqa: SLF001
+
+                app._sk_timer_minutes.set("500")  # noqa: SLF001
+                self.assertEqual(app._commit_sk_timer_minutes(), 360)  # noqa: SLF001
+                self.assertEqual(cfg.get("sk_timer_minutes"), 360)
+                app._sk_timer_minutes.set("0")  # noqa: SLF001
+                self.assertEqual(app._commit_sk_timer_minutes(), 1)  # noqa: SLF001
+                self.assertEqual(cfg.get("sk_timer_minutes"), 1)
+
+                app.sk_timer_toggle._clicked()  # noqa: SLF001
+                self.assertTrue(cfg.get("sk_timer_enabled"))
+
+                # 定时收尾中状态展示校验
+                engine.session.update_location(hash_str="#raid_multi/99887766")
+                engine.superkey.start("attack")
+                engine.superkey.request_graceful_stop("定时到")
+                self.assertTrue(engine.superkey.is_draining)
+                app._update_sk_countdown()  # noqa: SLF001
+                app._refresh_ui()  # noqa: SLF001
+                self.assertEqual(app.sk_countdown.cget("text"), "定时到 · 等待本场结束")
+                self.assertEqual(app.sk_status.cget("text"), "超级按键 · 收尾中（仅Auto）")
+
+                engine.superkey.mode = "full"
+                app._refresh_ui()  # noqa: SLF001
+                self.assertEqual(app.sk_status.cget("text"), "超级按键 · 收尾中（FullAuto）")
+
+                engine.session.update_location(hash_str="#quest/supporter/980521/5")
+                app._update_sk_countdown()  # noqa: SLF001
+                app._refresh_ui()  # noqa: SLF001
+                self.assertFalse(engine.superkey.enabled)
+                self.assertFalse(engine.superkey.is_draining)
+                self.assertEqual(app.sk_status.cget("text"), "超级按键 · 已停止")
+                self.assertEqual(app.sk_countdown.cget("text"), "")
+
+                # 周回助手卡片精简与临时抓取信息框移除校验
+                self.assertEqual(app.loop_title_lbl.cget("text"), "周回助手")
+                self.assertFalse(hasattr(app, "loop_target_lbl"))
+                self.assertFalse(hasattr(app, "loop_stats_lbl"))
+                self.assertFalse(hasattr(app, "_loop_mode_var"))
+                self.assertFalse(hasattr(app, "loop_meta_box"))
+                self.assertFalse(hasattr(app, "loop_meta_text_lbl"))
+                self.assertEqual(app.boss_desc_lbl.cget("text"), "识别到指定boss后自动刷新，全局启用。")
+                self.assertEqual(app.skill_aj_lbl.cget("text"), "在「河道加入」中也生效。")
+
+                # Boss 名单与技能名单双列网格紧凑布局校验
+                boss_children = app.boss_list_frame.winfo_children()
+                self.assertGreaterEqual(len(boss_children), 2)
+                self.assertEqual(int(boss_children[0].grid_info()["column"]), 0)
+                self.assertEqual(int(boss_children[1].grid_info()["column"]), 1)
+
+                cfg.set("skill_refresh_list", [
+                    {"ability_id": "1001", "icon_id": "", "name": "技1", "note": "技1", "enabled": True},
+                    {"ability_id": "1002", "icon_id": "", "name": "技2", "note": "技2", "enabled": True},
+                ])
+                app._render_skill_list()  # noqa: SLF001
+                skill_children = app.skill_list_frame.winfo_children()
+                self.assertEqual(len(skill_children), 2)
+                self.assertEqual(int(skill_children[0].grid_info()["column"]), 0)
+                self.assertEqual(int(skill_children[1].grid_info()["column"]), 1)
+
                 for key, _, _ in HubApp.TABS:
                     app._switch_tab(key)  # noqa: SLF001
                     app.root.update_idletasks()
