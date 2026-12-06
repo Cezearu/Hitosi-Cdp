@@ -39,6 +39,7 @@ from core.config import ConfigStore
 from core.logger import LogBus
 from core.navigator import Navigator
 from core.network_bus import ApiJsonEvent, BattleActionEvent, BattleStartEvent, NetworkBus
+from core.raid_db import RaidCatalog, normalize_text
 from core.session import GbfSession
 from modules.superkey import SuperKeyModule
 
@@ -146,6 +147,7 @@ class AutoJoinModule:
         superkey: SuperKeyModule,
         is_loop_locked: Callable[[], bool] | None = None,
         tracker: BattleTracker | None = None,
+        raid_db: RaidCatalog | None = None,
     ) -> None:
         self.session = session
         self.network = network
@@ -154,6 +156,7 @@ class AutoJoinModule:
         self.log = logger
         self.captcha = captcha
         self.superkey = superkey
+        self.raid_db = raid_db
         self._is_loop_locked = is_loop_locked or (lambda: False)
         # 确保 BattleTracker 始终先于 AutoJoin 收到 NetworkBus 事件（先累加贡献/回合再做撤退裁决）
         self.tracker = tracker if tracker is not None else BattleTracker(network)
@@ -388,17 +391,34 @@ class AutoJoinModule:
             or int(cfg.get("minHonor", 0) or 0) > 0
         )
 
+    @staticmethod
+    def _config_matches_raid(
+        cfg: dict[str, Any],
+        *,
+        chapter_name: str = "",
+        quest_id: str = "",
+    ) -> bool:
+        cfg_qid = str(cfg.get("questId") or "").strip()
+        qid = str(quest_id or "").strip()
+        if cfg_qid and qid and cfg_qid == qid:
+            return True
+        cfg_name = str(cfg.get("name") or "").strip()
+        cname = str(chapter_name or "").strip()
+        if cfg_name and cname:
+            if cfg_name == cname:
+                return True
+            if normalize_text(cfg_name) == normalize_text(cname):
+                return True
+        return False
+
     def _resolve_raid_config(self, raid_id: str, quest_id: str = "") -> dict[str, Any] | None:
         chapter_name = self.tracker.resolve_chapter_name(raid_id, quest_id)
         configs: list[dict[str, Any]] = self.config.get("autojoin_raid_configs", []) or []
-        if chapter_name:
-            for cfg in configs:
-                if cfg.get("enabled", True) and cfg.get("name") == chapter_name:
-                    return cfg
-        if quest_id:
-            for cfg in configs:
-                if cfg.get("enabled", True) and str(cfg.get("questId") or "") == str(quest_id):
-                    return cfg
+        for cfg in configs:
+            if cfg.get("enabled", True) and self._config_matches_raid(
+                cfg, chapter_name=chapter_name, quest_id=quest_id
+            ):
+                return cfg
         return None
 
     def _learn_quest_id(self, chapter_name: str, quest_id: str) -> None:
@@ -409,8 +429,10 @@ class AutoJoinModule:
             return
         configs: list[dict[str, Any]] = self.config.get("autojoin_raid_configs", []) or []
         changed = False
+        cname_norm = normalize_text(cname)
         for cfg in configs:
-            if cfg.get("name") == cname and str(cfg.get("questId") or "") != qid:
+            cfg_name = str(cfg.get("name") or "").strip()
+            if (cfg_name == cname or (cname_norm and normalize_text(cfg_name) == cname_norm)) and str(cfg.get("questId") or "") != qid:
                 cfg["questId"] = qid
                 changed = True
                 break
@@ -851,13 +873,14 @@ class AutoJoinModule:
     def should_join_raid(self, raid: dict[str, Any]) -> bool:
         """闭区间匹配：hpMin <= hp <= hpMax 且 players < maxPlayers。"""
         name = str(raid.get("chapterName") or "")
+        qid = str(raid.get("questId") or "")
         hp = int(raid.get("hp", 0) or 0)
         players = int(raid.get("players", 0) or 0)
         configs: list[dict[str, Any]] = self.config.get("autojoin_raid_configs", []) or []
         for cfg in configs:
             if not cfg.get("enabled", True):
                 continue
-            if name == cfg.get("name"):
+            if self._config_matches_raid(cfg, chapter_name=name, quest_id=qid):
                 hp_min = int(cfg.get("hpMin", 0))
                 hp_max = int(cfg.get("hpMax", 100))
                 max_p = int(cfg.get("maxPlayers", 30))
@@ -865,9 +888,21 @@ class AutoJoinModule:
         return False
 
     def has_config_relevant_raid(self, raids: list[dict[str, Any]]) -> bool:
-        configs: list[dict[str, Any]] = self.config.get("autojoin_raid_configs", []) or []
-        enabled_names = {cfg.get("name") for cfg in configs if cfg.get("enabled", True)}
-        return any(str(r.get("chapterName") or "") in enabled_names for r in raids)
+        configs: list[dict[str, Any]] = [
+            cfg for cfg in (self.config.get("autojoin_raid_configs", []) or [])
+            if cfg.get("enabled", True)
+        ]
+        if not configs:
+            return False
+        return any(
+            self._config_matches_raid(
+                cfg,
+                chapter_name=str(r.get("chapterName") or ""),
+                quest_id=str(r.get("questId") or ""),
+            )
+            for r in raids
+            for cfg in configs
+        )
 
     def _is_any_slot_enabled(self) -> bool:
         sc: dict[str, bool] = self.config.get("autojoin_slot_refresh", {}) or {}
@@ -1172,6 +1207,8 @@ class AutoJoinModule:
         raids: list[dict[str, Any]] = data.get("raids") or []
         if raids:
             self.tracker.register_assist_raids(raids)
+            if self.raid_db is not None:
+                self.raid_db.ingest_assist_raids(raids)
         slot_active_on = self._is_active_slot_enabled(active_slots)
 
         # 空列表 → 触发刷新

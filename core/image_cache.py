@@ -33,6 +33,8 @@ __all__ = [
     "item_img_url",
     "boss_img_url",
     "ability_img_url",
+    "group_thumb_url",
+    "quest_thumb_url",
     "convert_to_png_gdiplus",
 ]
 
@@ -76,6 +78,32 @@ def boss_img_url(boss_img_id: str) -> str:
     if not re.search(r"\.(?:png|jpg|jpeg)$", clean, re.I):
         clean += ".png"
     return f"{IMG_BASE}/sp/assets/enemy/s/{clean}"
+
+
+def group_thumb_url(thumb_id: str) -> str:
+    clean = str(thumb_id or "").strip().lstrip("/")
+    if not clean:
+        return ""
+    if clean.startswith("http://") or clean.startswith("https://"):
+        return clean
+    if clean.startswith("sp/"):
+        return f"{IMG_BASE}/{clean}"
+    if not re.search(r"\.(?:png|jpg|jpeg)$", clean, re.I):
+        clean += ".png"
+    return f"{IMG_BASE}/sp/lobby/room_index/thumb/{clean}"
+
+
+def quest_thumb_url(thumb_id: str) -> str:
+    clean = str(thumb_id or "").strip().lstrip("/")
+    if not clean:
+        return ""
+    if clean.startswith("http://") or clean.startswith("https://"):
+        return clean
+    if clean.startswith("sp/"):
+        return f"{IMG_BASE}/{clean}"
+    if not re.search(r"\.(?:png|jpg|jpeg)$", clean, re.I):
+        clean += ".png"
+    return f"{IMG_BASE}/sp/quest/assets/lobby/{clean}"
 
 
 # ---------------- Win32 GDI+ JPG/PNG -> Resized PNG 转换 ----------------
@@ -316,6 +344,30 @@ class ImageCache:
         if not url:
             return None
         return self._get_or_fetch("ability", icon_id, url, size[0], size[1], on_ready)
+
+    def get_group_png(
+        self,
+        thumb_id: str,
+        *,
+        size: tuple[int, int] = (116, 40),
+        on_ready: Callable[[Path], None] | None = None,
+    ) -> Path | None:
+        url = group_thumb_url(thumb_id)
+        if not url:
+            return None
+        return self._get_or_fetch("group", thumb_id, url, size[0], size[1], on_ready)
+
+    def get_quest_png(
+        self,
+        thumb_id: str,
+        *,
+        size: tuple[int, int] = (64, 36),
+        on_ready: Callable[[Path], None] | None = None,
+    ) -> Path | None:
+        url = quest_thumb_url(thumb_id)
+        if not url:
+            return None
+        return self._get_or_fetch("quest", thumb_id, url, size[0], size[1], on_ready)
 
     def _get_or_fetch(
         self,

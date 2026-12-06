@@ -230,11 +230,12 @@ class TestUiThemeAndIcons(unittest.TestCase):
                     self.assertEqual(ic_w.icon_name, icon_key)
                     self.assertFalse(ic_w._used_fallback, f"图标 {icon_key} 退化到了兜底圆圈")  # noqa: SLF001
                     self.assertGreaterEqual(len(ic_w.find_all()), 1)
-                self.assertEqual(len(HubApp.TABS), 8)
+                self.assertEqual(len(HubApp.TABS), 9)
                 self.assertIn("artifact", [k for k, _, _ in HubApp.TABS])
+                self.assertIn("raid_catalog", [k for k, _, _ in HubApp.TABS])
 
-                # 验证邮件/警告/搜索矢量图标也不触发兜底圆圈
-                for extra_icon in ("mail", "alert", "search"):
+                # 验证邮件/警告/搜索/书本矢量图标也不触发兜底圆圈
+                for extra_icon in ("mail", "alert", "search", "book"):
                     vi = VectorIcon(app.root, extra_icon, size=16)
                     self.assertEqual(vi.icon_name, extra_icon)
                     self.assertFalse(vi._used_fallback, f"图标 {extra_icon} 退化到了兜底圆圈")  # noqa: SLF001

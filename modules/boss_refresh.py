@@ -18,6 +18,7 @@ from core.config import ConfigStore
 from core.logger import LogBus
 from core.navigator import Navigator
 from core.network_bus import BattleStartEvent, NetworkBus
+from core.raid_db import RaidCatalog, normalize_text
 from core.session import GbfSession
 
 __all__ = ["BossRefreshModule"]
@@ -34,6 +35,7 @@ class BossRefreshModule:
         config: ConfigStore,
         logger: LogBus,
         captcha: CaptchaGuard,
+        raid_db: RaidCatalog | None = None,
     ) -> None:
         self.session = session
         self.network = network
@@ -41,6 +43,7 @@ class BossRefreshModule:
         self.config = config
         self.log = logger
         self.captcha = captcha
+        self.raid_db = raid_db
 
         self._lock = threading.Lock()
         self._handled_raids: collections.OrderedDict[str, None] = collections.OrderedDict()
@@ -60,20 +63,48 @@ class BossRefreshModule:
                 self._handled_raids.popitem(last=False)
             return True
 
+    def _matches_boss_entry(self, ev: BattleStartEvent, entry: str) -> bool:
+        """支持按 qid:<quest_id>、NFKC 全半角归一化子串，以及 RaidCatalog 反查 chapter_name/boss_names 命中。"""
+        s = str(entry or "").strip()
+        if not s:
+            return False
+        ev_qid = str(ev.quest_id or "").strip()
+        if s.lower().startswith("qid:"):
+            return bool(ev_qid and ev_qid == s[4:].strip())
+
+        s_norm = normalize_text(s)
+        b_norm = normalize_text(ev.boss_name)
+        if s_norm and b_norm and s_norm in b_norm:
+            return True
+
+        if self.raid_db is not None and ev_qid:
+            rec = self.raid_db.get(ev_qid)
+            if rec is not None:
+                if rec.chapter_name:
+                    c_norm = normalize_text(rec.chapter_name)
+                    if c_norm == s_norm or (s_norm and s_norm in c_norm):
+                        return True
+                for bn in rec.boss_names:
+                    bn_norm = normalize_text(bn)
+                    if bn_norm and (s_norm in bn_norm or bn_norm in s_norm):
+                        return True
+        return False
+
     def _on_battle_start(self, ev: BattleStartEvent) -> None:
         if not bool(self.config.get("boss_refresh_enabled", False)):
             return
         if self.captcha.is_active:
             return
-        if not ev.boss_name or not ev.raid_id:
+        if not ev.raid_id or (not ev.boss_name and not ev.quest_id):
             return
         if not self._mark_handled(ev.raid_id):
             return
 
         boss_list: list[str] = self.config.get("boss_refresh_list", []) or []
-        matched = any(name and (name in ev.boss_name) for name in boss_list)
+        matched = any(self._matches_boss_entry(ev, name) for name in boss_list)
+        label = ev.boss_name or f"quest#{ev.quest_id}"
         if not matched:
-            self.log.debug("BossRefresh", f"未命中名单，放行: {ev.boss_name} (raid={ev.raid_id})")
+            self.log.debug("BossRefresh", f"未命中名单，放行: {label} (raid={ev.raid_id})")
             return
 
         d_min = int(self.config.get("boss_refresh_min", 150))
@@ -85,12 +116,12 @@ class BossRefreshModule:
         self.refresh_count += 1
         self.log.info(
             "BossRefresh",
-            f"命中进场刷新: {ev.boss_name} (raid={ev.raid_id}) | 延迟 {delay_ms}ms 后 F5",
+            f"命中进场刷新: {label} (raid={ev.raid_id}) | 延迟 {delay_ms}ms 后 F5",
         )
         self.navigator.reload(
             expected_hash=expected,
             delay_ms=delay_ms,
-            reason=f"Boss进场刷新:{ev.boss_name}",
+            reason=f"Boss进场刷新:{label}",
         )
 
     def capture_current_boss_name(self) -> tuple[bool, str]:

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import queue
 import sys
+import tempfile
+import threading
 import time
 import tkinter as tk
 import traceback
@@ -14,11 +17,14 @@ from tkinter import messagebox, ttk
 from core.config import ARTIFACT_STRATEGIES, ConfigStore, LOOP_JUMP_MODES, PARAM_DEFS, PARAM_MAP, ParamDef
 from core.engine import UnifiedEngine
 from core.hotkeys import HotkeyManager
+from core.image_cache import convert_to_png_gdiplus
 from core.logger import LogBus, LogEntry
 from core.tray import TrayIcon, ensure_default_ico
 from core.version import APP_NAME, APP_SUBTITLE, __version__
 from ui.farm_panel import FarmPanel
 from ui.floating_panel import FloatingPanel
+from ui.raid_catalog_panel import RaidCatalogPanel
+from ui.raid_picker import open_raid_picker
 from ui.theme import (
     COLORS,
     FONT_MONO,
@@ -53,6 +59,7 @@ class HubApp:
         ("artifact", "sparkles", "圣遗物强化"),
         ("autocollect", "inbox", "自动收菜"),
         ("farm", "chart", "肝度统计"),
+        ("raid_catalog", "book", "副本库"),
         ("settings", "sliders", "全局设定"),
         ("logs", "terminal", "运行日志"),
     ]
@@ -141,12 +148,27 @@ class HubApp:
         self._settings_empty_lbl: tk.Label | None = None
         self._last_ui_key: tuple | None = None
         self._tray_hint_logged = False
+        self._boss_photo_refs: dict[str, tk.PhotoImage] = {}
+        self._boss_icon_refresh_scheduled = False
+        self._aj_photo_refs: dict[str, tk.PhotoImage] = {}
+        self._aj_icon_refresh_scheduled = False
+        self._aj_pending_quest_id: str = ""
+        self._last_raid_db_ver: int = -1
 
         # SuperKey 定时停止状态
         self._sk_deadline: float | None = None
         self._sk_timer_enabled = tk.BooleanVar(value=bool(self.config.get("sk_timer_enabled", False)))
         init_timer_mins = max(1, min(360, int(self.config.get("sk_timer_minutes", 10))))
         self._sk_timer_minutes = tk.StringVar(value=str(init_timer_mins))
+
+        # 主战页手动重绑与 10s 截图确认弹窗状态
+        self._rebinding_main = False
+        self._rebind_feedback_text = ""
+        self._rebind_feedback_color = COLORS["muted"]
+        self._rebind_feedback_until = 0.0
+        self._rebind_preview_win: tk.Toplevel | None = None
+        self._rebind_preview_photo: tk.PhotoImage | None = None
+        self._rebind_preview_after_id: str | None = None
 
         # 日志筛选与自动滚动
         self._log_filter = tk.StringVar(value="ALL")
@@ -439,8 +461,17 @@ class HubApp:
             self.config,
             scale=self._scale,
             on_test_notify=self._on_test_drop_notify,
+            raid_db=self.engine.raid_db,
         )
         self._panels["farm"] = self.farm_panel
+        self.raid_catalog_panel = RaidCatalogPanel(
+            self.main_area,
+            self.engine.raid_db,
+            self.engine.image_cache,
+            self.config,
+            scale=self._scale,
+        )
+        self._panels["raid_catalog"] = self.raid_catalog_panel
         self._panels["settings"] = tk.Frame(self.main_area, bg=COLORS["bg"], padx=self._s(14), pady=self._s(12))
         self._panels["logs"] = self._build_logs_panel(self.main_area)
 
@@ -469,6 +500,8 @@ class HubApp:
                 self._refresh_settings_widgets_from_config()
         if key == "farm":
             self.farm_panel.refresh()
+        elif key == "raid_catalog":
+            self.raid_catalog_panel.refresh()
         self._active_tab = key
         for tkey, _, tlabel in self.TABS:
             if tkey == key:
@@ -596,6 +629,42 @@ class HubApp:
             timer_box, text="分钟后自动停止",
             bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9),
         ).pack(side="left")
+
+        # ---- 主战页绑定（仅限可见选召页，重绑成功弹 10s 截图确认） ----
+        bind_card = make_card(inner, padx=self._s(12), pady=self._s(10))
+        bind_card.pack(fill="x", pady=(0, self._s(10)))
+        bind_hdr = tk.Frame(bind_card, bg=COLORS["card"])
+        bind_hdr.pack(fill="x", pady=(0, self._s(4)))
+        VectorIcon(bind_hdr, "repeat", size=self._s(14), fg=COLORS["accent_text"], bg=COLORS["card"]).pack(
+            side="left", padx=(0, self._s(6))
+        )
+        tk.Label(
+            bind_hdr, text="主战页绑定", bg=COLORS["card"], fg=COLORS["fg"],
+            font=(FONT_UI, 10, "bold"),
+        ).pack(side="left")
+        self.sk_bind_badge = tk.Label(
+            bind_hdr, text="未连接", bg=COLORS["red_soft"], fg=COLORS["red_fg"],
+            font=(FONT_UI, 8, "bold"), padx=self._s(8), pady=self._s(2),
+        )
+        self.sk_bind_badge.pack(side="left", padx=(self._s(8), 0))
+        self.sk_rebind_btn = self._mk_btn(
+            bind_hdr, "取消并重新绑定", "teal",
+            self._on_rebind_main_tab,
+        )
+        self.sk_rebind_btn.pack(side="right")
+        self.sk_bind_info_lbl = tk.Label(
+            bind_card,
+            text="未连接主战标签页",
+            bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_MONO, 8), anchor="w", justify="left",
+            wraplength=self._s(640),
+        )
+        self.sk_bind_info_lbl.pack(fill="x", pady=(0, self._s(3)))
+        tk.Label(
+            bind_card,
+            text="仅绑定当前前台可见的选召页（#quest/supporter…），避免误连后台旧标签页；手动重绑成功后弹窗展示 10 秒截图确认。",
+            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w", justify="left",
+            wraplength=self._s(640),
+        ).pack(fill="x")
 
         # ---- 自动胜利信 ----
         cheer_card = make_card(inner, padx=self._s(12), pady=self._s(10))
@@ -1019,6 +1088,9 @@ class HubApp:
         self._mk_btn(add_row, "一键抓取当前Boss", "teal", self._capture_and_add_boss).pack(
             side="left", padx=(self._s(6), 0)
         )
+        self._mk_btn(add_row, "从副本库选择", "blue", self._pick_boss_from_catalog).pack(
+            side="left", padx=(self._s(6), 0)
+        )
 
         self.boss_capture_hint = tk.Label(
             boss_card, text="", bg=COLORS["card"], fg=COLORS["green_fg"], font=(FONT_UI, 8), anchor="w"
@@ -1127,28 +1199,102 @@ class HubApp:
 
         return frame
 
+    def _schedule_boss_list_rerender(self) -> None:
+        if self._boss_icon_refresh_scheduled:
+            return
+        self._boss_icon_refresh_scheduled = True
+
+        def _do() -> None:
+            self._boss_icon_refresh_scheduled = False
+            if self._running:
+                self._render_boss_list()
+
+        try:
+            self.root.after(60, _do)
+        except Exception:  # noqa: BLE001
+            self._boss_icon_refresh_scheduled = False
+
+    def _load_raid_thumb_photo(
+        self,
+        entry,
+        px: int,
+        cache_refs: dict[str, tk.PhotoImage],
+        on_ready_cb,
+        prefix: str,
+    ) -> tk.PhotoImage | None:
+        if entry is None:
+            return None
+        png_path = None
+        if entry.boss_img_id:
+            png_path = self.engine.image_cache.get_boss_png(
+                entry.boss_img_id,
+                size=(px, px),
+                on_ready=lambda _p: on_ready_cb(),
+            )
+        elif entry.quest_thumb:
+            png_path = self.engine.image_cache.get_quest_png(
+                entry.quest_thumb,
+                size=(px, px),
+                on_ready=lambda _p: on_ready_cb(),
+            )
+        if png_path is None:
+            return None
+        ref_key = f"{prefix}:{entry.quest_id}:{png_path.name}"
+        if ref_key in cache_refs:
+            return cache_refs[ref_key]
+        try:
+            photo = tk.PhotoImage(file=str(png_path))
+            cache_refs[ref_key] = photo
+            return photo
+        except tk.TclError:
+            return None
+
     def _render_boss_list(self) -> None:
         for w in self.boss_list_frame.winfo_children():
             w.destroy()
+        self._boss_photo_refs.clear()
         bosses: list[str] = self.config.get("boss_refresh_list", []) or []
         if not bosses:
-            tk.Label(self.boss_list_frame, text="暂无 Boss，请手动添加或进本后点击「一键抓取」",
+            tk.Label(self.boss_list_frame, text="暂无 Boss，请手动添加、一键抓取或「从副本库选择」",
                      bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9), pady=self._s(6)).pack(fill="x")
             return
         self.boss_list_frame.columnconfigure(0, weight=1, uniform="boss_col")
         self.boss_list_frame.columnconfigure(1, weight=1, uniform="boss_col")
         gap = self._s(6)
+        icon_px = self._s(28)
         for idx, name in enumerate(bosses):
             r, c = divmod(idx, 2)
+            entry = self.engine.raid_db.find_for_boss_entry(name)
             chip = tk.Frame(
-                self.boss_list_frame, bg=COLORS["surface"], padx=self._s(8), pady=self._s(3),
+                self.boss_list_frame, bg=COLORS["surface"], padx=self._s(7), pady=self._s(4),
                 highlightthickness=1, highlightbackground=COLORS["border"],
             )
             chip.grid(row=r, column=c, sticky="ew", padx=(0, gap) if c == 0 else (0, 0), pady=2)
+
+            photo = self._load_raid_thumb_photo(
+                entry, icon_px, self._boss_photo_refs, self._schedule_boss_list_rerender, "boss"
+            )
+            if photo is not None:
+                tk.Label(chip, image=photo, bg=COLORS["surface"], width=icon_px, height=icon_px).pack(
+                    side="left", padx=(0, self._s(6))
+                )
+
+            txt_box = tk.Frame(chip, bg=COLORS["surface"])
+            txt_box.pack(side="left", fill="x", expand=True)
             tk.Label(
-                chip, text=name, bg=COLORS["surface"], fg=COLORS["fg"],
-                font=(FONT_UI, 8), anchor="w",
-            ).pack(side="left", fill="x", expand=True)
+                txt_box, text=name, bg=COLORS["surface"], fg=COLORS["fg"],
+                font=(FONT_UI, 8, "bold"), anchor="w",
+            ).pack(fill="x")
+            if entry is not None:
+                sub = entry.note or (entry.aliases[0] if entry.aliases else "")
+                if not sub and entry.chapter_name and entry.chapter_name != name:
+                    sub = entry.chapter_name
+                if sub and sub != name:
+                    tk.Label(
+                        txt_box, text=sub, bg=COLORS["surface"], fg=COLORS["muted"],
+                        font=(FONT_UI, 7), anchor="w",
+                    ).pack(fill="x")
+
             del_btn = tk.Label(
                 chip, text="×", bg=COLORS["surface"], fg=COLORS["muted"],
                 font=(FONT_UI, 10, "bold"), cursor="hand2", padx=self._s(4),
@@ -1157,6 +1303,44 @@ class HubApp:
             del_btn.bind("<Button-1>", lambda _e, i=idx: self._remove_boss_name(i))
             del_btn.bind("<Enter>", lambda _e, b=del_btn: b.configure(fg=COLORS["red_fg"]))
             del_btn.bind("<Leave>", lambda _e, b=del_btn: b.configure(fg=COLORS["muted"]))
+
+    def _pick_boss_from_catalog(self) -> None:
+        bosses: list[str] = self.config.get("boss_refresh_list", []) or []
+        existing_qids: set[str] = set()
+        for raw in bosses:
+            ent = self.engine.raid_db.find_for_boss_entry(raw)
+            if ent is not None:
+                existing_qids.add(ent.quest_id)
+        open_raid_picker(
+            self.root,
+            self.engine.raid_db,
+            self.engine.image_cache,
+            title="从副本库选择进场刷新 Boss",
+            multi_select=True,
+            existing_qids=existing_qids,
+            scale=self._scale,
+            on_confirm=self._on_boss_picked_from_catalog,
+        )
+
+    def _on_boss_picked_from_catalog(self, entries) -> None:
+        bosses: list[str] = self.config.get("boss_refresh_list", []) or []
+        added: list[str] = []
+        for e in entries:
+            val = e.primary_boss_name or e.chapter_name or f"qid:{e.quest_id}"
+            qid_tag = f"qid:{e.quest_id}"
+            if val in bosses or qid_tag in bosses:
+                continue
+            bosses.append(val)
+            added.append(val)
+        if not added:
+            self.boss_capture_hint.configure(text="所选副本均已在名单中", fg=COLORS["yellow"])
+            return
+        self.config.set("boss_refresh_list", bosses)
+        self.boss_capture_hint.configure(
+            text=f"已从副本库添加 {len(added)} 项：{added[0]}" + (" 等" if len(added) > 1 else ""),
+            fg=COLORS["green_fg"],
+        )
+        self._render_boss_list()
 
     def _add_boss_name(self, explicit_name: str | None = None) -> None:
         name = (explicit_name if explicit_name is not None else self._boss_input_var.get()).strip()
@@ -1472,10 +1656,13 @@ class HubApp:
             bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w",
         ).pack(side="left", fill="x", expand=True)
 
-        # 一键抓取 chapterName 行
+        # 一键抓取 chapterName 行 + 从副本库选择
         cap_row = tk.Frame(raid_card, bg=COLORS["card"])
         cap_row.pack(fill="x")
         self._mk_btn(cap_row, "一键抓取当前 chapterName", "teal", self._capture_aj_chapter).pack(side="left")
+        self._mk_btn(cap_row, "从副本库选择", "blue", self._pick_aj_from_catalog).pack(
+            side="left", padx=(self._s(6), 0)
+        )
         self.aj_fetch_hint = tk.Label(cap_row, text="", bg=COLORS["card"], fg=COLORS["green_fg"], font=(FONT_UI, 8), anchor="w")
         self.aj_fetch_hint.pack(side="left", padx=(self._s(8), 0), fill="x", expand=True)
 
@@ -1554,14 +1741,45 @@ class HubApp:
             self._aj_note_toggle_lbl.configure(text="受控项说明 ▸", fg=COLORS["muted"])
             self._aj_note_box.pack_forget()
 
+    def _schedule_aj_list_rerender(self) -> None:
+        if self._aj_icon_refresh_scheduled:
+            return
+        self._aj_icon_refresh_scheduled = True
+
+        def _do() -> None:
+            self._aj_icon_refresh_scheduled = False
+            if self._running:
+                self._render_aj_raid_list()
+
+        try:
+            self.root.after(60, _do)
+        except Exception:  # noqa: BLE001
+            self._aj_icon_refresh_scheduled = False
+
+    def _resolve_aj_catalog_entry(self, cfg: dict):
+        qid = str(cfg.get("questId") or "").strip()
+        if qid:
+            hit = self.engine.raid_db.get(qid)
+            if hit is not None:
+                return hit
+        cname = str(cfg.get("name") or "").strip()
+        if cname:
+            hit = self.engine.raid_db.find_by_chapter_name(cname)
+            if hit is not None:
+                return hit
+            return self.engine.raid_db.find_by_boss_name(cname)
+        return None
+
     def _render_aj_raid_list(self) -> None:
         for w in self.aj_raid_list_frame.winfo_children():
             w.destroy()
+        self._aj_photo_refs.clear()
         raids: list[dict] = self.config.get("autojoin_raid_configs", []) or []
         if not raids:
-            tk.Label(self.aj_raid_list_frame, text="暂无副本配置，请添加或一键抓取 chapterName",
+            tk.Label(self.aj_raid_list_frame, text="暂无副本配置，请添加、抓取 chapterName 或「从副本库选择」",
                      bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9), pady=self._s(6)).pack(fill="x")
             return
+        icon_px = self._s(32)
         for idx, cfg in enumerate(raids):
             is_editing = idx == self._aj_edit_idx
             bg = COLORS["accent_soft"] if is_editing else COLORS["surface"]
@@ -1581,11 +1799,35 @@ class HubApp:
             )
             tb.pack(side="left", padx=(0, self._s(8)))
 
+            entry = self._resolve_aj_catalog_entry(cfg)
+            photo = self._load_raid_thumb_photo(
+                entry, icon_px, self._aj_photo_refs, self._schedule_aj_list_rerender, "aj"
+            )
+            clickable_widgets: list[tk.Misc] = []
+            if photo is not None:
+                ico_lbl = tk.Label(row, image=photo, bg=bg, width=icon_px, height=icon_px, cursor="hand2")
+                ico_lbl.pack(side="left", padx=(0, self._s(8)))
+                clickable_widgets.append(ico_lbl)
+
             info_box = tk.Frame(row, bg=bg, cursor="hand2")
             info_box.pack(side="left", fill="x", expand=True)
-            nm = tk.Label(info_box, text=cfg.get("name", ""), bg=bg, fg=COLORS["fg"],
+            title_line = tk.Frame(info_box, bg=bg, cursor="hand2")
+            title_line.pack(fill="x")
+            raw_name = str(cfg.get("name", ""))
+            nm = tk.Label(title_line, text=raw_name, bg=bg, fg=COLORS["fg"],
                           font=(FONT_UI, 9, "bold"), anchor="w", cursor="hand2")
-            nm.pack(fill="x")
+            nm.pack(side="left")
+            clickable_widgets.extend([info_box, title_line, nm])
+
+            if entry is not None:
+                sub = entry.note or (entry.aliases[0] if entry.aliases else "")
+                if sub and sub != raw_name:
+                    sub_lbl = tk.Label(
+                        title_line, text=f"({sub})", bg=bg, fg=COLORS["accent_text"],
+                        font=(FONT_UI, 8), anchor="w", cursor="hand2",
+                    )
+                    sub_lbl.pack(side="left", padx=(self._s(6), 0))
+                    clickable_widgets.append(sub_lbl)
 
             tags_row = tk.Frame(info_box, bg=bg, cursor="hand2")
             tags_row.pack(fill="x", pady=(self._s(2), 0))
@@ -1607,7 +1849,7 @@ class HubApp:
                 mh_str = f"{int(mh_wan)}" if abs(mh_wan - round(mh_wan)) < 1e-6 else f"{mh_wan:.1f}"
                 tag_specs.append((f"≥{mh_str}万", COLORS["yellow_soft"], COLORS["yellow_fg"]))
 
-            clickable_widgets: list[tk.Misc] = [info_box, nm, tags_row]
+            clickable_widgets.append(tags_row)
             for txt, tbg, tfg in tag_specs:
                 tag_lbl = tk.Label(
                     tags_row, text=txt, bg=tbg, fg=tfg,
@@ -1638,6 +1880,7 @@ class HubApp:
             return
         self._aj_edit_idx = idx
         c = raids[idx]
+        self._aj_pending_quest_id = str(c.get("questId") or "")
         self._aj_name_var.set(str(c.get("name", "")))
         self._aj_hpmin_var.set(str(c.get("hpMin", 0)))
         self._aj_hpmax_var.set(str(c.get("hpMax", 100)))
@@ -1658,6 +1901,7 @@ class HubApp:
 
     def _cancel_aj_edit(self) -> None:
         self._aj_edit_idx = -1
+        self._aj_pending_quest_id = ""
         self._aj_name_var.set("")
         self._aj_hpmin_var.set("0")
         self._aj_hpmax_var.set("100")
@@ -1708,12 +1952,21 @@ class HubApp:
             "minHonor": min_honor,
         }
 
+        resolved_qid = self._aj_pending_quest_id.strip()
+        if not resolved_qid:
+            cat_hit = self.engine.raid_db.find_by_chapter_name(name) or self.engine.raid_db.find_by_boss_name(name)
+            if cat_hit is not None:
+                resolved_qid = cat_hit.quest_id
+
         raids = self.config.get("autojoin_raid_configs", []) or []
         if 0 <= self._aj_edit_idx < len(raids):
-            raids[self._aj_edit_idx].update({
+            upd = {
                 "name": name, "hpMin": hp_min, "hpMax": hp_max, "maxPlayers": players,
                 **custom_fields,
-            })
+            }
+            if resolved_qid and not raids[self._aj_edit_idx].get("questId"):
+                upd["questId"] = resolved_qid
+            raids[self._aj_edit_idx].update(upd)
             self.config.set("autojoin_raid_configs", raids)
             self._cancel_aj_edit()
             self.aj_fetch_hint.configure(text=f"已更新：{name}", fg=COLORS["green_fg"])
@@ -1724,7 +1977,7 @@ class HubApp:
             return
         raids.append({
             "name": name, "hpMin": hp_min, "hpMax": hp_max, "maxPlayers": players,
-            "enabled": True, "questId": "", **custom_fields,
+            "enabled": True, "questId": resolved_qid, **custom_fields,
         })
         self.config.set("autojoin_raid_configs", raids)
         self._cancel_aj_edit()
@@ -1755,6 +2008,38 @@ class HubApp:
         except Exception:  # noqa: BLE001
             pass
         self.aj_fetch_hint.configure(text=f"已填入并复制：{res}", fg=COLORS["green_fg"])
+
+    def _pick_aj_from_catalog(self) -> None:
+        raids = self.config.get("autojoin_raid_configs", []) or []
+        existing_qids: set[str] = set()
+        for cfg in raids:
+            ent = self._resolve_aj_catalog_entry(cfg)
+            if ent is not None:
+                existing_qids.add(ent.quest_id)
+        open_raid_picker(
+            self.root,
+            self.engine.raid_db,
+            self.engine.image_cache,
+            title="从副本库选择河道副本",
+            multi_select=False,
+            existing_qids=existing_qids,
+            scale=self._scale,
+            on_confirm=self._on_aj_picked_from_catalog,
+        )
+
+    def _on_aj_picked_from_catalog(self, entries) -> None:
+        if not entries:
+            return
+        e = entries[0]
+        target_name = e.chapter_name or e.primary_boss_name or e.quest_id
+        self._aj_name_var.set(target_name)
+        self._aj_pending_quest_id = e.quest_id
+        if e.max_players > 0:
+            self._aj_players_var.set(str(e.max_players))
+        self.aj_fetch_hint.configure(
+            text=f"已带入：{e.display_title} (#{e.quest_id})，确认 HP/人数后点击「添加」",
+            fg=COLORS["green_fg"],
+        )
 
     def _toggle_aj_slot(self, slot_key: str, val: bool) -> None:
         sc = self.config.get("autojoin_slot_refresh", {}) or {}
@@ -2510,9 +2795,14 @@ class HubApp:
         draining = self.engine.superkey.is_draining
         mode_str = "FullAuto" if self.engine.superkey.mode == "full" else "仅Auto"
         connected = self.engine.session.connected
+        main_tid = self.engine.session.target_id
+        main_pinned = self.engine.session.pinned_target_id
+        main_hash = self.engine.last_hash or self.engine.session.current_hash or ""
+        fb_active = bool(self._rebind_feedback_text and time.monotonic() < self._rebind_feedback_until)
+        fb_tuple = (self._rebind_feedback_text, self._rebind_feedback_color) if fb_active else ("", "")
         sk_cheer = bool(self.config.get("sk_auto_cheer", False))
         sk_timer_on = bool(self.config.get("sk_timer_enabled", False))
-        stats_tuple = (sk_cheer, sk_timer_on)
+        stats_tuple = (sk_cheer, sk_timer_on, main_tid, main_pinned, main_hash, fb_tuple)
         dbg = bool(self.config.get("debug_mode", False))
         float_vis = bool(self.config.get("floating_visible", True))
         loop_on = bool(self.config.get("loop_enabled", False))
@@ -2611,6 +2901,24 @@ class HubApp:
                 self.cdp_badge.configure(text="CDP 已连接", bg=COLORS["green_soft"], fg=COLORS["green_fg"])
             else:
                 self.cdp_badge.configure(text="CDP 未连接", bg=COLORS["red_soft"], fg=COLORS["red_fg"])
+
+            if connected and main_pinned and main_tid == main_pinned:
+                self.sk_bind_badge.configure(text="已手动锁定", bg=COLORS["accent_soft"], fg=COLORS["accent_text"])
+            elif connected:
+                self.sk_bind_badge.configure(text="自动已连接", bg=COLORS["green_soft"], fg=COLORS["green_fg"])
+            else:
+                self.sk_bind_badge.configure(text="未连接", bg=COLORS["red_soft"], fg=COLORS["red_fg"])
+
+            if fb_active:
+                self.sk_bind_info_lbl.configure(text=self._rebind_feedback_text, fg=self._rebind_feedback_color)
+            elif connected and main_tid:
+                h_txt = main_hash or "(首页)"
+                self.sk_bind_info_lbl.configure(
+                    text=f"当前标签页：{main_tid[:12]}…  ·  {h_txt}",
+                    fg=COLORS["fg_sub"],
+                )
+            else:
+                self.sk_bind_info_lbl.configure(text="未连接主战标签页", fg=COLORS["muted"])
 
             self._sk_timer_enabled.set(sk_timer_on)
             self.sk_timer_toggle.set_value(sk_timer_on)
@@ -2740,6 +3048,14 @@ class HubApp:
 
         if self._active_tab == "farm":
             self.farm_panel.refresh()
+        elif self._active_tab == "raid_catalog":
+            self.raid_catalog_panel.refresh()
+
+        cur_db_ver = self.engine.raid_db.version
+        if cur_db_ver != self._last_raid_db_ver:
+            self._last_raid_db_ver = cur_db_ver
+            self._render_boss_list()
+            self._render_aj_raid_list()
 
         self.floating.refresh()
 
@@ -2756,8 +3072,207 @@ class HubApp:
             kw["variant"] = variant_or_bg
         return ModernButton(parent, text=text, command=cmd, **kw)  # type: ignore[arg-type]
 
+    # ---------------- main tab manual rebind & 10s screenshot preview ----------------
+
+    def _on_rebind_main_tab(self) -> None:
+        if self._rebinding_main:
+            return
+        self._rebinding_main = True
+        self._close_rebind_screenshot_popup()
+        self.sk_rebind_btn.configure(text="重新绑定中…", state="disabled")
+        self._rebind_feedback_text = "正在取消旧绑定并扫描当前可见的选召页…"
+        self._rebind_feedback_color = COLORS["accent_text"]
+        self._rebind_feedback_until = time.monotonic() + 10.0
+        self._last_ui_key = None
+        self._refresh_ui()
+
+        def worker() -> None:
+            try:
+                res = self.engine.rebind_main_tab(capture_screenshot=True)
+            except Exception as exc:  # noqa: BLE001
+                res = {
+                    "ok": False,
+                    "message": f"重绑异常：{exc}",
+                    "target_id": "",
+                    "url": "",
+                    "hash": "",
+                    "focused": False,
+                    "screenshot_png": None,
+                }
+            try:
+                self.root.after(0, lambda r=res: self._finish_rebind_main_tab(r))
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=worker, name="main-rebind", daemon=True).start()
+
+    def _finish_rebind_main_tab(self, res: dict) -> None:
+        self._rebinding_main = False
+        try:
+            self.sk_rebind_btn.configure(text="取消并重新绑定", state="normal")
+        except tk.TclError:
+            return
+
+        ok = bool(res.get("ok"))
+        msg = str(res.get("message") or ("重绑成功" if ok else "重绑失败"))
+        self._rebind_feedback_text = msg
+        self._rebind_feedback_color = COLORS["green_fg"] if ok else COLORS["yellow"]
+        self._rebind_feedback_until = time.monotonic() + (8.0 if ok else 10.0)
+        self._last_ui_key = None
+        self._refresh_ui()
+
+        if ok:
+            png_bytes = res.get("screenshot_png")
+            if isinstance(png_bytes, (bytes, bytearray)) and png_bytes:
+                self._show_rebind_screenshot_popup(
+                    bytes(png_bytes),
+                    target_id=str(res.get("target_id") or ""),
+                    hash_str=str(res.get("hash") or ""),
+                    ttl_s=10,
+                )
+
+    def _close_rebind_screenshot_popup(self) -> None:
+        if self._rebind_preview_after_id is not None:
+            try:
+                self.root.after_cancel(self._rebind_preview_after_id)
+            except tk.TclError:
+                pass
+            self._rebind_preview_after_id = None
+        win = self._rebind_preview_win
+        self._rebind_preview_win = None
+        self._rebind_preview_photo = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    def _load_screenshot_photo(self, png_bytes: bytes, max_w: int, max_h: int) -> tk.PhotoImage | None:
+        tmp_path: Path | None = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix="hitosi_rebind_", suffix=".png")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            if convert_to_png_gdiplus(png_bytes, tmp_path, max_w=max_w, max_h=max_h) and tmp_path.exists():
+                return tk.PhotoImage(file=str(tmp_path))
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        try:
+            b64 = base64.b64encode(png_bytes).decode("ascii")
+            return tk.PhotoImage(data=b64)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _show_rebind_screenshot_popup(
+        self,
+        png_bytes: bytes,
+        *,
+        target_id: str = "",
+        hash_str: str = "",
+        ttl_s: int = 10,
+    ) -> tk.Toplevel | None:
+        """展示主战页重绑成功截图确认窗，ttl_s 秒后自动销毁（仅手动重绑成功时触发）。"""
+        self._close_rebind_screenshot_popup()
+        photo = self._load_screenshot_photo(png_bytes, max_w=self._s(420), max_h=self._s(520))
+        if photo is None:
+            return None
+
+        win = tk.Toplevel(self.root)
+        win.title("主战页重绑确认")
+        win.configure(bg=COLORS["bg"])
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        apply_dark_titlebar(win)
+
+        outer = tk.Frame(
+            win, bg=COLORS["card"], padx=self._s(12), pady=self._s(10),
+            highlightthickness=1, highlightbackground=COLORS["accent_border"],
+        )
+        outer.pack(fill="both", expand=True)
+
+        hdr = tk.Frame(outer, bg=COLORS["card"])
+        hdr.pack(fill="x", pady=(0, self._s(6)))
+        tk.Label(
+            hdr, text="主战页重绑成功", bg=COLORS["card"], fg=COLORS["green_fg"],
+            font=(FONT_UI, 10, "bold"),
+        ).pack(side="left")
+        tid_txt = f"{target_id[:12]}…" if target_id else ""
+        if tid_txt:
+            tk.Label(
+                hdr, text=tid_txt, bg=COLORS["accent_soft"], fg=COLORS["accent_text"],
+                font=(FONT_MONO, 8, "bold"), padx=self._s(6), pady=self._s(1),
+            ).pack(side="right")
+
+        if hash_str:
+            tk.Label(
+                outer, text=hash_str, bg=COLORS["card"], fg=COLORS["muted"],
+                font=(FONT_MONO, 8), anchor="w", wraplength=self._s(420),
+            ).pack(fill="x", pady=(0, self._s(6)))
+
+        img_wrap = tk.Frame(
+            outer, bg=COLORS["surface"], padx=self._s(3), pady=self._s(3),
+            highlightthickness=1, highlightbackground=COLORS["border_strong"],
+        )
+        img_wrap.pack()
+        img_lbl = tk.Label(img_wrap, image=photo, bg=COLORS["surface"], bd=0)
+        img_lbl.pack()
+
+        footer = tk.Frame(outer, bg=COLORS["card"])
+        footer.pack(fill="x", pady=(self._s(8), 0))
+        countdown_lbl = tk.Label(
+            footer,
+            text=f"请核对绑定页面 · {max(1, int(ttl_s))}s 后自动销毁",
+            bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8),
+        )
+        countdown_lbl.pack(side="left")
+        self._mk_btn(footer, "关闭", "secondary", self._close_rebind_screenshot_popup).pack(side="right")
+
+        self._rebind_preview_win = win
+        self._rebind_preview_photo = photo
+        win.protocol("WM_DELETE_WINDOW", self._close_rebind_screenshot_popup)
+
+        win.update_idletasks()
+        pw = win.winfo_reqwidth()
+        ph = win.winfo_reqheight()
+        sw = win.winfo_screenwidth()
+        sh = win.winfo_screenheight()
+        try:
+            rx = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - pw) // 2)
+            ry = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - ph) // 2)
+        except tk.TclError:
+            rx = (sw - pw) // 2
+            ry = (sh - ph) // 2
+        rx = max(20, min(sw - pw - 20, rx))
+        ry = max(20, min(sh - ph - 40, ry))
+        win.geometry(f"+{rx}+{ry}")
+
+        remain = [max(1, int(ttl_s))]
+
+        def _tick() -> None:
+            if self._rebind_preview_win is not win:
+                return
+            remain[0] -= 1
+            if remain[0] <= 0:
+                self._close_rebind_screenshot_popup()
+                return
+            try:
+                countdown_lbl.configure(text=f"请核对绑定页面 · {remain[0]}s 后自动销毁")
+                self._rebind_preview_after_id = self.root.after(1000, _tick)
+            except tk.TclError:
+                self._close_rebind_screenshot_popup()
+
+        self._rebind_preview_after_id = self.root.after(1000, _tick)
+        return win
+
     def quit(self) -> None:
         self._running = False
+        self._close_rebind_screenshot_popup()
         self._commit_all_settings()
         try:
             if self.root.state() != "withdrawn":

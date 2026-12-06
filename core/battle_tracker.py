@@ -80,6 +80,19 @@ class BattleTracker:
                 if cname and qid:
                     self._quest_to_chapter[qid] = cname
 
+    def preload_raid_catalog(self, entries: list[Any]) -> None:
+        """从副本库全量预加载 quest_id -> chapterName 映射（不覆盖更鲜活的运行时绑定）。"""
+        with self._lock:
+            for item in entries or []:
+                if isinstance(item, dict):
+                    qid = str(item.get("quest_id") or "").strip()
+                    cname = str(item.get("chapter_name") or "").strip()
+                else:
+                    qid = str(getattr(item, "quest_id", "") or "").strip()
+                    cname = str(getattr(item, "chapter_name", "") or "").strip()
+                if qid and cname and qid not in self._quest_to_chapter:
+                    self._quest_to_chapter[qid] = cname
+
     def register_assist_raids(self, raids: list[dict[str, Any]]) -> None:
         """从河道页扫描到的列表批量登记 raidId / questId -> chapterName。"""
         if not raids:

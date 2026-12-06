@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 from core.config import ConfigStore
 from core.image_cache import ImageCache
+from core.raid_db import RaidCatalog
 from modules.farm_stats import FARM_TZ, FarmStatsModule, get_farm_date, parse_watch_input
 from ui.theme import (
     COLORS,
@@ -60,6 +61,7 @@ class FarmPanel(tk.Frame):
         *,
         scale: float = 1.0,
         on_test_notify: Callable[[], None] | None = None,
+        raid_db: RaidCatalog | None = None,
     ) -> None:
         super().__init__(
             parent,
@@ -70,6 +72,7 @@ class FarmPanel(tk.Frame):
         self.farm = farm
         self.cache = cache
         self.config = config
+        self.raid_db = raid_db
         self._scale = max(1.0, scale)
         self._on_test_notify = on_test_notify
 
@@ -670,9 +673,25 @@ class FarmPanel(tk.Frame):
     # ==========================================================================
 
     def _make_boss_bubble_text(self, q: dict[str, Any]) -> str:
-        name = str(q.get("bossName") or "").strip() or f"副本 #{q.get('questId', '')}"
+        qid = str(q.get("questId") or "").strip()
+        name = str(q.get("bossName") or "").strip() or f"副本 #{qid}"
         cnt = int(q.get("count", 0) or 0)
-        return f"{name}\n击杀 ×{cnt}"
+        lines = [f"{name}", f"击杀 ×{cnt}"]
+        if self.raid_db is not None:
+            entry = self.raid_db.get(qid) if qid else None
+            if entry is None and name:
+                entry = self.raid_db.find_by_boss_name(name)
+            if entry is not None:
+                extra_parts: list[str] = []
+                if entry.note:
+                    extra_parts.append(f"备注：{entry.note}")
+                elif entry.aliases:
+                    extra_parts.append(f"别名：{entry.aliases[0]}")
+                if entry.tags:
+                    extra_parts.append("[" + " ".join(entry.tags) + "]")
+                if extra_parts:
+                    lines.append("  ".join(extra_parts))
+        return "\n".join(lines)
 
     def _rebuild_quests_grid(self, quests: list[dict[str, Any]]) -> None:
         self._bubble.hide()

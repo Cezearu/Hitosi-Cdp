@@ -1006,6 +1006,9 @@ class VectorIcon(tk.Canvas):
         elif n == "close":
             self._line((6, 6), (18, 18))
             self._line((18, 6), (6, 18))
+        elif n == "book":
+            self._line((4, 4.5), (10, 4.5), (12, 6.5), (12, 19.5), (10, 18), (4, 18), close=True)
+            self._line((20, 4.5), (14, 4.5), (12, 6.5), (12, 19.5), (14, 18), (20, 18), close=True)
         else:
             self._used_fallback = True
             self._oval(4, 4, 20, 20)

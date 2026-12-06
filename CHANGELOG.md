@@ -2,6 +2,20 @@
 
 本项目采用 [Semantic Versioning](https://semver.org/lang/zh-CN/)（`vMAJOR.MINOR.PATCH`）。
 
+## [1.1.1] - 2026-12-06
+
+### Added
+- **SuperKey 主战页「取消并重新绑定」与 10 秒截图确认弹窗**（`core/engine.py`、`ui/hub_window.py`）：
+  - 在「超级按键」面板新增「主战页绑定」状态卡与「取消并重新绑定」按钮；
+  - 仅允许绑定当前前台可见（`visibilityState === 'visible'`，同级优先聚焦页与最近激活页）且位于选召页（`#quest/supporter…`）的标签页，避开圣遗物与收菜专用页并在收菜页误占时自动礼貌让出，防止多标签页场景误连后台旧页面；
+  - 手动重绑成功后自动抓取 CDP 截图并弹出置顶深色确认窗，10 秒倒计时后自动销毁（同时清理临时图文件）；自动连接/重连不弹窗。
+- **GBF 副本与 Boss 数据库（RaidCatalog）及目录检索面板**（`core/raid_db.py`、`data_seed/raid_seed.json`、`ui/raid_catalog_panel.py`、`ui/raid_picker.py`、`core/image_cache.py`、`modules/boss_refresh.py`、`modules/autojoin.py`、`core/battle_tracker.py`、`ui/farm_panel.py`）：
+  - 以 `quest_id` 为主键融合静态基线、纯被动游戏网络监听、历史肝度导入与 `gbf.wiki` 在线补全，支持 NFKC 全半角与中文俗称检索、用户编辑锁定保护及统一副本选择器；
+  - 新增独立「副本目录」导航页与肝度统计只读悬停气泡。
+
+### Fixed
+- **修复后台自动收菜跨标签页联动回调签名不匹配**（`core/engine.py`）：修复 `_on_external_raid_finished(raid_id, stage="unclaimed")` 缺少 `stage` 参数导致的 `takes 1 positional argument but 2 were given` 异常，确保河道堵车提前回河道与 SuperKey 定时收尾均能正常接收后台收菜完成通知。
+
 ## [1.1.0] - 2026-12-06
 
 ### Added

@@ -8,16 +8,18 @@ import json
 import re
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from core.battle_tracker import BattleTracker
 from core.captcha import CaptchaGuard
-from core.cdp import CdpError
+from core.cdp import CdpClient, CdpError, list_targets
 from core.config import ConfigStore
 from core.image_cache import ImageCache
 from core.logger import LogBus
 from core.navigator import Navigator
 from core.network_bus import ApiJsonEvent, BattleStartEvent, NetworkBus
+from core.raid_db import RaidCatalog
 from core.session import GbfSession
 from modules.artifact import ArtifactEnhanceModule
 from modules.autocollect import AutoCollectModule
@@ -34,6 +36,16 @@ _QID_QUERY_RE = re.compile(r"quest_id=(\d+)")
 _QID_SUPPORTER_RAID_RE = re.compile(r"#quest/supporter_raid/\d+/(\d+)", re.I)
 _QID_SUPPORTER_RE = re.compile(r"#quest/supporter(?:_[a-z]+)?/(\d+)", re.I)
 _QID_API_PATH_RE = re.compile(r"/(?:quest_data|supporter)/(\d+)", re.I)
+
+_PROBE_TAB_STATE_JS = r"""
+(() => JSON.stringify({
+  visible: document.visibilityState === 'visible',
+  focused: typeof document.hasFocus === 'function' ? !!document.hasFocus() : false,
+  hash: location.hash || '',
+  href: location.href || '',
+  title: document.title || ''
+}))()
+"""
 
 _PROBE_SUPPORTER_META_JS = r"""
 (() => {
@@ -176,16 +188,18 @@ class UnifiedEngine:
             is_blocked=lambda: self.captcha.is_active,
         )
 
-        # 本地物品/Boss/技能图标缓存（数据跟随 config.path 同目录，测试隔离零污染）
+        # 本地物品/Boss/技能图标缓存 & 副本数据库（数据跟随 config.path 同目录，测试隔离零污染）
         data_dir = config.path.parent
         self.image_cache = ImageCache(data_dir / "img_cache", logger)
+        seed_path = Path(__file__).resolve().parent.parent / "data_seed" / "raid_seed.json"
+        self.raid_db = RaidCatalog(data_dir / "raid_catalog.json", logger=logger, seed_path=seed_path)
 
         # 业务模块
         self.superkey = SuperKeyModule(
             self.session, config, logger, self.navigator, self.captcha, network=self.network
         )
         self.boss_refresh = BossRefreshModule(
-            self.session, self.network, self.navigator, config, logger, self.captcha
+            self.session, self.network, self.navigator, config, logger, self.captcha, raid_db=self.raid_db
         )
         self.loop = LoopModule(
             self.session, self.network, self.navigator, config, logger, self.captcha
@@ -200,6 +214,7 @@ class UnifiedEngine:
             self.superkey,
             is_loop_locked=lambda: self.loop.is_locked_active,
             tracker=self.battle_tracker,
+            raid_db=self.raid_db,
         )
         self.skill_refresh = SkillRefreshModule(
             self.session,
@@ -214,8 +229,8 @@ class UnifiedEngine:
             is_autojoin_active=lambda: self.autojoin.enabled,
             is_event_claimed=self.autojoin.was_event_claimed,
         )
-        def _on_external_raid_finished(raid_id: str) -> None:
-            self.autojoin.on_external_raid_finished(raid_id)
+        def _on_external_raid_finished(raid_id: str, stage: str = "unclaimed") -> None:
+            self.autojoin.on_external_raid_finished(raid_id, stage)
             self.superkey.on_external_raid_finished(raid_id)
 
         self.autocollect = AutoCollectModule(
@@ -241,6 +256,13 @@ class UnifiedEngine:
         self.farm_stats.attach_network(self.network)
         self.farm_stats.attach_network(self.autocollect.network)
 
+        # 副本数据库全链路接线：导入历史刷过副本 + 监听双网络被动捕获 + 预加载至 BattleTracker
+        self.raid_db.import_from_farm_stats(self.farm_stats)
+        self.raid_db.attach_network(self.network)
+        self.raid_db.attach_network(self.autocollect.network)
+        self.battle_tracker.preload_raid_catalog(self.raid_db.all_entries())
+        self.raid_db.subscribe(lambda _ver: self.battle_tracker.preload_raid_catalog(self.raid_db.all_entries()))
+
         # 锁定副本元数据缓存（汇聚 /quest/quest_data、/quest/content/supporter、start.json、DOM 与历史库）
         self._meta_lock = threading.Lock()
         self._quest_api_cache: dict[str, dict[str, Any]] = {}
@@ -253,6 +275,8 @@ class UnifiedEngine:
         self.last_url: str = ""
         self._running = False
         self._thread: threading.Thread | None = None
+        self._rebind_lock = threading.Lock()
+        self._rebinding = False
         self._fails = 0
         self._eval_fails = 0
         self._last_err_log = 0.0
@@ -316,6 +340,212 @@ class UnifiedEngine:
         if not b64:
             return None
         return (base64.b64decode(b64), "captcha.jpg", "image/jpeg")
+
+    def capture_main_screenshot_png(self) -> bytes | None:
+        """抓取主战页 PNG 截图字节（用于手动重绑后的本地确认弹窗）。"""
+        client = self.session.client
+        if client is None or not client.alive:
+            return None
+        try:
+            raw = client.call(
+                "Page.captureScreenshot",
+                {"format": "png"},
+                timeout=5.0,
+            )
+        except (CdpError, OSError):
+            return None
+        b64 = raw.get("data") if isinstance(raw, dict) else None
+        if not b64:
+            return None
+        try:
+            return base64.b64decode(b64)
+        except (ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _probe_target_state(target: dict) -> dict[str, Any] | None:
+        """短连接探测单个候选标签页的可见性、焦点状态与实时 hash。"""
+        ws_url = str(target.get("webSocketDebuggerUrl") or "")
+        if not ws_url:
+            return None
+        client = CdpClient(ws_url, recv_timeout=2.0)
+        try:
+            client.connect(timeout=2.5)
+            raw = client.evaluate(_PROBE_TAB_STATE_JS, timeout=2.5)
+            if not isinstance(raw, str):
+                return None
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except (CdpError, OSError, ValueError, TypeError):
+            return None
+        finally:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def rebind_main_tab(self, *, capture_screenshot: bool = True) -> dict[str, Any]:
+        """取消现有主战页绑定，并重新绑定到当前可见且位于选召页（supporter）的标签页。
+
+        选页规则：
+          1. 排除已绑定的圣遗物页（#artifact/detail/）与后台收菜页（#quest/assist/unclaimed）；
+          2. 仅限选召页（URL / hash 含 supporter），与周回助手/SuperKey 入口一致且不与其它专页冲突；
+          3. 仅接受 document.visibilityState === 'visible' 的可见标签页，若有焦点（hasFocus）则最优先，
+             同级按 Chrome /json 最近激活顺序选取；
+          4. 重绑成功后钉住该 target_id（pin_target），可选抓取 PNG 截图供 UI 展示确认。
+        """
+        with self._rebind_lock:
+            self._rebinding = True
+            try:
+                # 1. 安全停掉当前点击与挂起导航，取消旧绑定并断开主会话
+                if self.superkey.enabled:
+                    self.superkey.stop("重新绑定主战页")
+                self.navigator.cancel_pending()
+                self.superkey.reset_cursor()
+                self.session.clear_pin()
+                self.session.close()
+                self.last_page = "disconnected"
+                self.last_hash = ""
+                self.last_url = ""
+
+                endpoint = str(self.config.get("cdp_endpoint", "http://127.0.0.1:9222"))
+                url_match = str(self.config.get("url_match", "granbluefantasy"))
+                try:
+                    targets = list_targets(endpoint, url_match, timeout=3.0)
+                except (CdpError, OSError) as exc:
+                    msg = f"无法连接 Chrome ({endpoint})：{exc}"
+                    self.log.warn("SuperKey", f"重绑主战页失败：{msg}")
+                    return {
+                        "ok": False,
+                        "message": msg,
+                        "target_id": "",
+                        "url": "",
+                        "hash": "",
+                        "focused": False,
+                        "screenshot_png": None,
+                    }
+
+                if not targets:
+                    msg = "未找到 GBF 标签页，请确认 Chrome 已带调试端口启动并打开游戏"
+                    self.log.warn("SuperKey", f"重绑主战页失败：{msg}")
+                    return {
+                        "ok": False,
+                        "message": msg,
+                        "target_id": "",
+                        "url": "",
+                        "hash": "",
+                        "focused": False,
+                        "screenshot_png": None,
+                    }
+
+                artifact_tid = self.artifact.target_id if hasattr(self, "artifact") and self.artifact.bound else ""
+                supporter_candidates: list[tuple[int, dict]] = []
+                for idx, t in enumerate(targets):
+                    tid = str(t.get("id", ""))
+                    t_url = str(t.get("url", ""))
+                    if not tid or tid == artifact_tid:
+                        continue
+                    if "#quest/assist/unclaimed" in t_url or "#artifact/detail/" in t_url:
+                        continue
+                    if "supporter" in t_url.lower():
+                        supporter_candidates.append((idx, t))
+
+                if not supporter_candidates:
+                    msg = "未找到选召页（#quest/supporter…），请先将目标窗口切到选召页后再重新绑定"
+                    self.log.warn("SuperKey", f"重绑主战页失败：{msg}")
+                    return {
+                        "ok": False,
+                        "message": msg,
+                        "target_id": "",
+                        "url": "",
+                        "hash": "",
+                        "focused": False,
+                        "screenshot_png": None,
+                    }
+
+                visible_hits: list[tuple[int, int, dict, dict[str, Any]]] = []
+                for idx, t in supporter_candidates:
+                    state = self._probe_target_state(t)
+                    if not state:
+                        continue
+                    probed_hash = str(state.get("hash") or "")
+                    probed_href = str(state.get("href") or t.get("url") or "")
+                    if "supporter" not in (probed_hash or probed_href).lower():
+                        continue
+                    if not bool(state.get("visible")):
+                        continue
+                    is_focused = bool(state.get("focused"))
+                    visible_hits.append((0 if is_focused else 1, idx, t, state))
+
+                if not visible_hits:
+                    msg = (
+                        f"检测到 {len(supporter_candidates)} 个选召页但均处于后台或已最小化，"
+                        "请将目标选召页切到前台窗口且保持未最小化后重试"
+                    )
+                    self.log.warn("SuperKey", f"重绑主战页失败：{msg}")
+                    return {
+                        "ok": False,
+                        "message": msg,
+                        "target_id": "",
+                        "url": "",
+                        "hash": "",
+                        "focused": False,
+                        "screenshot_png": None,
+                    }
+
+                visible_hits.sort(key=lambda item: (item[0], item[1]))
+                _, _, chosen, chosen_state = visible_hits[0]
+                chosen_tid = str(chosen.get("id", ""))
+                chosen_href = str(chosen_state.get("href") or chosen.get("url") or "")
+                chosen_hash = str(chosen_state.get("hash") or "")
+                if not chosen_hash and "#" in chosen_href:
+                    chosen_hash = "#" + chosen_href.split("#", 1)[1]
+                chosen_focused = bool(chosen_state.get("focused"))
+
+                # 若后台收菜模块之前占用了该标签页（例如处于非收菜页静默待机），礼貌让出
+                if hasattr(self, "autocollect") and self.autocollect.target_id == chosen_tid:
+                    self.autocollect.rebind_collect_tab()
+
+                self.session.pin_target(chosen_tid)
+                try:
+                    self.session.ensure_connected()
+                except (CdpError, OSError) as exc:
+                    self.session.clear_pin()
+                    msg = f"连接目标选召页失败：{exc}"
+                    self.log.warn("SuperKey", f"重绑主战页失败：{msg}")
+                    return {
+                        "ok": False,
+                        "message": msg,
+                        "target_id": "",
+                        "url": "",
+                        "hash": "",
+                        "focused": False,
+                        "screenshot_png": None,
+                    }
+
+                self.last_page = "supporter"
+                self.last_hash = chosen_hash
+                self.last_url = chosen_href
+                if chosen_href:
+                    self.session.update_location(url=chosen_href)
+                elif chosen_hash:
+                    self.session.update_location(hash_str=chosen_hash)
+
+                shot_png = self.capture_main_screenshot_png() if capture_screenshot else None
+                focus_tag = "已聚焦" if chosen_focused else "前台可见"
+                msg = f"已重新绑定主战选召页 {chosen_tid[:12]}…（{focus_tag}）"
+                self.log.info("SuperKey", f"{msg} {chosen_hash or chosen_href}")
+                return {
+                    "ok": True,
+                    "message": msg,
+                    "target_id": chosen_tid,
+                    "url": chosen_href,
+                    "hash": chosen_hash,
+                    "focused": chosen_focused,
+                    "screenshot_png": shot_png,
+                }
+            finally:
+                self._rebinding = False
 
     def _resolve_captcha_owner(self) -> str | None:
         """按流程发起方归属认领验证码；纯手动游玩返回 None（不推送）。"""
@@ -643,6 +873,8 @@ class UnifiedEngine:
         return 0.35
 
     def _step(self) -> None:
+        if self._rebinding:
+            return
         self.session.ensure_connected()
 
         if self.superkey.is_in_ready_tap():
