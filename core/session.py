@@ -136,12 +136,24 @@ class GbfSession:
 
             target_id = str(target.get("id", ""))
             init_url = str(target.get("url", ""))
+            init_hash = ""
+            listeners: list[Callable[[str, str], None]] = []
             with self._state_lock:
                 self._client = client
                 self._target_id = target_id
                 if init_url:
                     self._current_url = init_url
-                    self._current_hash = ("#" + init_url.split("#", 1)[1]) if "#" in init_url else ""
+                    init_hash = ("#" + init_url.split("#", 1)[1]) if "#" in init_url else ""
+                    self._current_hash = init_hash
+                    if init_hash:
+                        listeners = list(self._hash_listeners)
+
+            if init_hash and listeners:
+                for fn in listeners:
+                    try:
+                        fn("", init_hash)
+                    except Exception:  # noqa: BLE001
+                        pass
 
             self.log.info(
                 self._log_module,

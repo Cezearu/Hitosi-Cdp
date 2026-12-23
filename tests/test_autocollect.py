@@ -186,6 +186,31 @@ class AutoCollectTests(unittest.TestCase):
         time.sleep(0.2)
         self.assertEqual(self.fake.calls, [])
 
+    def test_ignores_result_multi_detail_history_page(self) -> None:
+        """翻看历史结算详情 #result_multi/detail/... 时保持静默待机，绝不误认 raid_id='detail' 或强行跳回未领取页。"""
+        targets = [
+            {"id": "TAB_MAIN", "type": "page", "url": "https://game.granbluefantasy.jp/#raid_multi/100"},
+            {"id": "TAB_DETAIL", "type": "page", "url": "https://game.granbluefantasy.jp/#result_multi/detail/47619250839/7/0/0"},
+        ]
+        self.assertIsNone(select_collect_target(targets, main_target_id="TAB_MAIN"))
+
+        notified: list[tuple[str, str]] = []
+        self.ac._on_raid_finished = lambda rid, st: notified.append((rid, st))  # noqa: SLF001
+        self.fake.payload = {
+            "hash": "#result_multi/detail/47619250839/7/0/0",
+            "href": "https://game.granbluefantasy.jp/#result_multi/detail/47619250839/7/0/0",
+            "conflict": False,
+            "firstRaidId": "",
+            "unclaimedCount": 0,
+            "isEmpty": False,
+            "hasBackBtn": True,
+        }
+        self.ac.step_once()
+        time.sleep(0.2)
+        self.assertEqual(notified, [])
+        self.assertEqual(self.fake.calls, [])
+        self.assertIn("静默待机", self.ac.status_text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

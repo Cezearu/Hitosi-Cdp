@@ -32,6 +32,7 @@ __all__ = [
     "NetworkBus",
     "extract_abilities_from_raw",
     "sum_contributions",
+    "estimate_turn_lockout_sec",
 ]
 
 _GBF_HOSTS = ("granbluefantasy.jp", "mbga.jp")
@@ -45,6 +46,7 @@ _WATCH_SUBSTRINGS = (
     "/quest/content/supporter",
     "/quest/create_quest",
     "/quest/raid_deck_data_create",
+    "/quest/unclaimed_reward",
     "/result/",
     "/resultmulti/",
 )
@@ -61,6 +63,7 @@ class BattleStartEvent:
     turn: int = 1
     contribution_delta: float = 0.0
     ability_map: dict[str, dict[str, str]] = field(default_factory=dict)
+    turn_waiting_ms: int = 0
 
 
 @dataclass
@@ -82,6 +85,10 @@ class BattleActionEvent:
     sub_param: list[Any] = field(default_factory=list)
     claimed: bool = False
     has_lose: bool = False
+    lockout_sec: float = 0.0
+    normal_hits: int = 0
+    ougi_count: int = 0
+    chain_count: int = 0
 
 
 @dataclass
@@ -148,6 +155,66 @@ def sum_contributions(scenario: Any) -> float:
     return total
 
 
+def estimate_turn_lockout_sec(scenario: Any) -> tuple[float, int, int, int]:
+    """根据 normal_attack_result.json 的 scenario 估算本回合直前硬直时长（秒）。
+
+    公式：1.0 + 0.35 × 普攻次数 + 0.35 × 奥义次数 + 奥义连锁补正
+      - 0~1C: +0s | 2C: +5.7s | 3C: +8.55s | 4C: +11.4s | 5C+: +11.4 + (C-4)*0.38s
+    返回 (lockout_sec, normal_hits, ougi_count, chain_count)。
+    """
+    if not isinstance(scenario, list):
+        return 0.0, 0, 0, 0
+    normal_hits = 0
+    ougi_count = 0
+    chain_from_cutin = 0
+
+    for step in scenario:
+        if not isinstance(step, dict):
+            continue
+        cmd = str(step.get("cmd") or "")
+        if cmd == "turn" and str(step.get("mode") or "") == "boss":
+            break
+        if cmd == "attack" and str(step.get("from") or "") == "player":
+            try:
+                n = int(step.get("total_attack_num") or 0)
+            except (TypeError, ValueError):
+                n = 0
+            if n <= 0:
+                dmg = step.get("damage")
+                if isinstance(dmg, (list, dict)):
+                    n = len(dmg)
+                else:
+                    n = 1
+            normal_hits += max(1, n)
+        elif cmd in ("special", "special_npc"):
+            ougi_count += 1
+        elif cmd == "chain_cutin":
+            try:
+                cn = int(step.get("chain_num") or 0)
+            except (TypeError, ValueError):
+                cn = 0
+            if cn > chain_from_cutin:
+                chain_from_cutin = cn
+
+    if normal_hits <= 0 and ougi_count <= 0:
+        return 0.0, 0, 0, 0
+
+    chain_count = max(chain_from_cutin, ougi_count) if (chain_from_cutin >= 2 or ougi_count >= 2) else 0
+    if chain_count <= 1:
+        chain_bonus = 0.0
+    elif chain_count == 2:
+        chain_bonus = 5.7
+    elif chain_count == 3:
+        chain_bonus = 8.55
+    elif chain_count == 4:
+        chain_bonus = 11.4
+    else:
+        chain_bonus = 11.4 + (chain_count - 4) * 0.38
+
+    lockout = round(1.0 + 0.35 * normal_hits + 0.35 * ougi_count + chain_bonus, 2)
+    return lockout, normal_hits, ougi_count, chain_count
+
+
 def _parse_post_json(post_data: str | None) -> dict[str, Any]:
     if not post_data:
         return {}
@@ -205,6 +272,7 @@ class NetworkBus:
         self._on_api_json: list[Callable[[ApiJsonEvent], None]] = []
         self._on_request_sent: list[Callable[[str, str, str | None], None]] = []
         self._on_result_index_200: list[Callable[[str], None]] = []
+        self._on_asset_url: list[Callable[[str], None]] = []
 
         # 缓存最近一次进场 Boss 信息（供「一键抓取当前 Boss 名」与直奔结算使用）
         self.last_battle_start: BattleStartEvent | None = None
@@ -256,6 +324,12 @@ class NetworkBus:
             if fn not in self._on_result_index_200:
                 self._on_result_index_200.append(fn)
 
+    def subscribe_asset_url(self, fn: Callable[[str], None]) -> None:
+        """fn(url) — 被动嗅探活动 Banner 等静态图 URL（仅字符串派发，绝不调用 getResponseBody）。"""
+        with self._lock:
+            if fn not in self._on_asset_url:
+                self._on_asset_url.append(fn)
+
     # ---------------- CDP event ingestion (reader thread — non-blocking!) ----------------
 
     def _on_cdp_event(self, msg: dict) -> None:
@@ -270,6 +344,16 @@ class NetworkBus:
         if method == "Network.requestWillBeSent":
             req = params.get("request") or {}
             url = str(req.get("url", ""))
+            if url:
+                u_low = url.lower()
+                clean_u = url.split("?", 1)[0]
+                if (
+                    "granbluefantasy" in u_low
+                    and "banner" in u_low
+                    and ("/event/" in u_low or "/events/" in u_low)
+                    and clean_u.lower().endswith((".png", ".jpg", ".jpeg"))
+                ):
+                    self._emit(self._on_asset_url, clean_u)
             watched, path = _is_watched_gbf_url(url)
             if not watched:
                 return
@@ -302,6 +386,14 @@ class NetworkBus:
             resp = params.get("response") or {}
             status = int(resp.get("status", 0) or 0)
             url = str(resp.get("url", ""))
+            if status == 200 and url:
+                u_low = url.lower()
+                if (
+                    "banner" in u_low
+                    and ("/event/" in u_low or "/events/" in u_low)
+                    and u_low.split("?", 1)[0].endswith((".png", ".jpg", ".jpeg"))
+                ):
+                    self._emit(self._on_asset_url, url.split("?", 1)[0])
             result_hit_path = ""
             with self._lock:
                 rec = self._tracked.get(rid)
@@ -361,7 +453,13 @@ class NetworkBus:
                 continue
             if rec is None:
                 break
-            self._process_record(rec)
+            try:
+                self._process_record(rec)
+            except Exception as exc:  # noqa: BLE001
+                self.log.error(
+                    self._log_module,
+                    f"响应解析线程异常（已自愈，path={rec.get('path', '')}）: {exc}",
+                )
 
     def _process_record(self, rec: dict[str, Any]) -> None:
         rid = rec["rid"]
@@ -446,6 +544,12 @@ class NetworkBus:
                     start_turn = int(data.get("turn") or 1)
             except (TypeError, ValueError):
                 start_turn = 1
+            tw_ms = 0
+            try:
+                if data.get("turn_waiting"):
+                    tw_ms = int(data.get("turn_waiting") or 0)
+            except (TypeError, ValueError):
+                tw_ms = 0
             start_ev = BattleStartEvent(
                 url=url,
                 raid_id=str(data.get("raid_id") or ""),
@@ -456,11 +560,17 @@ class NetworkBus:
                 turn=start_turn,
                 contribution_delta=sum_contributions(data.get("scenario")),
                 ability_map=extract_abilities_from_raw(data.get("ability"), data.get("group_gauge")),
+                turn_waiting_ms=tw_ms,
             )
             self.last_battle_start = start_ev
+            tw_hint = ""
+            if tw_ms > 0:
+                rem_s = (tw_ms - int(time.time() * 1000)) / 1000.0
+                if rem_s > 0.05:
+                    tw_hint = f" turn_waiting=+{rem_s:.2f}s"
             self.log.debug(
                 self._log_module,
-                f"battle_start raid={start_ev.raid_id} quest={start_ev.quest_id} boss={boss_name}",
+                f"battle_start raid={start_ev.raid_id} quest={start_ev.quest_id} boss={boss_name}{tw_hint}",
             )
             self._emit(self._on_battle_start, start_ev)
 
@@ -497,6 +607,9 @@ class NetworkBus:
                     ev_turn = None
             sub_param_raw = payload.get("ability_sub_param")
             sub_param = list(sub_param_raw) if isinstance(sub_param_raw, list) else []
+            lo_sec, n_hits, o_cnt, c_cnt = (
+                estimate_turn_lockout_sec(scenario) if kind == "attack" else (0.0, 0, 0, 0)
+            )
 
             act_ev = BattleActionEvent(
                 url=url,
@@ -515,6 +628,10 @@ class NetworkBus:
                 turn=ev_turn,
                 sub_param=sub_param,
                 has_lose=("lose" in cmds),
+                lockout_sec=lo_sec,
+                normal_hits=n_hits,
+                ougi_count=o_cnt,
+                chain_count=c_cnt,
             )
             if act_ev.has_win:
                 self.log.debug(

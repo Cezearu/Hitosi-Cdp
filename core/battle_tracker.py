@@ -14,6 +14,7 @@ from __future__ import annotations
 import collections
 import json
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -42,6 +43,9 @@ class RaidBattleState:
     server_turn: int = 1
     summon_count: int = 0
     skill_count: int = 0
+    last_attack_at: float = 0.0
+    last_lockout_sec: float = 0.0
+    last_attack_detail: str = ""
     ability_catalog: dict[str, dict[str, str]] = field(default_factory=dict)
     sub_abilities: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
 
@@ -251,6 +255,18 @@ class BattleTracker:
 
             if ev.kind == "attack":
                 st.completed_turns += 1
+                if ev.lockout_sec > 0:
+                    st.last_attack_at = time.monotonic()
+                    st.last_lockout_sec = float(ev.lockout_sec)
+                    parts: list[str] = []
+                    if ev.normal_hits:
+                        parts.append(f"{ev.normal_hits}普攻")
+                    if ev.ougi_count:
+                        parts.append(f"{ev.ougi_count}奥义")
+                    detail = "+".join(parts)
+                    if ev.chain_count >= 2:
+                        detail += f"({ev.chain_count}C)"
+                    st.last_attack_detail = detail
             elif ev.kind == "summon":
                 st.summon_count += 1
             elif ev.kind == "ability":

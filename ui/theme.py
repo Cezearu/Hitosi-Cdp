@@ -744,21 +744,96 @@ class ToggleButton(tk.Canvas):
 
 
 class HoverBubble:
-    """轻量悬浮气泡提示（曜石黑卡片质感，零闪烁）。"""
+    """轻量悬浮气泡提示（曜石黑卡片质感，零闪烁、容器内移动稳定、防顶部遮挡）。"""
+
+    _HIDE_DELAY_MS = 45
 
     def __init__(self, master: tk.Misc) -> None:
         self._master = master
         self._win: tk.Toplevel | None = None
         self._lbl: tk.Label | None = None
         self._active_widget: tk.Misc | None = None
+        self._active_text: str = ""
+        self._visible: bool = False
+        self._hide_after_id: str | None = None
+        self._last_pos: tuple[int, int] | None = None
+
+    @property
+    def active_widget(self) -> tk.Misc | None:
+        return self._active_widget
+
+    @property
+    def visible(self) -> bool:
+        return self._visible
+
+    def _cancel_pending_hide(self) -> None:
+        if self._hide_after_id is not None:
+            try:
+                self._master.after_cancel(self._hide_after_id)
+            except tk.TclError:
+                pass
+            self._hide_after_id = None
+
+    def _hide_now(self) -> None:
+        self._cancel_pending_hide()
+        self._active_widget = None
+        self._active_text = ""
+        self._visible = False
+        self._last_pos = None
+        if self._win is not None:
+            try:
+                self._win.withdraw()
+            except tk.TclError:
+                pass
+
+    def _is_pointer_inside(self, widget: tk.Misc) -> bool:
+        try:
+            if not widget.winfo_exists() or not widget.winfo_ismapped():
+                return False
+            px, py = widget.winfo_pointerxy()
+            rx = widget.winfo_rootx()
+            ry = widget.winfo_rooty()
+            rw = widget.winfo_width()
+            rh = widget.winfo_height()
+            if not (rx <= px < rx + rw and ry <= py < ry + rh):
+                return False
+            hit = self._master.winfo_containing(px, py)
+        except tk.TclError:
+            return False
+        cur = hit
+        while cur is not None:
+            if cur == widget:
+                return True
+            cur = getattr(cur, "master", None)
+        return False
+
+    def _deferred_hide_check(self) -> None:
+        self._hide_after_id = None
+        target = self._active_widget
+        if target is None:
+            return
+        if self._is_pointer_inside(target):
+            return
+        self._hide_now()
 
     def show(self, widget: tk.Misc, text: str, *, x_root: int | None = None, y_root: int | None = None) -> None:
+        self._cancel_pending_hide()
         if not text:
-            self.hide()
+            self._hide_now()
             return
+        if (
+            self._visible
+            and self._active_widget == widget
+            and self._active_text == text
+            and self._win is not None
+            and self._win.winfo_exists()
+        ):
+            return
+
         self._active_widget = widget
         if self._win is None or not self._win.winfo_exists():
             win = tk.Toplevel(self._master)
+            win.withdraw()
             win.overrideredirect(True)
             win.attributes("-topmost", True)
             win.configure(bg=COLORS["border_strong"])
@@ -771,34 +846,62 @@ class HoverBubble:
             lbl.pack()
             self._win = win
             self._lbl = lbl
+            self._visible = False
+            self._last_pos = None
+
         assert self._lbl is not None and self._win is not None
-        self._lbl.configure(text=text)
-        self._win.update_idletasks()
+        if text != self._active_text:
+            self._lbl.configure(text=text)
+            self._active_text = text
+            self._win.update_idletasks()
+        elif not self._visible:
+            self._win.update_idletasks()
+
+        try:
+            w_rootx = widget.winfo_rootx()
+            w_rooty = widget.winfo_rooty()
+            w_w = widget.winfo_width()
+            w_h = widget.winfo_height()
+        except tk.TclError:
+            return
         if x_root is None or y_root is None:
-            try:
-                x_root = widget.winfo_rootx() + widget.winfo_width() // 2
-                y_root = widget.winfo_rooty()
-            except tk.TclError:
-                return
+            x_root = w_rootx + w_w // 2
+            y_root = w_rooty
         bw = self._win.winfo_reqwidth()
         bh = self._win.winfo_reqheight()
         sw = self._master.winfo_screenwidth()
+        sh = self._master.winfo_screenheight()
         px = max(6, min(sw - bw - 6, x_root - bw // 2))
-        py = max(6, y_root - bh - 10)
-        self._win.geometry(f"+{px}+{py}")
-        self._win.deiconify()
+        py = y_root - bh - 10
+        if py < 6:
+            py = min(sh - bh - 6, w_rooty + w_h + 8)
+        pos = (px, py)
+        if pos != self._last_pos or not self._visible:
+            self._win.geometry(f"+{px}+{py}")
+            self._last_pos = pos
+        if not self._visible:
+            self._win.deiconify()
+            self._visible = True
 
-    def hide(self, widget: tk.Misc | None = None) -> None:
-        if widget is not None and self._active_widget is not None and widget != self._active_widget:
+    def hide(self, widget: tk.Misc | None = None, *, immediate: bool = False) -> None:
+        if widget is None or immediate:
+            self._hide_now()
             return
-        self._active_widget = None
-        if self._win is not None:
-            try:
-                self._win.withdraw()
-            except tk.TclError:
-                pass
+        if self._active_widget is not None and widget != self._active_widget:
+            return
+        if self._hide_after_id is not None:
+            return
+        try:
+            self._hide_after_id = self._master.after(self._HIDE_DELAY_MS, self._deferred_hide_check)
+        except tk.TclError:
+            self._hide_now()
 
     def destroy(self) -> None:
+        self._cancel_pending_hide()
+        self._active_widget = None
+        self._active_text = ""
+        self._visible = False
+        self._last_pos = None
         if self._win is not None:
             try:
                 self._win.destroy()
@@ -1009,6 +1112,14 @@ class VectorIcon(tk.Canvas):
         elif n == "book":
             self._line((4, 4.5), (10, 4.5), (12, 6.5), (12, 19.5), (10, 18), (4, 18), close=True)
             self._line((20, 4.5), (14, 4.5), (12, 6.5), (12, 19.5), (14, 18), (20, 18), close=True)
+        elif n == "gem":
+            self._line((6, 4), (18, 4), (22, 10), (12, 21), (2, 10), close=True)
+            self._line((2, 10), (22, 10))
+            self._line((6, 4), (9, 10), (12, 21))
+            self._line((18, 4), (15, 10), (12, 21))
+        elif n == "flag":
+            self._line((6, 3), (6, 21))
+            self._line((6, 4), (19, 4), (16, 9), (19, 14), (6, 14), close=True)
         else:
             self._used_fallback = True
             self._oval(4, 4, 20, 20)

@@ -131,43 +131,53 @@ class CdpClient:
 
     def connect(self, timeout: float = 10.0) -> None:
         sock = socket.create_connection((self._host, self._port), timeout)
-        key = base64.b64encode(os.urandom(16)).decode()
-        req = (
-            f"GET {self._path} HTTP/1.1\r\n"
-            f"Host: {self._host}:{self._port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        sock.sendall(req.encode())
+        try:
+            key = base64.b64encode(os.urandom(16)).decode()
+            req = (
+                f"GET {self._path} HTTP/1.1\r\n"
+                f"Host: {self._host}:{self._port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            sock.sendall(req.encode())
 
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = sock.recv(4096)
-            if not chunk:
-                raise CdpError("connection closed during handshake")
-            head += chunk
-        header, rest = head.split(b"\r\n\r\n", 1)
-        status = header.split(b"\r\n", 1)[0]
-        if b" 101 " not in status:
-            raise CdpError(f"handshake failed: {status!r}")
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise CdpError("connection closed during handshake")
+                head += chunk
+            header, rest = head.split(b"\r\n\r\n", 1)
+            status = header.split(b"\r\n", 1)[0]
+            if b" 101 " not in status:
+                raise CdpError(f"handshake failed: {status!r}")
 
-        sock.settimeout(self._recv_timeout)
-        self._sock = sock
-        self._buf = rest
-        self._closed = False
+            sock.settimeout(self._recv_timeout)
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+        with self._lock:
+            self._sock = sock
+            self._buf = rest
+            self._closed = False
         self._reader = threading.Thread(target=self._read_loop, name="cdp-reader", daemon=True)
         self._reader.start()
 
     def close(self) -> None:
-        self._closed = True
-        try:
-            if self._sock is not None:
-                self._sock.close()
-        except OSError:
-            pass
-        self._sock = None
+        with self._lock:
+            self._closed = True
+            sock = self._sock
+            self._sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
         for slot in list(self._pending.values()):
             slot[0].set()
 
@@ -215,9 +225,9 @@ class CdpClient:
     # ---------------- internals ----------------
 
     def _send(self, method: str, params: dict | None, slot: list | None = None) -> int:
-        if self._closed or self._sock is None:
-            raise CdpError("not connected")
         with self._lock:
+            if self._closed or self._sock is None:
+                raise CdpError("not connected")
             self._next_id += 1
             msg_id = self._next_id
             if slot is not None:
@@ -232,7 +242,9 @@ class CdpClient:
         return msg_id
 
     def _write_frame(self, opcode: int, data: bytes) -> None:
-        assert self._sock is not None
+        sock = self._sock
+        if sock is None or self._closed:
+            raise CdpError("not connected")
         header = bytes([0x80 | opcode])
         n = len(data)
         if n < 126:
@@ -243,12 +255,16 @@ class CdpClient:
             header += bytes([0x80 | 127]) + struct.pack(">Q", n)
         key = os.urandom(4)
         masked = bytes(b ^ key[i % 4] for i, b in enumerate(data))
-        self._sock.sendall(header + key + masked)
+        try:
+            sock.sendall(header + key + masked)
+        except OSError as exc:
+            raise CdpError(f"send failed: {exc}") from exc
 
     def _recv_exact(self, n: int) -> bytes:
         out = bytearray()
         while len(out) < n:
-            if self._closed or self._sock is None:
+            sock = self._sock
+            if self._closed or sock is None:
                 raise CdpError("connection closed")
             if self._buf:
                 take = self._buf[: n - len(out)]
@@ -256,7 +272,7 @@ class CdpClient:
                 self._buf = self._buf[len(take):]
                 continue
             try:
-                chunk = self._sock.recv(65536)
+                chunk = sock.recv(65536)
             except TimeoutError:
                 continue
             if not chunk:

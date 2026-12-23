@@ -8,6 +8,7 @@ import ctypes
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 _APP_USER_MODEL_ID = "Cezearu.HitosiCDP.App"
@@ -84,6 +85,19 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _show_fatal_startup_error(title: str, detail: str) -> None:
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(None, detail[:1200], title, 0x10)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        sys.stderr.write(f"{title}: {detail}\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     default_cfg = str(BASE_DIR / "data" / "config.json")
@@ -95,19 +109,34 @@ def main(argv: list[str] | None = None) -> int:
 
             wake_existing_instance()
             return 0
-    config = ConfigStore(args.config)
-    if args.debug:
-        config.set("debug_mode", True, persist=False)
-    log_path = BASE_DIR / "data" / "logs" / f"hitosi_{time.strftime('%Y%m%d')}.log"
-    logger = LogBus(max_entries=1500, console=bool(args.debug), log_file=log_path)
-    engine = UnifiedEngine(config, logger)
+    logger = None
     try:
+        config = ConfigStore(args.config)
+        if args.debug:
+            config.set("debug_mode", True, persist=False)
+        log_path = BASE_DIR / "data" / "logs" / f"hitosi_{time.strftime('%Y%m%d')}.log"
+        logger = LogBus(max_entries=1500, console=bool(args.debug), log_file=log_path)
+        if config.last_load_warning:
+            logger.warn("Config", config.last_load_warning)
+        engine = UnifiedEngine(config, logger)
         app = HubApp(engine, config, logger, base_dir=BASE_DIR)
         app.run()
+    except Exception as exc:  # noqa: BLE001
+        tb = traceback.format_exc()
+        if logger is not None:
+            logger.error("Core", f"启动或运行期间发生致命错误: {exc}\n{tb}")
+        _show_fatal_startup_error(
+            f"{APP_NAME} 启动失败",
+            f"程序启动时发生异常，请检查日志（data/logs/）：\n\n{exc}",
+        )
+        return 1
     finally:
         if isinstance(instance_lock, int) and instance_lock and sys.platform == "win32":
             try:
-                ctypes.windll.kernel32.CloseHandle(instance_lock)
+                kernel32 = ctypes.windll.kernel32
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle.restype = ctypes.c_bool
+                kernel32.CloseHandle(instance_lock)
             except Exception:  # noqa: BLE001
                 pass
     return 0

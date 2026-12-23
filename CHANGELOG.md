@@ -2,6 +2,39 @@
 
 本项目采用 [Semantic Versioning](https://semver.org/lang/zh-CN/)（`vMAJOR.MINOR.PATCH`）。
 
+## [1.2.0] - 2026-12-24
+
+### Added
+- **自动自发模块与独立「自动自发」导航页**（`modules/autohost.py`、`ui/autohost_panel.py`、`core/wiki_host_lookup.py`、`modules/superkey.py`）：
+  - 按 GBF 游戏日（北京时间 04:00）自动重置并持久化每日自发进度；支持单本每日次数上限（1~20）、F9 FullAuto / F10 仅Auto 独立配置、回合/贡献触发自动放野（纯 CDP 键鼠两步点击 + 越界按钮自动滚入视口）与自发期间「特定技能刷新」作用域开关；
+  - 实行自发链接严格准入：实机访问选召页自动捕获验证，`gbf.wiki` 预填候选链接需经「试跳验证」无报错加载后方可参与自动队列；
+  - **河道堵车联动插播**：滑动时间窗堵车达标自动插播 1 场自发并冻结/恢复 SuperKey 定时倒计时（保留堵车计数）；选召异常暂停支持「继续本场插播（打完回河道）」与「放弃插播回河道」；插播团灭先返回河道继续抢本，下次满足插播时优先回访原房检查结局并尝试补点 1 次救援（兼容关闭应援遮挡弹窗、严禁碰大红续关、识别救援冷却），接受副本失败/超时结局并计入今日自发次数。
+- **特殊掉落统计模块与独立「特殊掉落」导航页**（`modules/special_drops.py`、`ui/special_drops_panel.py`、`assets/*_chest*.png` / `gold_brick.png` / `eternity_sand.png`）：
+  - 双路纯 JSON 采集（主战斗 + 后台收菜），按 `raid_id` 去重追踪金本/沙漏本蓝箱率、出金/出沙率（区分大巴自发红箱不污染蓝箱口径）与垫刀计数，记录 UTC+8 出货日期并支持手动基数迁入（如 Tarou 数据）、自定义副本与 JSON 备份导入导出；
+  - 出货通知升级为紧凑文案（如 `26.12.6，大巴蓝箱出金，42蓝箱`）。
+- **河道直前缓冲（Lockout 估算）**（`core/battle_tracker.py`、`core/network_bus.py`、`modules/autojoin.py`、`core/config.py`）：基于攻击回包动态估算普攻/奥义/Chain 直前耗时，新增 `aj_lockout_transition_sec` / `aj_lockout_allow_sec` 参数优化回河道时机。
+- **肝度统计掉落物默认折叠与外层固定**（`modules/farm_stats.py`、`ui/farm_panel.py`、`core/config.py`）：掉落物默认仅展示出货登记项与右键固定项，提供「展开全部 / 收起」开关；左键切换出货通知（`★`）、右键切换外层默认显示（`◆`）。
+- **跨端进战未领取元数据反查补录**（`modules/autocollect.py`、`modules/farm_stats.py`、`modules/special_drops.py`、`core/raid_db.py`）：利用后台收菜未领取列表元数据自动补全跨端战斗的副本/Boss 归属，并忽略 `#result_multi/detail/` 历史详情页。
+
+### Changed
+- **副本目录全面升级至 RaidCatalog v2**（`core/raid_db.py`、`ui/raid_catalog_panel.py`、`ui/raid_picker.py`、`data_seed/raid_seed.json`）：
+  - 切换为纯被动游戏捕获与三大作用域（`multi` / `event` / `unclassified`），采用仿游戏三色分区瓷砖 + 行内抽屉展开、统一活动与合集（支持期次三级下钻、扁平合集、Banner 嗅探、一键隐藏/恢复与 v1→v2 迁移备份）；
+  - 新增神灭战自动识别与 Banner 捕获：兼容无期号路由 `#event/godslayer`、`/rest/<event>/top/quest_list`、选召页参数反推以及模糊前缀/内存缓存请求 Banner 嗅探。
+- **全界面防闪烁重构**（`ui/raid_catalog_panel.py`、`ui/hub_window.py`、`ui/autohost_panel.py`、`ui/special_drops_panel.py`、`ui/farm_panel.py`、`ui/theme.py`）：
+  - 副本库改为持久容器 + 行内抽屉槽位 + 单格缩略图异步回填；河道加入、自动自发、特殊掉落与技能清单全部拆分展示签名、原地高亮与图标异步回填，消除周期刷新导致的整表闪烁；
+  - 重写 `HoverBubble` 延迟隐藏与指针祖先校验，消除卡片内移动鼠标时的悬浮气泡闪烁及屏顶遮挡。
+- **PNG 局部矩形增量解码优化**（`core/pngmini.py`）：新增 `png_rect_average_rgb()`，无 clip 截图回退时仅增量解压并反滤波到目标矩形区域，进一步降低 GIL 卡顿。
+
+### Fixed
+- **主循环与网络 Worker 容灾自愈**（`core/engine.py`、`core/network_bus.py`）：为轮询主循环与网络解析 Worker 补齐未预期异常兜底，防止挂机静默停摆；主循环连续 5 次致命异常自动熔断停止并推送告警。
+- **运行数据损坏自动隔离备份**（`core/config.py` 及各持久化模块）：配置/统计/目录 JSON 解析失败前自动备份为 `.corrupt-<ts>`，防止回退默认后下次落盘覆盖原始历史数据。
+- **验证码冻结补漏与导航前二次复查**（`core/captcha.py`、`modules/superkey.py`、`core/navigator.py`）：不限 `supporter` 路由全页面检测验证码、READY 连点期间同步检测、`fetch_hash` 后发出跳转前复查冻结态，并校验 `Page.navigate` 返回的 `errorText`。
+- **CDP 传输层、Win32 句柄与启动报错兜底**（`core/cdp.py`、`core/tray.py`、`main.py`）：修复关闭后 `_write_frame` 抛 `AssertionError`、握手失败 socket 泄漏、64 位 `GetModuleHandleW` `HMODULE` 截断，并补充启动致命错误弹窗提示。
+- **业务边界与保护修复**（`modules/artifact.py`、`modules/superkey.py`、`modules/autojoin.py`、`modules/loop.py`、`modules/autohost.py`）：
+  - 圣遗物强化新增等级上限校验与 fail-closed 防误消耗；
+  - 修复 SuperKey 补豆期间忽略手动停止/导航中断、河道堵车遇空 hash 与撤退回滚、周回结算滞留超时遵循 `result_wait_timeout_ms`；
+  - 修复自动自发跳转偏离 `#quest/index` 乱飞、`between` 阶段虚假 35s 超时及主角单人阵亡误判全队团灭。
+
 ## [1.1.1] - 2026-12-06
 
 ### Added

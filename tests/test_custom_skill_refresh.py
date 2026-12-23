@@ -413,7 +413,7 @@ class CustomAndSkillRefreshTests(unittest.TestCase):
             log = LogBus(console=False)
             eng = UnifiedEngine(cfg, log)
             try:
-                win = HubApp(eng, cfg, log, enable_tray=False)
+                win = HubApp(eng, cfg, log, enable_tray=False, enable_hotkeys=False, start_engine=False)
             except tk.TclError:
                 self.skipTest("headless environment without Tk display")
                 return

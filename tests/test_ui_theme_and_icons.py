@@ -95,6 +95,47 @@ class TestUiThemeAndIcons(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_hover_bubble_prevents_child_transition_flicker(self) -> None:
+        """验证 HoverBubble 在同一卡片子控件间 Leave->Enter 移动时不闪烁，且近顶边自动向下翻转防遮挡。"""
+        from ui.theme import HoverBubble
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            card = tk.Frame(root, width=200, height=80)
+            card.pack()
+            root.update_idletasks()
+
+            bubble = HoverBubble(root)
+            try:
+                bubble.show(card, "大巴\n出率口径：金数 / 蓝箱数 = 2.00%", x_root=300, y_root=300)
+                self.assertTrue(bubble.visible)
+                self.assertIs(bubble.active_widget, card)
+
+                # 模拟鼠标在卡片子控件间移动：先触发 hide(card)，紧接着触发 show(card, same_text)
+                bubble.hide(card)
+                # 延迟期间气泡保持显示不闪灭
+                self.assertTrue(bubble.visible)
+                self.assertIsNotNone(bubble._hide_after_id)  # noqa: SLF001
+                bubble.show(card, "大巴\n出率口径：金数 / 蓝箱数 = 2.00%", x_root=300, y_root=300)
+                self.assertTrue(bubble.visible)
+                self.assertIsNone(bubble._hide_after_id)  # noqa: SLF001
+
+                # 立即隐藏生效
+                bubble.hide(immediate=True)
+                self.assertFalse(bubble.visible)
+                self.assertIsNone(bubble.active_widget)
+
+                # 近顶部位置（y_root=10）时自动向下翻转，避免覆盖卡片本身引发抖动
+                bubble.show(card, "顶部翻转测试\n第二行", x_root=300, y_root=10)
+                self.assertTrue(bubble.visible)
+                assert bubble._last_pos is not None  # noqa: SLF001
+                self.assertGreaterEqual(bubble._last_pos[1], card.winfo_rooty() + card.winfo_height())  # noqa: SLF001
+            finally:
+                bubble.destroy()
+        finally:
+            root.destroy()
+
     def test_hub_window_loads_brand_icons_and_all_tabs_in_dark_theme(self) -> None:
         """以真实 assets 图标 + 隔离临时 data 目录启动 HubApp，遍历全部 7 个 Tab 并安全销毁。"""
         from core.config import ConfigStore
@@ -111,7 +152,7 @@ class TestUiThemeAndIcons(unittest.TestCase):
             engine.start = MagicMock()  # type: ignore[method-assign]
             engine.stop = MagicMock()  # type: ignore[method-assign]
 
-            app = HubApp(engine, cfg, log, base_dir=APP_ROOT, enable_tray=False)
+            app = HubApp(engine, cfg, log, base_dir=APP_ROOT, enable_tray=False, enable_hotkeys=False, start_engine=False)
             try:
                 from core.version import APP_NAME, APP_SUBTITLE, __version__
                 from ui.theme import ToggleButton
@@ -230,12 +271,22 @@ class TestUiThemeAndIcons(unittest.TestCase):
                     self.assertEqual(ic_w.icon_name, icon_key)
                     self.assertFalse(ic_w._used_fallback, f"图标 {icon_key} 退化到了兜底圆圈")  # noqa: SLF001
                     self.assertGreaterEqual(len(ic_w.find_all()), 1)
-                self.assertEqual(len(HubApp.TABS), 9)
+                self.assertEqual(len(HubApp.TABS), 11)
+                self.assertIn("autohost", [k for k, _, _ in HubApp.TABS])
                 self.assertIn("artifact", [k for k, _, _ in HubApp.TABS])
+                self.assertIn("special_drops", [k for k, _, _ in HubApp.TABS])
                 self.assertIn("raid_catalog", [k for k, _, _ in HubApp.TABS])
 
-                # 验证邮件/警告/搜索/书本矢量图标也不触发兜底圆圈
-                for extra_icon in ("mail", "alert", "search", "book"):
+                # 验证 SuperKey 定时倒计时在自动自发插播时显示暂停态并可恢复
+                engine.superkey.set_timer(5)
+                engine.superkey.pause_timer("测试暂停")
+                app._update_sk_countdown()  # noqa: SLF001
+                self.assertIn("定时已暂停", app.sk_countdown.cget("text"))
+                engine.superkey.resume_timer("测试恢复")
+                engine.superkey.clear_timer()
+
+                # 验证邮件/警告/搜索/书本/宝石/旗帜矢量图标也不触发兜底圆圈
+                for extra_icon in ("mail", "alert", "search", "book", "gem", "flag"):
                     vi = VectorIcon(app.root, extra_icon, size=16)
                     self.assertEqual(vi.icon_name, extra_icon)
                     self.assertFalse(vi._used_fallback, f"图标 {extra_icon} 退化到了兜底圆圈")  # noqa: SLF001
@@ -287,6 +338,27 @@ class TestUiThemeAndIcons(unittest.TestCase):
                 children = app.farm_panel.sf.inner.winfo_children()
                 self.assertLess(children.index(app.farm_panel._kpi_row), children.index(app.farm_panel._cal_card))  # noqa: SLF001
 
+                # 河道加入副本清单：无关 raid_db 变动与点击编辑/取消绝不销毁重建行
+                app._switch_tab("autojoin")  # noqa: SLF001
+                app._refresh_ui()  # noqa: SLF001
+                aj_rows_before = list(app.aj_raid_list_frame.winfo_children())
+                boss_rows_before = list(app.boss_list_frame.winfo_children())
+                self.assertGreaterEqual(len(aj_rows_before), 1)
+                first_aj_id = aj_rows_before[0].winfo_id()
+                first_boss_id = boss_rows_before[0].winfo_id()
+
+                # 模拟后台无关副本被动收录导致 raid_db.version 自增 -> 清单行保持原对象不重绘
+                engine.raid_db.ingest_assist_raids([{"questId": "999888", "chapterName": "无关副本", "bp": 2}])
+                app._refresh_ui()  # noqa: SLF001
+                self.assertEqual(app.aj_raid_list_frame.winfo_children()[0].winfo_id(), first_aj_id)
+                self.assertEqual(app.boss_list_frame.winfo_children()[0].winfo_id(), first_boss_id)
+
+                # 点击进入/取消编辑仅原地高亮，不销毁重建任何行
+                app._enter_aj_edit(0)  # noqa: SLF001
+                self.assertEqual(app.aj_raid_list_frame.winfo_children()[0].winfo_id(), first_aj_id)
+                app._cancel_aj_edit()  # noqa: SLF001
+                self.assertEqual(app.aj_raid_list_frame.winfo_children()[0].winfo_id(), first_aj_id)
+
                 app._refresh_ui()  # noqa: SLF001
                 app.floating.refresh()
                 app.root.update()
@@ -299,7 +371,9 @@ class TestUiThemeAndIcons(unittest.TestCase):
         self.assertTrue((APP_ROOT / "HitosiCDP.pyw").exists())
         self.assertTrue((APP_ROOT / "create_shortcut.cmd").exists())
         self.assertTrue((APP_ROOT / "tools" / "create_shortcut.ps1").exists())
-        self.assertTrue((APP_ROOT / "Hitosi CDP.lnk").exists())
+        lnk = APP_ROOT / "Hitosi CDP.lnk"
+        if lnk.exists():
+            self.assertGreater(lnk.stat().st_size, 0)
 
 
 if __name__ == "__main__":

@@ -304,7 +304,7 @@ class Phase1Tests(unittest.TestCase):
         engine.start = MagicMock()  # type: ignore[method-assign]
         engine.stop = MagicMock()  # type: ignore[method-assign]
 
-        app = HubApp(engine, self.cfg, self.log, base_dir=Path(self._tmp.name), enable_tray=False)
+        app = HubApp(engine, self.cfg, self.log, base_dir=Path(self._tmp.name), enable_tray=False, enable_hotkeys=False, start_engine=False)
         try:
             for key, _, _ in HubApp.TABS:
                 app._switch_tab(key)  # noqa: SLF001
@@ -498,22 +498,87 @@ class Phase1Tests(unittest.TestCase):
         self.assertFalse(sk.enabled)
         self.assertFalse(sk.is_draining)
 
-    def test_superkey_full_button_score_uses_clip_and_throttles(self) -> None:
-        """FULL 像素检测仅截按钮 clip 局部区域，A 出去时跳过，且亮起后降频到 2s。"""
+    def test_superkey_full_button_score_no_clip_scales_and_throttles(self) -> None:
+        """FULL 像素检测采用无 clip 整屏截图 + 视口缩放换算，A 出去时跳过，且亮起后降频到 2s。"""
         import base64
         import struct
         import zlib
+        from core.pngmini import decode_png, png_rect_average_rgb
 
-        def make_solid_png(w: int, h: int, r: int, g: int, b: int) -> bytes:
+        def make_png_with_rect(
+            w: int,
+            h: int,
+            bg: tuple[int, int, int],
+            rect: tuple[int, int, int, int],
+            fg: tuple[int, int, int],
+            *,
+            rgba: bool = False,
+            filter_cycle: bool = False,
+        ) -> bytes:
             def chunk(ctype: bytes, data: bytes) -> bytes:
                 return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
 
-            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
-            row = b"\x00" + bytes([r, g, b]) * w
-            idat = zlib.compress(row * h)
+            rx0, ry0, rx1, ry1 = rect
+            bpp = 4 if rgba else 3
+            ctype_flag = 6 if rgba else 2
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, ctype_flag, 0, 0, 0)
+            raw_rows = bytearray()
+            prev = bytearray(w * bpp)
+            for y in range(h):
+                cur = bytearray()
+                for x in range(w):
+                    r, g, b = fg if (rx0 <= x < rx1 and ry0 <= y < ry1) else bg
+                    if rgba:
+                        cur.extend((r, g, b, 255))
+                    else:
+                        cur.extend((r, g, b))
+                ftype = (y % 5) if filter_cycle else 0
+                raw_rows.append(ftype)
+                if ftype == 0:
+                    raw_rows.extend(cur)
+                elif ftype == 1:
+                    for i in range(len(cur)):
+                        left = cur[i - bpp] if i >= bpp else 0
+                        raw_rows.append((cur[i] - left) & 0xFF)
+                elif ftype == 2:
+                    for i in range(len(cur)):
+                        raw_rows.append((cur[i] - prev[i]) & 0xFF)
+                elif ftype == 3:
+                    for i in range(len(cur)):
+                        left = cur[i - bpp] if i >= bpp else 0
+                        raw_rows.append((cur[i] - ((left + prev[i]) >> 1)) & 0xFF)
+                elif ftype == 4:
+                    for i in range(len(cur)):
+                        a = cur[i - bpp] if i >= bpp else 0
+                        b = prev[i]
+                        c = prev[i - bpp] if i >= bpp else 0
+                        p = a + b - c
+                        pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                        pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                        raw_rows.append((cur[i] - pr) & 0xFF)
+                prev = cur
+            idat = zlib.compress(bytes(raw_rows))
             return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
 
-        png_b64 = base64.b64encode(make_solid_png(4, 4, 180, 160, 120)).decode("ascii")
+        # 模拟 1.5x DPI/zoom：视口宽 200，实际截图宽 300；按钮视口坐标 (20, 40, 40, 20) -> 像素 (30..90, 60..90)
+        # 按钮内部 70%×55% 区域为暖金色 (206, 167, 88)，周边背景为暗紫 (40, 35, 50)
+        png_bytes = make_png_with_rect(
+            300,
+            160,
+            bg=(40, 35, 50),
+            rect=(30, 60, 90, 90),
+            fg=(206, 167, 88),
+            rgba=True,
+            filter_cycle=True,
+        )
+        # 交叉校验：png_rect_average_rgb 在 5 种滤波与 RGBA 下结果与整图解码完全一致
+        dw, dh, drgb = decode_png(png_bytes)
+        self.assertEqual((dw, dh), (300, 160))
+        rect_avg, rect_bright = png_rect_average_rgb(png_bytes, 39, 68, 81, 84)
+        self.assertEqual(rect_avg, (206, 167, 88))
+        self.assertEqual(rect_bright, 154)
+
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
         sess, _net, _nav, sk = self._make_superkey()
         fake = FakeClient(cur_hash="#raid_multi/777")
         orig_call = fake.call
@@ -527,47 +592,54 @@ class Phase1Tests(unittest.TestCase):
         fake.call = fake_call  # type: ignore[method-assign]
         sess._client = fake  # noqa: SLF001
 
-        rgb, bright = sk.full_button_score({"x": 100.0, "y": 200.0, "w": 80.0, "h": 40.0, "sx": 10.0, "sy": 20.0})
-        self.assertEqual(rgb, (180, 160, 120))
-        self.assertEqual(bright, 153)
+        rgb, bright = sk.full_button_score(
+            {"x": 20.0, "y": 40.0, "w": 40.0, "h": 20.0, "sx": 999.0, "sy": 999.0},
+            viewport_w=200.0,
+        )
+        self.assertEqual(rgb, (206, 167, 88))
+        self.assertEqual(bright, 154)
         shot_calls = [p for m, p in fake.calls if m == "Page.captureScreenshot"]
         self.assertEqual(len(shot_calls), 1)
-        clip = shot_calls[0]["clip"]
-        self.assertAlmostEqual(clip["x"], 122.0)
-        self.assertAlmostEqual(clip["y"], 230.0)
-        self.assertAlmostEqual(clip["width"], 56.0)
-        self.assertAlmostEqual(clip["height"], 22.0)
-        self.assertEqual(clip["scale"], 1)
+        # 严禁带 clip 参数（防止 Chrome 闪屏与 CSS zoom 坐标偏移）
+        self.assertNotIn("clip", shot_calls[0])
+
+        # 按钮完全滚出视口外时安全返回 0（外层 bright < 30 跳过，绝不误点）
+        out_rgb, out_bright = sk.full_button_score(
+            {"x": 20.0, "y": -50.0, "w": 40.0, "h": 20.0},
+            viewport_w=200.0,
+        )
+        self.assertEqual((out_rgb, out_bright), ((0, 0, 0), 0))
 
         # 验证 _handle_raid：attackDispatched=True 跳过截图；full_state=='on' 后 0.6s 内不再截图，满 2s 才复查
         fake.calls.clear()
         sess.update_location(hash_str="#raid_multi/777")
         sk.start("full")
-        full_box = {"x": 100.0, "y": 200.0, "w": 80.0, "h": 40.0, "sx": 0.0, "sy": 0.0}
+        full_box = {"x": 20.0, "y": 40.0, "w": 40.0, "h": 20.0, "sx": 0.0, "sy": 0.0}
         # 先进入 FIGHTING 态
-        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box})
+        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "vw": 200.0})
         ctx = sk.active_battle
         assert ctx is not None
         ctx.full_vis_since = time.monotonic() - 1.0
 
         # 已 A 出去时不截图
-        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "attackDispatched": True})
+        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "vw": 200.0, "attackDispatched": True})
         self.assertEqual(len([m for m, _ in fake.calls if m == "Page.captureScreenshot"]), 0)
 
         # 未 A 出去且 full_state 未亮：首次检测触发截图并置 full_state="on"
-        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "attackDispatched": False})
+        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "vw": 200.0, "attackDispatched": False})
         self.assertEqual(len([m for m, _ in fake.calls if m == "Page.captureScreenshot"]), 1)
         self.assertEqual(ctx.full_state, "on")
 
         # 仅过 0.6s（< 2.0s）不触发第二次截图
         ctx.full_probe_at = time.monotonic() - 0.6
-        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "attackDispatched": False})
+        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "vw": 200.0, "attackDispatched": False})
         self.assertEqual(len([m for m, _ in fake.calls if m == "Page.captureScreenshot"]), 1)
 
-        # 超过 2.0s 后允许降频复查
+        # 超过 2.0s 后允许降频复查，且复查仍保持 full_state="on"
         ctx.full_probe_at = time.monotonic() - 2.1
-        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "attackDispatched": False})
+        sk.on_page_info({"page": "raid", "hash": "#raid_multi/777", "ready": False, "full": full_box, "vw": 200.0, "attackDispatched": False})
         self.assertEqual(len([m for m, _ in fake.calls if m == "Page.captureScreenshot"]), 2)
+        self.assertEqual(ctx.full_state, "on")
 
     def test_superkey_phase2_stays_inside_safe_tap_region(self) -> None:
         """READY 连点严格内缩在 .main-tap-area 中央安全区，绝不误点左侧 Mobage 栏或底部导航栏。"""
@@ -592,6 +664,13 @@ class Phase1Tests(unittest.TestCase):
             self.assertLessEqual(px, 477.0)
             self.assertGreaterEqual(py, 212.0)
             self.assertLessEqual(py, 408.0)
+
+    def test_detect_page_js_supports_deck_silent_ok_button(self) -> None:
+        """选召页 OK 探测同时兼容 .btn-usual-ok.se-quest-start 与神灭战等 .prt-btn-deck .btn-usual-ok。"""
+        from modules.superkey import DETECT_PAGE_JS
+
+        self.assertIn(".btn-usual-ok.se-quest-start", DETECT_PAGE_JS)
+        self.assertIn(".prt-btn-deck .btn-usual-ok", DETECT_PAGE_JS)
 
 
 if __name__ == "__main__":

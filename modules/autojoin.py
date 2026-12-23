@@ -135,6 +135,7 @@ class AutoJoinModule:
     CUSTOM_RELOAD_DEBOUNCE_S = 0.40
     MAX_CUSTOM_RAIDS = 30
     TRAFFIC_JAM_SETTLE_GOAL = 3
+    MAX_LOCKOUT_BUFFER_S = 15.0
 
     def __init__(
         self,
@@ -146,6 +147,8 @@ class AutoJoinModule:
         captcha: CaptchaGuard,
         superkey: SuperKeyModule,
         is_loop_locked: Callable[[], bool] | None = None,
+        is_autohost_active: Callable[[], bool] | None = None,
+        on_jam_trigger: Callable[[int, int], bool] | None = None,
         tracker: BattleTracker | None = None,
         raid_db: RaidCatalog | None = None,
     ) -> None:
@@ -158,6 +161,8 @@ class AutoJoinModule:
         self.superkey = superkey
         self.raid_db = raid_db
         self._is_loop_locked = is_loop_locked or (lambda: False)
+        self._is_autohost_active = is_autohost_active or (lambda: False)
+        self._on_jam_trigger = on_jam_trigger
         # 确保 BattleTracker 始终先于 AutoJoin 收到 NetworkBus 事件（先累加贡献/回合再做撤退裁决）
         self.tracker = tracker if tracker is not None else BattleTracker(network)
         self.tracker.preload_quest_bindings(self.config.get("autojoin_raid_configs", []) or [])
@@ -185,6 +190,7 @@ class AutoJoinModule:
         self._traffic_jam_url = ""
         self._traffic_jam_since: float | None = None
         self._traffic_jam_settled_ids: set[str] = set()
+        self._jam_timestamps: collections.deque[float] = collections.deque()
         self._last_popup_act_at = 0.0
 
         # 原地补豆闭环状态
@@ -257,6 +263,31 @@ class AutoJoinModule:
         m = _CYCLE_ID_RE.search(hash_str or "")
         return m.group(1) if m else ""
 
+    def set_autohost_hooks(
+        self,
+        *,
+        is_autohost_active: Callable[[], bool] | None = None,
+        on_jam_trigger: Callable[[int, int], bool] | None = None,
+    ) -> None:
+        if is_autohost_active is not None:
+            self._is_autohost_active = is_autohost_active
+        if on_jam_trigger is not None:
+            self._on_jam_trigger = on_jam_trigger
+
+    def _is_yielded(self) -> bool:
+        return bool(self._is_loop_locked() or self._is_autohost_active())
+
+    def get_jam_window_status(self) -> tuple[int, int, int]:
+        """返回 (当前滑动窗内堵车次数, 触发阈值, 时间窗分钟数)。"""
+        window_min = max(1, int(self.config.get("ah_jam_window_min", 10)))
+        threshold = max(1, int(self.config.get("ah_jam_threshold", 3)))
+        cutoff = time.monotonic() - window_min * 60.0
+        with self._lock:
+            while self._jam_timestamps and self._jam_timestamps[0] < cutoff:
+                self._jam_timestamps.popleft()
+            cnt = len(self._jam_timestamps)
+        return cnt, threshold, window_min
+
     # ---------------- state reset (禁用即重置) ----------------
 
     def reset_all_state(self, *, reason: str = "") -> None:
@@ -276,6 +307,7 @@ class AutoJoinModule:
             self._traffic_jam_url = ""
             self._traffic_jam_since = None
             self._traffic_jam_settled_ids.clear()
+            self._jam_timestamps.clear()
             self._bp_refill_retry_after = 0.0
             self._last_returned_raid_id = ""
             self._last_returned_at = 0.0
@@ -322,7 +354,7 @@ class AutoJoinModule:
                 self._battle_ended_ev.clear()
             elif "#raid" not in new_hash:
                 self._battle_ended_ev.set()
-            if "#quest/supporter_raid" not in new_hash:
+            if new_hash and "#quest/supporter_raid" not in new_hash:
                 self._bp_checked_hash = ""
                 self._traffic_jam_url = ""
                 self._traffic_jam_since = None
@@ -486,7 +518,7 @@ class AutoJoinModule:
         self._handle_custom_battle_action(ev)
 
     def _handle_custom_battle_action(self, ev: BattleActionEvent) -> None:
-        if not self.enabled or self._is_loop_locked():
+        if not self.enabled or self._is_yielded():
             return
         cur_hash = self.session.current_hash or ""
         if "#raid_multi/" not in cur_hash or "#result" in cur_hash:
@@ -613,6 +645,43 @@ class AutoJoinModule:
                 reason=f"CustomRefresh:补刀刷新:{boss_label}",
             )
 
+    def _compute_lockout_return_delay_ms(self, raid_id: str, base_delay_ms: int) -> tuple[int, str]:
+        """根据本场最近一次 A 出去的预估直前时长，计算折中缓冲后的回河道延迟（ms）。"""
+        if not bool(self.config.get("aj_lockout_buffer_enabled", True)):
+            return base_delay_ms, ""
+        if self.tracker is None:
+            return base_delay_ms, ""
+        st = self.tracker.get_raid(raid_id) if raid_id else self.tracker.get_current()
+        if st is None or st.last_lockout_sec <= 0.0 or st.last_attack_at <= 0.0:
+            return base_delay_ms, ""
+
+        elapsed = max(0.0, time.monotonic() - st.last_attack_at)
+        transition_s = max(0.0, float(self.config.get("aj_lockout_transition_sec", 4.5) or 0.0))
+        allow_s = max(0.0, float(self.config.get("aj_lockout_allow_sec", 0.5) or 0.0))
+        deduct_s = transition_s + allow_s
+        needed_s = st.last_lockout_sec - elapsed - deduct_s
+        if needed_s <= 0.0:
+            return base_delay_ms, ""
+
+        clamped_s = min(self.MAX_LOCKOUT_BUFFER_S, needed_s)
+        jitter_ms = random.randint(0, 180)
+        wait_ms = int(round(clamped_s * 1000.0)) + jitter_ms
+        final_ms = max(base_delay_ms, wait_ms)
+        detail = f"[{st.last_attack_detail}]" if st.last_attack_detail else ""
+        note = f"直前缓冲: 预估{st.last_lockout_sec:.2f}s{detail} - 抵扣{deduct_s:.1f}s"
+        return final_ms, note
+
+    def _interruptible_sleep(self, delay_ms: int) -> bool:
+        """可中断睡眠：缓冲等待期间若关闭河道加入/触发验证码/周回锁定，立即中止返回 False。"""
+        deadline = time.monotonic() + max(0, delay_ms) / 1000.0
+        while True:
+            if not self.enabled or self.captcha.is_active or self._is_yielded():
+                return False
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return True
+            time.sleep(min(0.05, rem))
+
     def _schedule_custom_retreat(
         self,
         *,
@@ -644,36 +713,63 @@ class AutoJoinModule:
 
         d_min = int(self.config.get("custom_retreat_delay_min", 150))
         d_max = max(d_min, int(self.config.get("custom_retreat_delay_max", 350)))
-        delay_ms = random.randint(max(0, d_min), max(0, d_max))
+        base_delay_ms = random.randint(max(0, d_min), max(0, d_max))
+        delay_ms, lo_note = self._compute_lockout_return_delay_ms(cur_id, base_delay_ms)
+        lo_suffix = f"（{lo_note}）" if lo_note else ""
         turn_txt = f"{cur_turns}/{req_turns}" if req_turns > 0 else f"{cur_turns}/∞"
         honor_txt = f"{cur_honor / 10000.0:.2f}万/{req_honor / 10000.0:.2f}万" if req_honor > 0 else f"{cur_honor / 10000.0:.2f}万"
         self.log.info(
             "CustomRefresh",
-            f"达标撤退 [{boss_label}]（回合 {turn_txt} | 贡献 {honor_txt}）→ {delay_ms}ms 后跳回河道",
+            f"达标撤退 [{boss_label}]（回合 {turn_txt} | 贡献 {honor_txt}）→ {delay_ms}ms 后跳回河道{lo_suffix}",
         )
 
         if delay_ms <= 0:
-            self.navigator.jump_now(self.assist_url, reason=f"CustomRefresh:撤退:{boss_label}")
+            ok = self.navigator.jump_now(self.assist_url, reason=f"CustomRefresh:撤退:{boss_label}")
             with self._lock:
                 if self._returning_battle_raid_id == (cur_id or "__active__"):
                     self._returning_battle_raid_id = ""
+                if not ok and cur_id:
+                    st_c = self._custom_states.get(cur_id)
+                    if st_c is not None:
+                        st_c["retreat_triggered"] = False
             return
 
         def worker() -> None:
+            jumped = False
             try:
-                time.sleep(delay_ms / 1000.0)
-                if not self.enabled or self.captcha.is_active or self._is_loop_locked():
+                if not self._interruptible_sleep(delay_ms):
                     return
                 now_h = self.session.current_hash or ""
                 if "#quest/assist" in now_h:
+                    jumped = True
                     return
-                self.navigator.jump_now(self.assist_url, reason=f"CustomRefresh:撤退:{boss_label}")
+                if cur_id and not self._is_same_or_non_battle_hash(now_h, cur_id):
+                    jumped = True
+                    self.log.debug("CustomRefresh", f"达标撤退取消：页面已切入新场次 ({now_h})")
+                    return
+                jumped = self.navigator.jump_now(self.assist_url, reason=f"CustomRefresh:撤退:{boss_label}")
             finally:
                 with self._lock:
                     if self._returning_battle_raid_id == (cur_id or "__active__"):
                         self._returning_battle_raid_id = ""
+                    if not jumped and cur_id:
+                        st_c = self._custom_states.get(cur_id)
+                        if st_c is not None:
+                            st_c["retreat_triggered"] = False
 
         threading.Thread(target=worker, name="aj-custom-retreat", daemon=True).start()
+
+    def _is_same_or_non_battle_hash(self, now_hash: str, expected_raid_id: str) -> bool:
+        """延迟回河道前校验：若已抢入另一场 supporter_raid 或战斗，严禁把新场次踢回河道。"""
+        if not expected_raid_id or not now_hash:
+            return True
+        now_rid = self.extract_raid_id(now_hash)
+        if now_rid and now_rid != expected_raid_id:
+            return False
+        m_sup = re.search(r"#quest/supporter_raid/(\d+)", now_hash)
+        if m_sup and m_sup.group(1) != expected_raid_id:
+            return False
+        return True
 
     def _mark_raid_owned(self, raid_id: str) -> None:
         if not raid_id:
@@ -714,7 +810,7 @@ class AutoJoinModule:
                 and self._traffic_jam_since is not None
                 and self.enabled
                 and not self.captcha.is_active
-                and not self._is_loop_locked()
+                and not self._is_yielded()
                 and "#quest/supporter_raid" in (self.session.current_hash or "")
             ):
                 if raid_id not in self._traffic_jam_settled_ids:
@@ -744,7 +840,7 @@ class AutoJoinModule:
 
         if not self.enabled or not self.auto_return_enabled:
             return
-        if self.captcha.is_active or self._is_loop_locked():
+        if self.captcha.is_active or self._is_yielded():
             return
 
         cur_hash = self.session.current_hash or ""
@@ -791,9 +887,10 @@ class AutoJoinModule:
         if "#raid" not in cur_hash or "#result" in cur_hash:
             return
 
-        # 周回锁定让位
-        if self._is_loop_locked():
-            self.log.info("AutoJoin", "周回助手已锁定副本，让位周回并清理河道标记")
+        # 周回锁定 / 自动自发运行中让位
+        if self._is_yielded():
+            if self._is_loop_locked():
+                self.log.info("AutoJoin", "周回助手已锁定副本，让位周回并清理河道标记")
             self.auto_return_pending = False
             self._clear_cycle()
             return
@@ -843,7 +940,9 @@ class AutoJoinModule:
             if extra_ms > delay_ms:
                 delay_ms = extra_ms
                 self.log.debug("AutoJoin", f"刚触发过速刷刷新({since_fast_reload*1000:.0f}ms前)，回河道顺延至 {delay_ms}ms 避让")
-        self.log.info("AutoJoin", f"检测到战斗结束（{source}）→ {delay_ms}ms 缓冲后返回河道")
+        delay_ms, lo_note = self._compute_lockout_return_delay_ms(cur_id, delay_ms)
+        lo_suffix = f"（{lo_note}）" if lo_note else ""
+        self.log.info("AutoJoin", f"检测到战斗结束（{source}）→ {delay_ms}ms 缓冲后返回河道{lo_suffix}")
 
         if delay_ms <= 0:
             self.navigator.jump_now(self.assist_url, reason=f"AutoJoin:{source}")
@@ -854,11 +953,13 @@ class AutoJoinModule:
 
         def worker() -> None:
             try:
-                time.sleep(delay_ms / 1000.0)
-                if not self.enabled or self.captcha.is_active or self._is_loop_locked():
+                if not self._interruptible_sleep(delay_ms):
                     return
                 now_h = self.session.current_hash or ""
                 if "#quest/assist" in now_h:
+                    return
+                if cur_id and not self._is_same_or_non_battle_hash(now_h, cur_id):
+                    self.log.debug("AutoJoin", f"回河道取消：页面已切入新场次 ({now_h})")
                     return
                 self.navigator.jump_now(self.assist_url, reason=f"AutoJoin:{source}")
             finally:
@@ -1063,7 +1164,7 @@ class AutoJoinModule:
     def on_page_info(self, info: dict) -> None:
         if not self.enabled:
             return
-        if self.captcha.is_active or self._bp_refill_running:
+        if self.captcha.is_active or self._bp_refill_running or self._is_autohost_active():
             return
 
         h = str(info.get("hash", "") or "")
@@ -1153,7 +1254,7 @@ class AutoJoinModule:
             try:
                 if delay_ms > 0:
                     time.sleep(delay_ms / 1000.0)
-                if not self.enabled or self.captcha.is_active or self._is_loop_locked():
+                if not self.enabled or self.captcha.is_active or self._is_yielded():
                     return
                 now_h = self.session.current_hash or ""
                 if "#quest/assist" in now_h:
@@ -1370,19 +1471,42 @@ class AutoJoinModule:
         if "マルチバトル" in popup:
             cur_url = str(info.get("href") or self.session.current_url)
             jam_timeout = int(self.config.get("aj_traffic_jam_timeout_s", 180))
+            window_min = max(1, int(self.config.get("ah_jam_window_min", 10)))
+            jam_threshold = max(1, int(self.config.get("ah_jam_threshold", 3)))
+            cutoff = now - window_min * 60.0
+            jam_win_cnt = 0
             with self._lock:
                 is_new_jam = self._traffic_jam_since is None or self._traffic_jam_url != cur_url
                 if is_new_jam:
                     self._traffic_jam_since = now
                     self._traffic_jam_url = cur_url
                     self._traffic_jam_settled_ids.clear()
+                    self._jam_timestamps.append(now)
+                    while self._jam_timestamps and self._jam_timestamps[0] < cutoff:
+                        self._jam_timestamps.popleft()
+                    jam_win_cnt = len(self._jam_timestamps)
                     jam_elapsed = 0.0
                 else:
                     jam_elapsed = now - self._traffic_jam_since
             if is_new_jam:
+                # 滑动时间窗内堵车达到阈值且开启了「河道堵车触发自动自发」：立即插播 1 场自发（保留堵车计数不清空）
+                if (
+                    bool(self.config.get("autohost_jam_trigger_enabled", False))
+                    and jam_win_cnt >= jam_threshold
+                    and self._on_jam_trigger is not None
+                    and not self._is_yielded()
+                ):
+                    if self._on_jam_trigger(jam_win_cnt, window_min):
+                        with self._lock:
+                            self._traffic_jam_since = None
+                            self._traffic_jam_url = ""
+                            self._traffic_jam_settled_ids.clear()
+                        self._clear_cycle()
+                        self.auto_return_pending = False
+                        return
                 self.log.warn(
                     "AutoJoin",
-                    f"检测到同时参战上限弹窗（堵车），启动 {jam_timeout}s 回归倒计时"
+                    f"检测到同时参战上限弹窗（堵车，{window_min}分内第 {jam_win_cnt} 次），启动 {jam_timeout}s 回归倒计时"
                     f"（期间后台收菜累计结算 {self.TRAFFIC_JAM_SETTLE_GOAL} 场将提前回河道）",
                 )
             elif jam_elapsed >= jam_timeout:

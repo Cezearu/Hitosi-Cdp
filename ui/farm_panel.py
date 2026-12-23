@@ -82,6 +82,7 @@ class FarmPanel(tk.Frame):
         self._selected_date = tz_now.strftime("%Y-%m-%d")
         self._period = "date"  # 默认选中今日按日视图，点月历任意天即时切换
         self._reward_sort_mode = "acquire"  # 点击排序按钮时切换 acquire <-> count
+        self._rewards_expanded = False  # 默认仅展示出货登记/外层固定物品，点展开查看全部掉落
 
         self._watch_url_var = tk.StringVar(value="")
         self._watch_name_var = tk.StringVar(value="")
@@ -95,12 +96,14 @@ class FarmPanel(tk.Frame):
         self._active_scope_key: tuple | None = None
         self._last_data_version: int = -1
         self._last_watch_sig: tuple | None = None
-        self._last_notify_sig: tuple[bool, bool] | None = None
+        self._last_pinned_sig: tuple | None = None
+        self._last_notify_sig: tuple[bool, bool, bool] | None = None
 
         self._quest_order: list[str] = []
         self._quest_cells: dict[str, dict[str, Any]] = {}
         self._quest_empty_lbl: tk.Label | None = None
 
+        self._all_rewards_cache: list[dict[str, Any]] = []
         self._reward_order: list[str] = []
         self._reward_cells: dict[str, dict[str, Any]] = {}
         self._reward_empty_lbl: tk.Label | None = None
@@ -242,19 +245,32 @@ class FarmPanel(tk.Frame):
         self.quests_frame = tk.Frame(q_card, bg=COLORS["card"])
         self.quests_frame.pack(fill="x")
 
-        # 4. 掉落物统计卡片（1.5x 图标、静态不自动重排、点右上角排序按钮才排序）
+        # 4. 掉落物统计卡片（默认仅展示出货登记与外层固定项，可展开查看当日全部掉落）
         r_card = make_card(body, padx=self._s(12), pady=self._s(9))
         r_card.pack(fill="x", pady=(0, self._s(8)))
         r_hdr = tk.Frame(r_card, bg=COLORS["card"])
         r_hdr.pack(fill="x", pady=(0, self._s(6)))
-        tk.Label(r_hdr, text="掉落物统计（点击图标切换「出货通知」）", bg=COLORS["card"], fg=COLORS["fg"],
+        tk.Label(r_hdr, text="掉落物统计", bg=COLORS["card"], fg=COLORS["fg"],
                  font=(FONT_UI, 10, "bold")).pack(side="left")
+        tk.Label(
+            r_hdr,
+            text="左键：出货通知  ·  右键：外层默认显示",
+            bg=COLORS["card"],
+            fg=COLORS["muted"],
+            font=(FONT_UI, 8),
+        ).pack(side="left", padx=(self._s(8), 0))
         self.sort_btn = ModernButton(
             r_hdr, text="按数量排序 ⇅", command=self._apply_manual_sort,
             variant="secondary", font=(FONT_UI, 8, "bold"),
             padx=self._s(10), pady=self._s(3), radius=self._s(6),
         )
         self.sort_btn.pack(side="right")
+        self.expand_rewards_btn = ModernButton(
+            r_hdr, text="展开全部", command=self._toggle_rewards_expanded,
+            variant="teal", font=(FONT_UI, 8, "bold"),
+            padx=self._s(10), pady=self._s(3), radius=self._s(6),
+        )
+        self.expand_rewards_btn.pack(side="right", padx=(0, self._s(6)))
 
         self.rewards_frame = tk.Frame(r_card, bg=COLORS["card"])
         self.rewards_frame.pack(fill="x")
@@ -322,7 +338,7 @@ class FarmPanel(tk.Frame):
         ent_nm.bind("<Return>", lambda _e: self._add_watch_from_input())
 
         self.watch_hint_lbl = tk.Label(
-            wn_card, text="可点击上方掉落图标一键加入/移出，或粘贴浏览器右键复制的 GBF 物品图片地址。",
+            wn_card, text="掉落图标左键切换出货通知、右键切换外层默认显示；也可粘贴 GBF 物品图片地址加入监控。",
             bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w",
         )
         self.watch_hint_lbl.pack(fill="x", pady=(0, self._s(4)))
@@ -508,10 +524,16 @@ class FarmPanel(tk.Frame):
             self._watch_name_var.set("")
             self.refresh(force=True)
 
+    def _toggle_rewards_expanded(self) -> None:
+        self._rewards_expanded = not self._rewards_expanded
+        self._rebuild_rewards_grid(self._all_rewards_cache)
+
     def _on_toggle_watch_item(self, item: dict[str, Any]) -> None:
+        key = str(item.get("key", ""))
+        img_id = str(item.get("imgId", ""))
         added = self.farm.toggle_watch_item(
-            key=str(item.get("key", "")),
-            img_id=str(item.get("imgId", "")),
+            key=key,
+            img_id=img_id,
             name=str(item.get("name", "")),
         )
         label = item.get("name") or "该物品"
@@ -519,7 +541,26 @@ class FarmPanel(tk.Frame):
             text=f"{'★ 已加入出货通知' if added else '已移出出货通知'}：{label}",
             fg=COLORS["green_fg"] if added else COLORS["muted"],
         )
-        self._sync_watch_visuals_inplace()
+        self._sync_watch_visuals_inplace(
+            rebuild_if_collapsed=(not self._rewards_expanded and not self.farm.is_default_visible_reward(key=key, img_id=img_id))
+        )
+
+    def _on_toggle_pinned_item(self, item: dict[str, Any]) -> None:
+        key = str(item.get("key", ""))
+        img_id = str(item.get("imgId", ""))
+        added = self.farm.toggle_pinned_item(
+            key=key,
+            img_id=img_id,
+            name=str(item.get("name", "")),
+        )
+        label = item.get("name") or "该物品"
+        self.watch_hint_lbl.configure(
+            text=f"{'◆ 已加入外层默认显示' if added else '已取消外层默认显示'}：{label}",
+            fg=COLORS["accent_text"] if added else COLORS["muted"],
+        )
+        self._sync_watch_visuals_inplace(
+            rebuild_if_collapsed=(not self._rewards_expanded and not self.farm.is_default_visible_reward(key=key, img_id=img_id))
+        )
 
     def _export_json(self) -> None:
         data = self.farm.export_backup_json()
@@ -603,6 +644,8 @@ class FarmPanel(tk.Frame):
 
         watch_items = self.farm.get_watch_items()
         watch_sig = tuple((w["key"], w["imgId"], w["name"]) for w in watch_items)
+        pinned_items = self.farm.get_pinned_items()
+        pinned_sig = tuple((p["key"], p["imgId"], p["name"]) for p in pinned_items)
         win_on = bool(self.config.get("drop_notify_win_enabled", True))
         pd_on = bool(self.config.get("drop_notify_pushdeer_enabled", False))
         tg_on = bool(self.config.get("drop_notify_tg_enabled", True))
@@ -615,15 +658,18 @@ class FarmPanel(tk.Frame):
             and scope_key == self._active_scope_key
             and ver == self._last_data_version
             and watch_sig == self._last_watch_sig
+            and pinned_sig == self._last_pinned_sig
             and notify_sig == self._last_notify_sig
         ):
             return
 
         scope_changed = (scope_key != self._active_scope_key)
         watch_changed = (watch_sig != self._last_watch_sig)
+        pinned_changed = (pinned_sig != self._last_pinned_sig)
         self._active_scope_key = scope_key
         self._last_data_version = ver
         self._last_watch_sig = watch_sig
+        self._last_pinned_sig = pinned_sig
         self._last_notify_sig = notify_sig
 
         # 周期按钮高亮
@@ -639,7 +685,7 @@ class FarmPanel(tk.Frame):
         agg = self.farm.aggregate(
             self._period,
             target_date=self._selected_date,
-            reward_sort="acquire",
+            reward_sort=self._reward_sort_mode,
         )
 
         # 1. 月历原地更新（切换月份才建骨架）
@@ -654,18 +700,21 @@ class FarmPanel(tk.Frame):
             text=f"UTC+8  {agg['range_label']}  ·  掉落 {len(agg['rewards'])} 种"
         )
 
-        # 3. Boss 击杀 & 掉落物：仅切换日期/周期时重建，实时新增数据严格走增量原地更新（零闪烁）
+        # 3. Boss 击杀 & 掉落物：仅切换日期/周期或折叠态过滤集合变化时重建，实时新增数据严格走增量原地更新（零闪烁）
         if scope_changed or force:
             self._rebuild_quests_grid(agg["quests"])
             self._rebuild_rewards_grid(agg["rewards"])
         else:
             self._update_quests_incremental(agg["quests"])
-            self._update_rewards_incremental(agg["rewards"])
+            if (watch_changed or pinned_changed) and not self._rewards_expanded:
+                self._rebuild_rewards_grid(agg["rewards"])
+            else:
+                self._update_rewards_incremental(agg["rewards"])
 
         # 4. 监控条仅监控列表变化或 force 时更新
-        if watch_changed or force:
+        if watch_changed or pinned_changed or force:
             self._render_watch_strip(watch_items)
-            if not scope_changed and not force:
+            if not scope_changed and not force and self._rewards_expanded:
                 self._sync_watch_visuals_inplace()
 
     # ==========================================================================
@@ -676,21 +725,27 @@ class FarmPanel(tk.Frame):
         qid = str(q.get("questId") or "").strip()
         name = str(q.get("bossName") or "").strip() or f"副本 #{qid}"
         cnt = int(q.get("count", 0) or 0)
-        lines = [f"{name}", f"击杀 ×{cnt}"]
+        lines = [f"{name}"]
+        entry = None
         if self.raid_db is not None:
             entry = self.raid_db.get(qid) if qid else None
             if entry is None and name:
                 entry = self.raid_db.find_by_boss_name(name)
-            if entry is not None:
-                extra_parts: list[str] = []
-                if entry.note:
-                    extra_parts.append(f"备注：{entry.note}")
-                elif entry.aliases:
-                    extra_parts.append(f"别名：{entry.aliases[0]}")
-                if entry.tags:
-                    extra_parts.append("[" + " ".join(entry.tags) + "]")
-                if extra_parts:
-                    lines.append("  ".join(extra_parts))
+        if entry is not None and entry.chapter_name and entry.chapter_name != name:
+            lines.append(f"{entry.chapter_name}  ·  击杀 ×{cnt}")
+        else:
+            lines.append(f"击杀 ×{cnt}")
+        if entry is not None and self.raid_db is not None:
+            ctx = self.raid_db.get_context_label(entry)
+            if ctx:
+                lines.append(f"归属：{ctx}")
+            extra_parts: list[str] = []
+            if entry.note:
+                extra_parts.append(f"备注：{entry.note}")
+            elif entry.aliases:
+                extra_parts.append(f"别名：{entry.aliases[0]}")
+            if extra_parts:
+                lines.append("  ".join(extra_parts))
         return "\n".join(lines)
 
     def _rebuild_quests_grid(self, quests: list[dict[str, Any]]) -> None:
@@ -784,24 +839,60 @@ class FarmPanel(tk.Frame):
                 self._append_quest_cell(q)
 
     # ==========================================================================
-    # 掉落物统计（1.5x 大图标、零闪烁增量、仅点击排序按钮时才重排、气泡隐藏技术参数）
+    # 掉落物统计（默认仅显示出货登记与外层固定物品，可展开查看当日全部掉落）
     # ==========================================================================
 
-    def _make_reward_bubble_text(self, rw: dict[str, Any], watched: bool) -> str:
+    @staticmethod
+    def _reward_visual_style(watched: bool, pinned: bool) -> tuple[str, str, str, str]:
+        if watched and pinned:
+            return COLORS["watch_bg"], COLORS["yellow"], COLORS["yellow_fg"], "★◆"
+        if watched:
+            return COLORS["watch_bg"], COLORS["yellow"], COLORS["yellow_fg"], "★"
+        if pinned:
+            return COLORS["accent_soft"], COLORS["accent"], COLORS["accent_text"], "◆"
+        return COLORS["surface"], COLORS["border_strong"], COLORS["fg"], ""
+
+    def _filter_visible_rewards(self, rewards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self._rewards_expanded:
+            return list(rewards)
+        return [
+            rw for rw in rewards
+            if self.farm.is_default_visible_reward(
+                key=str(rw.get("key", "")),
+                img_id=str(rw.get("imgId", "")),
+            )
+        ]
+
+    def _update_expand_btn(self, total_count: int, visible_count: int) -> None:
+        if self._rewards_expanded:
+            self.expand_rewards_btn.configure(text=f"收起（仅重点）", variant="ghost")
+        elif total_count > visible_count:
+            self.expand_rewards_btn.configure(text=f"展开全部 ({total_count})", variant="teal")
+        elif total_count > 0:
+            self.expand_rewards_btn.configure(text=f"展开全部 ({total_count})", variant="secondary")
+        else:
+            self.expand_rewards_btn.configure(text="展开全部", variant="secondary")
+
+    def _make_reward_bubble_text(self, rw: dict[str, Any], watched: bool, pinned: bool) -> str:
         name = str(rw.get("name") or "").strip() or "未知掉落物"
         cnt = int(rw.get("count", 0) or 0)
-        hint = "★ 已开启出货通知（点击取消）" if watched else "点击加入出货通知"
-        return f"{name}\n数量 ×{cnt}  ·  {hint}"
+        w_hint = "★ 已开启出货通知（左键取消）" if watched else "左键：加入出货通知"
+        p_hint = "◆ 已设外层默认显示（右键取消）" if pinned else "右键：加入外层默认显示"
+        return f"{name}  ×{cnt}\n{w_hint}\n{p_hint}"
 
     def _rebuild_rewards_grid(self, rewards: list[dict[str, Any]]) -> None:
         self._bubble.hide()
+        self._all_rewards_cache = [dict(rw) for rw in rewards]
+        visible = self._filter_visible_rewards(self._all_rewards_cache)
+        self._update_expand_btn(len(self._all_rewards_cache), len(visible))
+
         for w in self.rewards_frame.winfo_children():
             w.destroy()
         self._reward_cells.clear()
         self._reward_order.clear()
         self._reward_empty_lbl = None
 
-        if not rewards:
+        if not self._all_rewards_cache:
             self._reward_empty_lbl = tk.Label(
                 self.rewards_frame, text="暂无掉落记录",
                 bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9), pady=self._s(6),
@@ -809,7 +900,17 @@ class FarmPanel(tk.Frame):
             self._reward_empty_lbl.pack(fill="x")
             return
 
-        for rw in rewards:
+        if not visible:
+            self._reward_empty_lbl = tk.Label(
+                self.rewards_frame,
+                text=f"暂无已登记的出货或外层默认展示道具（共掉落 {len(self._all_rewards_cache)} 种，点击此处或「展开全部」查看）",
+                bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9), pady=self._s(8), cursor="hand2",
+            )
+            self._reward_empty_lbl.pack(fill="x")
+            self._reward_empty_lbl.bind("<Button-1>", lambda _e: self._toggle_rewards_expanded())
+            return
+
+        for rw in visible:
             self._append_reward_cell(rw)
 
     def _append_reward_cell(self, rw: dict[str, Any]) -> None:
@@ -818,13 +919,14 @@ class FarmPanel(tk.Frame):
             self._reward_empty_lbl = None
 
         rk = str(rw.get("key", ""))
+        img_id = str(rw.get("imgId", "") or "")
         idx = len(self._reward_order)
         r, c = divmod(idx, _REWARD_COLS)
         self._reward_order.append(rk)
 
-        watched = self.farm.is_watched(key=rk, img_id=str(rw.get("imgId", "")))
-        bg = COLORS["watch_bg"] if watched else COLORS["surface"]
-        bd = COLORS["yellow"] if watched else COLORS["border_strong"]
+        watched = self.farm.is_watched(key=rk, img_id=img_id)
+        pinned = self.farm.is_pinned(key=rk, img_id=img_id)
+        bg, bd, cnt_fg, prefix = self._reward_visual_style(watched, pinned)
 
         cell = tk.Frame(
             self.rewards_frame, bg=bg, padx=self._s(6), pady=self._s(5),
@@ -833,7 +935,6 @@ class FarmPanel(tk.Frame):
         cell.grid(row=r, column=c, padx=self._s(4), pady=self._s(4), sticky="n")
 
         icon_lbl = tk.Label(cell, bg=bg, cursor="hand2")
-        img_id = str(rw.get("imgId", "") or "")
         img_path = (
             self.cache.get_item_png(
                 img_id,
@@ -850,10 +951,9 @@ class FarmPanel(tk.Frame):
             icon_lbl.configure(text="ITEM", bg=COLORS["card_alt"], fg=COLORS["muted"], font=(FONT_MONO, 8), width=8, height=3)
         icon_lbl.pack()
 
-        prefix = "★" if watched else ""
         cnt_lbl = tk.Label(
             cell, text=f"{prefix}×{rw.get('count', 0)}", bg=bg,
-            fg=COLORS["yellow_fg"] if watched else COLORS["fg"],
+            fg=cnt_fg,
             font=(FONT_MONO, 9, "bold"), cursor="hand2",
         )
         cnt_lbl.pack(pady=(self._s(3), 0))
@@ -863,7 +963,7 @@ class FarmPanel(tk.Frame):
 
         for w in (cell, icon_lbl, cnt_lbl):
             w.bind("<Button-1>", lambda _e, k=rk: self._on_toggle_watch_by_key(k))
-            w.bind("<Button-3>", lambda _e, k=rk: self._on_toggle_watch_by_key(k))
+            w.bind("<Button-3>", lambda _e, k=rk: self._on_toggle_pinned_by_key(k))
             w.bind("<Enter>", lambda e, k=rk: self._show_reward_bubble(k, e))
             w.bind("<Leave>", lambda _e, frm=cell: self._bubble.hide(frm))
 
@@ -871,52 +971,91 @@ class FarmPanel(tk.Frame):
         rec = self._reward_cells.get(rk)
         if rec:
             self._on_toggle_watch_item(rec["data"])
+            rec_after = self._reward_cells.get(rk)
+            if rec_after and self._bubble.active_widget == rec_after["frame"]:
+                self._show_reward_bubble(rk, None)
+
+    def _on_toggle_pinned_by_key(self, rk: str) -> None:
+        rec = self._reward_cells.get(rk)
+        if rec:
+            self._on_toggle_pinned_item(rec["data"])
+            rec_after = self._reward_cells.get(rk)
+            if rec_after and self._bubble.active_widget == rec_after["frame"]:
+                self._show_reward_bubble(rk, None)
 
     def _show_reward_bubble(self, rk: str, event) -> None:
         rec = self._reward_cells.get(rk)
         if not rec:
             return
         d = rec["data"]
-        watched = self.farm.is_watched(key=str(d.get("key", "")), img_id=str(d.get("imgId", "")))
+        key = str(d.get("key", ""))
+        img_id = str(d.get("imgId", ""))
+        watched = self.farm.is_watched(key=key, img_id=img_id)
+        pinned = self.farm.is_pinned(key=key, img_id=img_id)
         self._bubble.show(
             rec["frame"],
-            self._make_reward_bubble_text(d, watched),
+            self._make_reward_bubble_text(d, watched, pinned),
             x_root=rec["frame"].winfo_rootx() + rec["frame"].winfo_width() // 2,
             y_root=rec["frame"].winfo_rooty(),
         )
 
     def _update_rewards_incremental(self, rewards: list[dict[str, Any]]) -> None:
         """原地更新数量，新物品只追加到末尾，绝不打乱顺序或闪烁。"""
-        for rw in rewards:
+        self._all_rewards_cache = [dict(rw) for rw in rewards]
+        visible = self._filter_visible_rewards(self._all_rewards_cache)
+        self._update_expand_btn(len(self._all_rewards_cache), len(visible))
+
+        if not visible:
+            if self._reward_empty_lbl is not None and self._all_rewards_cache:
+                self._reward_empty_lbl.configure(
+                    text=f"暂无已登记的出货或外层默认展示道具（共掉落 {len(self._all_rewards_cache)} 种，点击此处或「展开全部」查看）"
+                )
+            elif not self._reward_cells and self._all_rewards_cache:
+                self._rebuild_rewards_grid(self._all_rewards_cache)
+            return
+
+        for rw in visible:
             rk = str(rw.get("key", ""))
+            img_id = str(rw.get("imgId", ""))
             rec = self._reward_cells.get(rk)
             if rec is not None:
                 old_cnt = int(rec["data"].get("count", 0) or 0)
                 new_cnt = int(rw.get("count", 0) or 0)
                 rec["data"].update(rw)
                 if new_cnt != old_cnt:
-                    watched = self.farm.is_watched(key=rk, img_id=str(rw.get("imgId", "")))
-                    prefix = "★" if watched else ""
+                    watched = self.farm.is_watched(key=rk, img_id=img_id)
+                    pinned = self.farm.is_pinned(key=rk, img_id=img_id)
+                    _, _, _, prefix = self._reward_visual_style(watched, pinned)
                     rec["cnt"].configure(text=f"{prefix}×{new_cnt}")
             else:
                 self._append_reward_cell(rw)
 
-    def _sync_watch_visuals_inplace(self) -> None:
+    def _sync_watch_visuals_inplace(self, *, rebuild_if_collapsed: bool = False) -> None:
         watch_items = self.farm.get_watch_items()
+        pinned_items = self.farm.get_pinned_items()
         self._last_watch_sig = tuple((w["key"], w["imgId"], w["name"]) for w in watch_items)
+        self._last_pinned_sig = tuple((p["key"], p["imgId"], p["name"]) for p in pinned_items)
+
+        if rebuild_if_collapsed and not self._rewards_expanded:
+            self._rebuild_rewards_grid(self._all_rewards_cache)
+            self._render_watch_strip(watch_items)
+            return
+
         for rk, rec in self._reward_cells.items():
             d = rec["data"]
-            watched = self.farm.is_watched(key=rk, img_id=str(d.get("imgId", "")))
-            bg = COLORS["watch_bg"] if watched else COLORS["surface"]
-            bd = COLORS["yellow"] if watched else COLORS["border_strong"]
-            prefix = "★" if watched else ""
+            img_id = str(d.get("imgId", ""))
+            watched = self.farm.is_watched(key=rk, img_id=img_id)
+            pinned = self.farm.is_pinned(key=rk, img_id=img_id)
+            bg, bd, cnt_fg, prefix = self._reward_visual_style(watched, pinned)
             rec["frame"].configure(bg=bg, highlightbackground=bd)
             rec["icon"].configure(bg=bg)
             rec["cnt"].configure(
                 bg=bg,
-                fg=COLORS["yellow_fg"] if watched else COLORS["fg"],
+                fg=cnt_fg,
                 text=f"{prefix}×{d.get('count', 0)}",
             )
+        visible_cnt = len(self._filter_visible_rewards(self._all_rewards_cache))
+        self._update_expand_btn(len(self._all_rewards_cache), visible_cnt)
         self._render_watch_strip(watch_items)
 
     # ==========================================================================
@@ -964,6 +1103,9 @@ class FarmPanel(tk.Frame):
             rm.pack(side="left")
             rm.bind(
                 "<Button-1>",
-                lambda _e, it=item: (self.farm.remove_watch_item(key=it["key"], img_id=it["imgId"]), self._sync_watch_visuals_inplace()),
+                lambda _e, it=item: (
+                    self.farm.remove_watch_item(key=it["key"], img_id=it["imgId"]),
+                    self._sync_watch_visuals_inplace(rebuild_if_collapsed=True),
+                ),
             )
             col += 1

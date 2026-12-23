@@ -49,6 +49,7 @@ class SkillRefreshModule:
         image_cache: ImageCache | None = None,
         is_loop_locked: Callable[[], bool] | None = None,
         is_autojoin_active: Callable[[], bool] | None = None,
+        is_autohost_active: Callable[[], bool] | None = None,
         is_event_claimed: Callable[[BattleActionEvent], bool] | None = None,
     ) -> None:
         self.session = session
@@ -61,6 +62,7 @@ class SkillRefreshModule:
         self.image_cache = image_cache
         self._is_loop_locked = is_loop_locked or (lambda: False)
         self._is_autojoin_active = is_autojoin_active or (lambda: False)
+        self._is_autohost_active = is_autohost_active or (lambda: False)
         self._is_event_claimed = is_event_claimed or (lambda _ev: False)
 
         self._lock = threading.Lock()
@@ -190,11 +192,17 @@ class SkillRefreshModule:
 
     # ---------------- runtime trigger ----------------
 
+    @property
+    def in_autohost(self) -> bool:
+        return bool(self.config.get("autohost_skill_refresh_enabled", False))
+
     def is_scope_active(self, cur_hash: str) -> bool:
         if not self.enabled:
             return False
         if "#raid" not in cur_hash or "#result" in cur_hash:
             return False
+        if self._is_autohost_active():
+            return self.in_autohost
         if self._is_loop_locked():
             return True
         if self.in_autojoin and self._is_autojoin_active() and "#raid_multi/" in cur_hash:

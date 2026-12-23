@@ -25,7 +25,8 @@ __all__ = ["RaidPickerDialog", "open_raid_picker"]
 class RaidPickerDialog(tk.Toplevel):
     """曜石黑副本选择器（支持即时 NFKC 搜索、难度分组折叠、标签过滤、头像展示）。"""
 
-    MAX_VISIBLE = 200
+    MAX_VISIBLE = 50
+    LOAD_MORE_STEP = 50
 
     def __init__(
         self,
@@ -54,6 +55,8 @@ class RaidPickerDialog(tk.Toplevel):
         self._selected_qids: set[str] = set()
         self._single_selected_qid: str = ""
         self._collapsed_groups: set[str] = set()
+        self._row_widgets: dict[str, dict[str, object]] = {}
+        self._visible_limit: int = self.MAX_VISIBLE
         self._category = "all"
         self._tag_filter = ""
         self._search_var = tk.StringVar(value="")
@@ -73,10 +76,10 @@ class RaidPickerDialog(tk.Toplevel):
         self._build_ui()
         self.bind("<Destroy>", self._on_destroy)
         self.protocol("WM_DELETE_WINDOW", self._cancel)
-        self._search_var.trace_add("write", lambda *_: self._schedule_render())
-        self._render_list()
+        self._search_var.trace_add("write", lambda *_: self._on_search_changed())
         self.grab_set()
         self._search_entry.focus_set()
+        self._render_list()
 
     def _s(self, px: int) -> int:
         return max(1, int(round(px * self._scale)))
@@ -194,14 +197,24 @@ class RaidPickerDialog(tk.Toplevel):
 
     def _set_category(self, key: str) -> None:
         self._category = key
+        self._visible_limit = self.MAX_VISIBLE
         for k, btn in self._cat_btns.items():
             btn.configure(variant="primary" if k == key else "secondary")
         self._render_list()
 
     def _set_tag_filter(self, tag: str) -> None:
         self._tag_filter = tag
+        self._visible_limit = self.MAX_VISIBLE
         for k, btn in self._tag_btns.items():
             btn.configure(variant="teal" if k == tag else "ghost")
+        self._render_list()
+
+    def _on_search_changed(self) -> None:
+        self._visible_limit = self.MAX_VISIBLE
+        self._schedule_render()
+
+    def _load_more(self) -> None:
+        self._visible_limit += self.LOAD_MORE_STEP
         self._render_list()
 
     def _schedule_render(self) -> None:
@@ -216,21 +229,21 @@ class RaidPickerDialog(tk.Toplevel):
                 self._render_list()
 
         try:
-            self._rerender_after_id = self.after(60, _do)
+            self._rerender_after_id = self.after(140, _do)
         except tk.TclError:
             self._rerender_scheduled = False
 
     def _load_entry_photo(self, entry: RaidEntry, px: int) -> tk.PhotoImage | None:
         png_path = None
-        if entry.boss_img_id:
-            png_path = self.image_cache.get_boss_png(
-                entry.boss_img_id,
-                size=(px, px),
-                on_ready=lambda _p: self._schedule_render(),
-            )
-        elif entry.quest_thumb:
+        if entry.quest_thumb:
             png_path = self.image_cache.get_quest_png(
                 entry.quest_thumb,
+                size=(int(round(px * 1.43)), px),
+                on_ready=lambda _p: self._schedule_render(),
+            )
+        elif entry.boss_img_id:
+            png_path = self.image_cache.get_boss_png(
+                entry.boss_img_id,
                 size=(px, px),
                 on_ready=lambda _p: self._schedule_render(),
             )
@@ -270,6 +283,7 @@ class RaidPickerDialog(tk.Toplevel):
         if self._destroyed:
             return
         inner = self.sf.inner
+        self._row_widgets.clear()
         for w in inner.winfo_children():
             w.destroy()
 
@@ -279,13 +293,13 @@ class RaidPickerDialog(tk.Toplevel):
         if not entries:
             tk.Label(
                 inner,
-                text="未找到匹配的副本。\n可尝试换关键词搜索，或在「副本库」Tab 点「从 gbf.wiki 补全」/ 游戏中点开相应分区自动收录。",
+                text="未找到匹配的副本。\n可尝试换关键词搜索，或在游戏内打开相应多人分区/活动页自动收录。",
                 bg=COLORS["bg"], fg=COLORS["muted"], font=(FONT_UI, 9), pady=self._s(24),
             ).pack(fill="x")
             self._update_footer()
             return
 
-        shown = entries[: self.MAX_VISIBLE]
+        shown = entries[: self._visible_limit]
         use_groups = (
             self._category in ("normal", "high", "unlimited")
             and not query
@@ -297,12 +311,18 @@ class RaidPickerDialog(tk.Toplevel):
             for e in shown:
                 self._render_entry_row(inner, e)
 
-        if len(entries) > self.MAX_VISIBLE:
-            tk.Label(
-                inner,
-                text=f"仅展示前 {self.MAX_VISIBLE} 条（共 {len(entries)} 条），请输入关键词进一步缩小范围",
-                bg=COLORS["bg"], fg=COLORS["muted"], font=(FONT_UI, 8), pady=self._s(6),
-            ).pack(fill="x")
+        remaining = len(entries) - len(shown)
+        if remaining > 0:
+            more_row = tk.Frame(inner, bg=COLORS["bg"], pady=self._s(6))
+            more_row.pack(fill="x")
+            self._mk_btn(
+                more_row,
+                f"加载更多（还有 {remaining} 条，或直接输入关键词搜索）",
+                "secondary",
+                self._load_more,
+                padx=12,
+                pady=4,
+            ).pack()
         self._update_footer()
 
     def _render_grouped(self, parent: tk.Misc, entries: list[RaidEntry]) -> None:
@@ -320,7 +340,7 @@ class RaidPickerDialog(tk.Toplevel):
         for gid in ordered_gids:
             items = buckets[gid]
             g = grp_meta.get(gid)
-            gname = (g.group_name if g else "") or (items[0].group_name if items else "") or ("其他分区" if gid == "__other__" else f"分区 #{gid}")
+            gname = (g.user_note if g else "") or (g.group_name if g else "") or ("其他分区" if gid == "__other__" else f"分区 #{gid}")
             gthumb = (g.group_thumb if g else "") or (items[0].group_thumb if items else "")
             collapsed = gid in self._collapsed_groups
 
@@ -379,6 +399,9 @@ class RaidPickerDialog(tk.Toplevel):
 
         click_widgets: list[tk.Misc] = [row]
 
+        bg_widgets: list[tk.Misc] = [row]
+        chk_widget: tk.Label | None = None
+
         if self.multi_select:
             chk = tk.Label(
                 row,
@@ -391,12 +414,14 @@ class RaidPickerDialog(tk.Toplevel):
             )
             chk.pack(side="left", padx=(0, self._s(6)))
             click_widgets.append(chk)
+            bg_widgets.append(chk)
+            chk_widget = chk
 
-        px = self._s(36)
+        px = self._s(34)
         ico = tk.Label(row, bg=COLORS["card_alt"], fg=COLORS["muted"], font=(FONT_MONO, 7), cursor="hand2")
         photo = self._load_entry_photo(e, px)
         if photo is not None:
-            ico.configure(image=photo, width=px, height=px)
+            ico.configure(image=photo, width=int(round(px * 1.43)) if e.quest_thumb else px, height=px)
         else:
             ico.configure(text="RAID", width=5, height=2)
         ico.pack(side="left", padx=(0, self._s(8)))
@@ -405,19 +430,21 @@ class RaidPickerDialog(tk.Toplevel):
         info = tk.Frame(row, bg=bg, cursor="hand2")
         info.pack(side="left", fill="x", expand=True)
         click_widgets.append(info)
+        bg_widgets.append(info)
 
         title_row = tk.Frame(info, bg=bg, cursor="hand2")
         title_row.pack(fill="x")
         click_widgets.append(title_row)
+        bg_widgets.append(title_row)
 
-        lead = e.note or (e.aliases[0] if e.aliases else "")
-        title_txt = f"{lead} · {e.chapter_name}" if (lead and e.chapter_name and lead != e.chapter_name) else (e.chapter_name or lead or f"副本 #{qid}")
+        title_txt = e.display_title
         t_lbl = tk.Label(
             title_row, text=title_txt, bg=bg, fg=COLORS["fg"],
             font=(FONT_UI, 9, "bold"), anchor="w", cursor="hand2",
         )
         t_lbl.pack(side="left")
         click_widgets.append(t_lbl)
+        bg_widgets.append(t_lbl)
 
         if already:
             ex_lbl = tk.Label(
@@ -443,11 +470,13 @@ class RaidPickerDialog(tk.Toplevel):
         )
         sub_lbl.pack(fill="x")
         click_widgets.append(sub_lbl)
+        bg_widgets.append(sub_lbl)
 
         if e.tags:
             tags_line = tk.Frame(info, bg=bg, cursor="hand2")
             tags_line.pack(fill="x", pady=(self._s(2), 0))
             click_widgets.append(tags_line)
+            bg_widgets.append(tags_line)
             for tg in e.tags[:6]:
                 tl = tk.Label(
                     tags_line, text=tg, bg=COLORS["card_alt"], fg=COLORS["accent_text"],
@@ -456,15 +485,22 @@ class RaidPickerDialog(tk.Toplevel):
                 tl.pack(side="left", padx=(0, self._s(3)))
                 click_widgets.append(tl)
 
+        self._row_widgets[qid] = {"row": row, "chk": chk_widget, "bg_widgets": bg_widgets}
+
         def _on_click(_ev=None, k=qid) -> None:
             if self.multi_select:
                 if k in self._selected_qids:
                     self._selected_qids.remove(k)
                 else:
                     self._selected_qids.add(k)
+                self._apply_row_visual(k)
             else:
+                prev = self._single_selected_qid
                 self._single_selected_qid = k
-            self._render_list()
+                if prev and prev != k:
+                    self._apply_row_visual(prev)
+                self._apply_row_visual(k)
+            self._update_footer()
 
         def _on_dbl_click(_ev=None, k=qid) -> None:
             if not self.multi_select:
@@ -474,6 +510,24 @@ class RaidPickerDialog(tk.Toplevel):
         for w in click_widgets:
             w.bind("<Button-1>", _on_click)
             w.bind("<Double-Button-1>", _on_dbl_click)
+
+    def _apply_row_visual(self, qid: str) -> None:
+        meta = self._row_widgets.get(qid)
+        if not meta:
+            return
+        is_sel = (qid in self._selected_qids) if self.multi_select else (qid == self._single_selected_qid)
+        bg = COLORS["accent_soft"] if is_sel else COLORS["surface"]
+        bd = COLORS["accent"] if is_sel else COLORS["border"]
+        try:
+            row = meta["row"]
+            row.configure(highlightbackground=bd)
+            for w in meta["bg_widgets"]:
+                w.configure(bg=bg)
+            chk = meta["chk"]
+            if chk is not None:
+                chk.configure(text="☑" if is_sel else "☐", fg=COLORS["accent_text"] if is_sel else COLORS["muted"])
+        except tk.TclError:
+            pass
 
     def _update_footer(self) -> None:
         if self.multi_select:

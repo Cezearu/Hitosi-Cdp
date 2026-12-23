@@ -8,6 +8,7 @@ import json
 import re
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -23,11 +24,13 @@ from core.raid_db import RaidCatalog
 from core.session import GbfSession
 from modules.artifact import ArtifactEnhanceModule
 from modules.autocollect import AutoCollectModule
+from modules.autohost import AutoHostModule
 from modules.autojoin import AutoJoinModule
 from modules.boss_refresh import BossRefreshModule
 from modules.farm_stats import FarmStatsModule
 from modules.loop import LoopModule
 from modules.skill_refresh import SkillRefreshModule
+from modules.special_drops import SpecialDropsModule
 from modules.superkey import BattleCtx, DETECT_PAGE_JS, SuperKeyModule
 
 __all__ = ["UnifiedEngine", "extract_quest_id_from_url"]
@@ -216,6 +219,24 @@ class UnifiedEngine:
             tracker=self.battle_tracker,
             raid_db=self.raid_db,
         )
+        self.autohost = AutoHostModule(
+            data_dir / "autohost_state.json",
+            self.session,
+            self.network,
+            self.navigator,
+            config,
+            logger,
+            self.captcha,
+            self.superkey,
+            self.battle_tracker,
+            self.raid_db,
+            is_loop_locked=lambda: self.loop.is_locked_active,
+        )
+        self.superkey.set_autohost_active_checker(lambda: self.autohost.is_active)
+        self.autojoin.set_autohost_hooks(
+            is_autohost_active=lambda: self.autohost.is_holding_battle(self.session.current_hash),
+            on_jam_trigger=self.autohost.trigger_from_river_jam,
+        )
         self.skill_refresh = SkillRefreshModule(
             self.session,
             self.network,
@@ -227,9 +248,11 @@ class UnifiedEngine:
             image_cache=self.image_cache,
             is_loop_locked=lambda: self.loop.is_locked_active,
             is_autojoin_active=lambda: self.autojoin.enabled,
+            is_autohost_active=lambda: self.autohost.is_active,
             is_event_claimed=self.autojoin.was_event_claimed,
         )
         def _on_external_raid_finished(raid_id: str, stage: str = "unclaimed") -> None:
+            self.autohost.on_external_raid_finished(raid_id, stage)
             self.autojoin.on_external_raid_finished(raid_id, stage)
             self.superkey.on_external_raid_finished(raid_id)
 
@@ -247,14 +270,31 @@ class UnifiedEngine:
             self.captcha,
             get_excluded_target_ids=lambda: {self.autocollect.target_id} if self.autocollect.target_id else set(),
         )
+        # 特殊掉落模块必须先于肝度统计订阅双路网络，确保出货通知能立即读到本次蓝箱/场次垫刀数
+        self.special_drops = SpecialDropsModule(
+            data_dir / "special_drops.json",
+            logger,
+            raid_db=self.raid_db,
+        )
+        self.special_drops.attach_network(self.network)
+        self.special_drops.attach_network(self.autocollect.network)
+
         self.farm_stats = FarmStatsModule(
             data_dir / "farm_stats.json",
             config,
             logger,
             self.captcha,
+            raid_db=self.raid_db,
+            special_drops=self.special_drops,
         )
         self.farm_stats.attach_network(self.network)
         self.farm_stats.attach_network(self.autocollect.network)
+
+        def _on_unclaimed_meta(items: list[dict[str, str]]) -> None:
+            self.farm_stats.remember_unclaimed_raids(items)
+            self.special_drops.remember_unclaimed_raids(items)
+
+        self.autocollect.set_unclaimed_meta_callback(_on_unclaimed_meta)
 
         # 副本数据库全链路接线：导入历史刷过副本 + 监听双网络被动捕获 + 预加载至 BattleTracker
         self.raid_db.import_from_farm_stats(self.farm_stats)
@@ -279,6 +319,8 @@ class UnifiedEngine:
         self._rebinding = False
         self._fails = 0
         self._eval_fails = 0
+        self._fatal_fails = 0
+        self.last_tick_at: float = 0.0
         self._last_err_log = 0.0
         self._last_popup_sig: tuple[str, str, str, str] | None = None
         self._last_popup_log_at: float = 0.0
@@ -398,6 +440,8 @@ class UnifiedEngine:
             self._rebinding = True
             try:
                 # 1. 安全停掉当前点击与挂起导航，取消旧绑定并断开主会话
+                if self.autohost.is_active:
+                    self.autohost.stop("重新绑定主战页", restore_superkey=False)
                 if self.superkey.enabled:
                     self.superkey.stop("重新绑定主战页")
                 self.navigator.cancel_pending()
@@ -549,6 +593,8 @@ class UnifiedEngine:
 
     def _resolve_captcha_owner(self) -> str | None:
         """按流程发起方归属认领验证码；纯手动游玩返回 None（不推送）。"""
+        if self.autohost.is_active:
+            return "AutoHost"
         if self.loop.is_locked_active:
             return "Loop"
         if self.autojoin.enabled and self.autojoin.auto_return_pending:
@@ -572,6 +618,7 @@ class UnifiedEngine:
 
     def stop(self) -> None:
         self._running = False
+        self.autohost.stop("程序退出", restore_superkey=False)
         self.superkey.stop("程序退出")
         self.autojoin.reset_all_state()
         self.autocollect.stop()
@@ -868,7 +915,7 @@ class UnifiedEngine:
                 if (time.monotonic() - ctx.entered_at) < float(self.config.get("sk_ready_tap_timeout", 120.0)):
                     return 0.04
             return max(0.03, int(self.config.get("sk_poll_ms", 100)) / 1000.0)
-        if self.loop.is_locked_active or self.autojoin.enabled:
+        if self.loop.is_locked_active or self.autojoin.enabled or self.autohost.is_active or self.autohost.is_verifying:
             return 0.12
         return 0.35
 
@@ -897,8 +944,8 @@ class UnifiedEngine:
         # 全页面弹窗收集（测试阶段自动落盘记录所有弹窗标题、按钮与正文，方便后续按类型定制策略）
         self._record_popup(page, h, info)
 
-        # 最高优先级：画像認証检测（冻结一切自动化动作含 SuperKey）
-        captcha_vis = bool(info.get("captcha", False))
+        # 最高优先级：画像認証检测（任意页面出现可见「画像認証」弹窗均冻结一切自动化动作含 SuperKey）
+        captcha_vis = bool(info.get("captcha", False)) or ("画像認証" in str(info.get("popupHeader", "") or ""))
         blocked = self.captcha.update(
             url=href or self.session.current_url,
             hash_str=h,
@@ -913,6 +960,7 @@ class UnifiedEngine:
             return
 
         self.loop.on_page_info(info)
+        self.autohost.on_page_info(info)
         self.autojoin.on_page_info(info)
         self.superkey.on_page_info(info)
 
@@ -940,8 +988,11 @@ class UnifiedEngine:
                 self._step()
                 self._fails = 0
                 self._eval_fails = 0
+                self._fatal_fails = 0
+                self.last_tick_at = time.monotonic()
             except (CdpError, OSError, ValueError, TypeError, http.client.HTTPException) as exc:
                 self._fails += 1
+                self._fatal_fails = 0
                 msg = str(exc)[:140] or exc.__class__.__name__
                 if self.session.connected:
                     self._eval_fails += 1
@@ -964,6 +1015,27 @@ class UnifiedEngine:
                         self._last_err_log = time.monotonic()
                         self.log.warn("Core", f"等待连接 Chrome GBF 页面：{msg}")
                     time.sleep(min(0.5 * self._fails, 3.0))
+                continue
+            except Exception as exc:  # noqa: BLE001
+                self._fatal_fails += 1
+                tb = traceback.format_exc().strip().splitlines()
+                tail = " | ".join(tb[-3:]) if tb else repr(exc)
+                self.log.error(
+                    "Core",
+                    f"主循环未预期异常（第 {self._fatal_fails} 次，已自愈）: {exc} [{tail}]",
+                )
+                if self._fatal_fails >= 5:
+                    self._running = False
+                    self.log.error("Core", "主循环连续 5 次未预期异常，引擎已自动停止以防静默假死")
+                    try:
+                        self.captcha.push_async(
+                            f"[Hitosi] 引擎主循环连续异常已自动停止，请查看日志：{exc}",
+                            force=True,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
+                time.sleep(min(0.5 * self._fatal_fails, 3.0))
                 continue
 
             sleep_s = self._next_sleep_s()

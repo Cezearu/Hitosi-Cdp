@@ -21,10 +21,12 @@ from core.image_cache import convert_to_png_gdiplus
 from core.logger import LogBus, LogEntry
 from core.tray import TrayIcon, ensure_default_ico
 from core.version import APP_NAME, APP_SUBTITLE, __version__
+from ui.autohost_panel import AutoHostPanel
 from ui.farm_panel import FarmPanel
 from ui.floating_panel import FloatingPanel
 from ui.raid_catalog_panel import RaidCatalogPanel
 from ui.raid_picker import open_raid_picker
+from ui.special_drops_panel import SpecialDropsPanel
 from ui.theme import (
     COLORS,
     FONT_MONO,
@@ -56,9 +58,11 @@ class HubApp:
         ("superkey", "zap", "超级按键"),
         ("loop", "repeat", "周回助手"),
         ("autojoin", "swords", "河道加入"),
+        ("autohost", "flag", "自动自发"),
         ("artifact", "sparkles", "圣遗物强化"),
         ("autocollect", "inbox", "自动收菜"),
         ("farm", "chart", "肝度统计"),
+        ("special_drops", "gem", "特殊掉落"),
         ("raid_catalog", "book", "副本库"),
         ("settings", "sliders", "全局设定"),
         ("logs", "terminal", "运行日志"),
@@ -72,6 +76,8 @@ class HubApp:
         *,
         base_dir: Path | None = None,
         enable_tray: bool = True,
+        enable_hotkeys: bool = True,
+        start_engine: bool = True,
     ) -> None:
         self.engine = engine
         self.config = config
@@ -149,11 +155,12 @@ class HubApp:
         self._last_ui_key: tuple | None = None
         self._tray_hint_logged = False
         self._boss_photo_refs: dict[str, tk.PhotoImage] = {}
-        self._boss_icon_refresh_scheduled = False
         self._aj_photo_refs: dict[str, tk.PhotoImage] = {}
-        self._aj_icon_refresh_scheduled = False
+        self._aj_row_refs: list[dict[str, object]] = []
         self._aj_pending_quest_id: str = ""
         self._last_raid_db_ver: int = -1
+        self._last_boss_list_sig: tuple | None = None
+        self._last_aj_list_sig: tuple | None = None
 
         # SuperKey 定时停止状态
         self._sk_deadline: float | None = None
@@ -196,7 +203,8 @@ class HubApp:
 
         # Win32 全局热键 + 系统托盘（共用事件队列）
         self.hotkeys = HotkeyManager(self._ev_q, lambda m: self.log.info("Hotkey", m))
-        self.hotkeys.start()
+        if enable_hotkeys:
+            self.hotkeys.start()
 
         self.tray: TrayIcon | None = None
         if enable_tray and sys.platform == "win32":
@@ -206,7 +214,8 @@ class HubApp:
         self.engine.artifact.set_win_notifier(self._send_win_notification)
 
         # 启动一体化引擎
-        self.engine.start()
+        if start_engine:
+            self.engine.start()
 
         # 主窗点 × 默认缩小到系统托盘，不再直接退出程序
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray if self.tray else self.quit)
@@ -452,6 +461,16 @@ class HubApp:
         self._panels["superkey"] = self._build_superkey_panel(self.main_area)
         self._panels["loop"] = self._build_loop_panel(self.main_area)
         self._panels["autojoin"] = self._build_autojoin_panel(self.main_area)
+        self.autohost_panel = AutoHostPanel(
+            self.main_area,
+            self.engine.autohost,
+            self.engine.autojoin,
+            self.engine.raid_db,
+            self.engine.image_cache,
+            self.config,
+            scale=self._scale,
+        )
+        self._panels["autohost"] = self.autohost_panel
         self._panels["artifact"] = self._build_artifact_panel(self.main_area)
         self._panels["autocollect"] = self._build_autocollect_panel(self.main_area)
         self.farm_panel = FarmPanel(
@@ -464,6 +483,14 @@ class HubApp:
             raid_db=self.engine.raid_db,
         )
         self._panels["farm"] = self.farm_panel
+        self.special_drops_panel = SpecialDropsPanel(
+            self.main_area,
+            self.engine.special_drops,
+            self.engine.image_cache,
+            scale=self._scale,
+            assets_dir=self._base_dir / "assets",
+        )
+        self._panels["special_drops"] = self.special_drops_panel
         self.raid_catalog_panel = RaidCatalogPanel(
             self.main_area,
             self.engine.raid_db,
@@ -500,6 +527,8 @@ class HubApp:
                 self._refresh_settings_widgets_from_config()
         if key == "farm":
             self.farm_panel.refresh()
+        elif key == "special_drops":
+            self.special_drops_panel.refresh()
         elif key == "raid_catalog":
             self.raid_catalog_panel.refresh()
         self._active_tab = key
@@ -1199,60 +1228,95 @@ class HubApp:
 
         return frame
 
-    def _schedule_boss_list_rerender(self) -> None:
-        if self._boss_icon_refresh_scheduled:
-            return
-        self._boss_icon_refresh_scheduled = True
-
-        def _do() -> None:
-            self._boss_icon_refresh_scheduled = False
-            if self._running:
-                self._render_boss_list()
+    def _apply_raid_thumb_async(
+        self,
+        target_lbl: tk.Label,
+        ref_key: str,
+        png_path: Path,
+        cache_refs: dict[str, tk.PhotoImage],
+    ) -> None:
+        """单张缩略图异步就绪后仅原地更新对应 Label，绝不触发整列表重绘。"""
+        def _apply() -> None:
+            if not self._running:
+                return
+            try:
+                if not target_lbl.winfo_exists():
+                    return
+                photo = cache_refs.get(ref_key)
+                if photo is None:
+                    photo = tk.PhotoImage(file=str(png_path))
+                    cache_refs[ref_key] = photo
+                target_lbl.configure(image=photo)
+            except tk.TclError:
+                pass
 
         try:
-            self.root.after(60, _do)
+            self.root.after(0, _apply)
         except Exception:  # noqa: BLE001
-            self._boss_icon_refresh_scheduled = False
+            pass
 
-    def _load_raid_thumb_photo(
+    def _bind_raid_thumb_label(
         self,
         entry,
+        target_lbl: tk.Label,
         px: int,
         cache_refs: dict[str, tk.PhotoImage],
-        on_ready_cb,
         prefix: str,
-    ) -> tk.PhotoImage | None:
+    ) -> bool:
+        """优先读取本地缓存缩略图并绑定到 target_lbl；缺失时异步原地回填，不重建列表。"""
         if entry is None:
-            return None
-        png_path = None
+            return False
         if entry.boss_img_id:
+            ref_key = f"{prefix}:b:{entry.quest_id}:{entry.boss_img_id}:{px}"
             png_path = self.engine.image_cache.get_boss_png(
                 entry.boss_img_id,
                 size=(px, px),
-                on_ready=lambda _p: on_ready_cb(),
+                on_ready=lambda p, lbl=target_lbl, rk=ref_key: self._apply_raid_thumb_async(lbl, rk, p, cache_refs),
             )
         elif entry.quest_thumb:
+            ref_key = f"{prefix}:q:{entry.quest_id}:{entry.quest_thumb}:{px}"
             png_path = self.engine.image_cache.get_quest_png(
                 entry.quest_thumb,
                 size=(px, px),
-                on_ready=lambda _p: on_ready_cb(),
+                on_ready=lambda p, lbl=target_lbl, rk=ref_key: self._apply_raid_thumb_async(lbl, rk, p, cache_refs),
             )
-        if png_path is None:
-            return None
-        ref_key = f"{prefix}:{entry.quest_id}:{png_path.name}"
-        if ref_key in cache_refs:
-            return cache_refs[ref_key]
-        try:
-            photo = tk.PhotoImage(file=str(png_path))
-            cache_refs[ref_key] = photo
-            return photo
-        except tk.TclError:
-            return None
+        else:
+            return False
+        if png_path is not None:
+            photo = cache_refs.get(ref_key)
+            if photo is None:
+                try:
+                    photo = tk.PhotoImage(file=str(png_path))
+                    cache_refs[ref_key] = photo
+                except tk.TclError:
+                    photo = None
+            if photo is not None:
+                target_lbl.configure(image=photo)
+        return True
+
+    def _boss_list_display_sig(self) -> tuple:
+        bosses: list[str] = self.config.get("boss_refresh_list", []) or []
+        out = []
+        for name in bosses:
+            entry = self.engine.raid_db.find_for_boss_entry(name)
+            if entry is None:
+                out.append((name, "", "", "", "", "", ""))
+            else:
+                out.append((
+                    name,
+                    entry.quest_id,
+                    entry.boss_img_id,
+                    entry.quest_thumb,
+                    entry.note,
+                    entry.aliases[0] if entry.aliases else "",
+                    entry.chapter_name,
+                ))
+        return tuple(out)
 
     def _render_boss_list(self) -> None:
+        self._last_boss_list_sig = self._boss_list_display_sig()
         for w in self.boss_list_frame.winfo_children():
             w.destroy()
-        self._boss_photo_refs.clear()
         bosses: list[str] = self.config.get("boss_refresh_list", []) or []
         if not bosses:
             tk.Label(self.boss_list_frame, text="暂无 Boss，请手动添加、一键抓取或「从副本库选择」",
@@ -1271,13 +1335,13 @@ class HubApp:
             )
             chip.grid(row=r, column=c, sticky="ew", padx=(0, gap) if c == 0 else (0, 0), pady=2)
 
-            photo = self._load_raid_thumb_photo(
-                entry, icon_px, self._boss_photo_refs, self._schedule_boss_list_rerender, "boss"
-            )
-            if photo is not None:
-                tk.Label(chip, image=photo, bg=COLORS["surface"], width=icon_px, height=icon_px).pack(
-                    side="left", padx=(0, self._s(6))
-                )
+            if entry is not None and (entry.boss_img_id or entry.quest_thumb):
+                ico_box = tk.Frame(chip, bg=COLORS["surface"], width=icon_px, height=icon_px)
+                ico_box.pack(side="left", padx=(0, self._s(6)))
+                ico_box.pack_propagate(False)
+                ico_lbl = tk.Label(ico_box, bg=COLORS["surface"])
+                ico_lbl.place(relx=0.5, rely=0.5, anchor="center")
+                self._bind_raid_thumb_label(entry, ico_lbl, icon_px, self._boss_photo_refs, "boss")
 
             txt_box = tk.Frame(chip, bg=COLORS["surface"])
             txt_box.pack(side="left", fill="x", expand=True)
@@ -1382,25 +1446,29 @@ class HubApp:
         else:
             sr.start_recording()
 
-    def _schedule_skill_list_rerender(self) -> None:
-        if self._skill_icon_refresh_scheduled:
-            return
-        self._skill_icon_refresh_scheduled = True
-
-        def _do() -> None:
-            self._skill_icon_refresh_scheduled = False
-            if self._running:
-                self._render_skill_list()
+    def _apply_skill_icon_async(self, target_lbl: tk.Label, aid: str, png_path: Path, icon_px: int) -> None:
+        def _apply() -> None:
+            if not self._running:
+                return
+            try:
+                if not target_lbl.winfo_exists():
+                    return
+                photo = self._skill_photo_refs.get(aid)
+                if photo is None:
+                    photo = tk.PhotoImage(file=str(png_path))
+                    self._skill_photo_refs[aid] = photo
+                target_lbl.configure(image=photo, text="", width=icon_px, height=icon_px)
+            except tk.TclError:
+                pass
 
         try:
-            self.root.after(60, _do)
+            self.root.after(0, _apply)
         except Exception:  # noqa: BLE001
-            self._skill_icon_refresh_scheduled = False
+            pass
 
     def _render_skill_list(self) -> None:
         for w in self.skill_list_frame.winfo_children():
             w.destroy()
-        self._skill_photo_refs.clear()
         skills: list[dict] = self.config.get("skill_refresh_list", []) or []
         if not skills:
             tk.Label(
@@ -1437,18 +1505,18 @@ class HubApp:
             )
             tb.pack(side="left", padx=(0, self._s(5)))
 
-            # 真实技能图标（复用 ImageCache 本地异步缓存）
+            # 真实技能图标（单格异步原地回填，绝不重绘整表或抢走输入框焦点）
             ico_lbl = tk.Label(cell, bg=COLORS["card_alt"], fg=COLORS["muted"], font=(FONT_MONO, 7))
             png_path = None
             if icon_id:
                 png_path = self.engine.image_cache.get_ability_png(
                     icon_id,
                     size=(icon_px, icon_px),
-                    on_ready=lambda _p: self._schedule_skill_list_rerender(),
+                    on_ready=lambda p, lbl=ico_lbl, a=aid, px=icon_px: self._apply_skill_icon_async(lbl, a, p, px),
                 )
             if png_path is not None:
                 try:
-                    photo = tk.PhotoImage(file=str(png_path))
+                    photo = self._skill_photo_refs.get(aid) or tk.PhotoImage(file=str(png_path))
                     self._skill_photo_refs[aid] = photo
                     ico_lbl.configure(image=photo, width=icon_px, height=icon_px)
                 except tk.TclError:
@@ -1580,6 +1648,26 @@ class HubApp:
         )
         self.aj_live_lbl.pack(fill="x", pady=(self._s(4), 0))
 
+        # 河道堵车插播自动自发联动快捷条
+        jam_ah_bar = tk.Frame(
+            sw_card, bg=COLORS["surface"], padx=self._s(9), pady=self._s(5),
+            highlightthickness=1, highlightbackground=COLORS["border"],
+        )
+        jam_ah_bar.pack(fill="x", pady=(self._s(6), 0))
+        self.aj_jam_status_lbl = tk.Label(
+            jam_ah_bar, text="堵车自动自发：0/3 次（10分钟内）",
+            bg=COLORS["surface"], fg=COLORS["fg"], font=(FONT_UI, 8, "bold"),
+        )
+        self.aj_jam_status_lbl.pack(side="left")
+        self._mk_btn(jam_ah_bar, "自发清单 ▸", "ghost", lambda: self._switch_tab("autohost")).pack(side="right", padx=(self._s(6), 0))
+        self.aj_jam_autohost_toggle = ToggleButton(
+            jam_ah_bar,
+            value=bool(self.config.get("autohost_jam_trigger_enabled", False)),
+            on_toggle=lambda v: self.config.set("autohost_jam_trigger_enabled", bool(v)),
+            width=4,
+        )
+        self.aj_jam_autohost_toggle.pack(side="right")
+
         # ---- 2. 副本筛选与定制化刷新配置卡（闭区间 HP + Q召/技能刷新/回合/贡献） ----
         raid_card = make_card(inner, padx=self._s(12), pady=self._s(10))
         raid_card.pack(fill="x", pady=(0, self._s(10)))
@@ -1687,13 +1775,65 @@ class HubApp:
             b.pack(side="left", padx=(self._s(4), self._s(14)))
             self._aj_slot_btns[sk] = b
 
-        # ---- 4. 关键定时与兜底超时快捷配置 ----
+        # ---- 4. 直前缓冲（防连刷下场卡硬直） ----
+        lo_card = make_card(inner, padx=self._s(12), pady=self._s(10))
+        lo_card.pack(fill="x", pady=(0, self._s(10)))
+
+        lo_top = tk.Frame(lo_card, bg=COLORS["card"])
+        lo_top.pack(fill="x", pady=(0, self._s(5)))
+        tk.Label(
+            lo_top, text="直前缓冲（撤退/战后在战斗页多等片刻再回河道，减少下场卡直前）",
+            bg=COLORS["card"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold"),
+        ).pack(side="left")
+        self.aj_lockout_toggle = ToggleButton(
+            lo_top,
+            value=bool(self.config.get("aj_lockout_buffer_enabled", True)),
+            on_toggle=lambda v: self.config.set("aj_lockout_buffer_enabled", v),
+            width=4,
+        )
+        self.aj_lockout_toggle.pack(side="right")
+
+        self._aj_param_vars: dict[str, tk.StringVar] = {}
+        lo_row = tk.Frame(lo_card, bg=COLORS["card"])
+        lo_row.pack(fill="x", pady=(0, self._s(3)))
+        for pkey, plbl, unit in (
+            ("aj_lockout_transition_sec", "转场抵扣", "s"),
+            ("aj_lockout_allow_sec", "允许吃直前", "s"),
+        ):
+            tk.Label(lo_row, text=plbl, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
+            sv = tk.StringVar(value=str(self.config.get(pkey, 0)))
+            self._aj_param_vars[pkey] = sv
+            ent = tk.Entry(lo_row, textvariable=sv, width=6, justify="right", font=(FONT_MONO, 9))
+            style_entry(ent)
+            ent.pack(side="left", padx=(self._s(4), self._s(2)), ipady=self._s(3))
+
+            def _save_lo_p(event=None, k=pkey, var=sv) -> None:
+                saved = self.config.set(k, var.get().strip())
+                var.set(str(saved))
+                sw = self._setting_widgets.get(k)
+                if isinstance(sw, tk.StringVar):
+                    sw.set(str(saved))
+                if event is not None and getattr(event, "keysym", "") == "Return":
+                    self.root.focus_set()
+
+            ent.bind("<FocusOut>", _save_lo_p)
+            ent.bind("<Return>", _save_lo_p)
+            tk.Label(lo_row, text=unit, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(
+                side="left", padx=(0, self._s(14))
+            )
+
+        tk.Label(
+            lo_card,
+            text="公式：额外等 = max(0, 预估直前 - 已过时间 - 转场抵扣 - 允许吃直前)；调大「允许吃直前」会更早回河道抢房。",
+            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w",
+        ).pack(fill="x")
+
+        # ---- 5. 关键定时与兜底超时快捷配置 ----
         tm_card = make_card(inner, padx=self._s(12), pady=self._s(10))
         tm_card.pack(fill="x", pady=(0, self._s(6)))
         tk.Label(tm_card, text="河道关键时序与终极兜底（完整参数亦同步在「全局设定」）",
                  bg=COLORS["card"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold"), anchor="w").pack(fill="x", pady=(0, self._s(6)))
 
-        self._aj_param_vars: dict[str, tk.StringVar] = {}
         quick_params = [
             ("aj_scan_min", "扫描下限", "ms"),
             ("aj_scan_max", "扫描上限", "ms"),
@@ -1741,21 +1881,6 @@ class HubApp:
             self._aj_note_toggle_lbl.configure(text="受控项说明 ▸", fg=COLORS["muted"])
             self._aj_note_box.pack_forget()
 
-    def _schedule_aj_list_rerender(self) -> None:
-        if self._aj_icon_refresh_scheduled:
-            return
-        self._aj_icon_refresh_scheduled = True
-
-        def _do() -> None:
-            self._aj_icon_refresh_scheduled = False
-            if self._running:
-                self._render_aj_raid_list()
-
-        try:
-            self.root.after(60, _do)
-        except Exception:  # noqa: BLE001
-            self._aj_icon_refresh_scheduled = False
-
     def _resolve_aj_catalog_entry(self, cfg: dict):
         qid = str(cfg.get("questId") or "").strip()
         if qid:
@@ -1770,10 +1895,52 @@ class HubApp:
             return self.engine.raid_db.find_by_boss_name(cname)
         return None
 
+    def _aj_list_display_sig(self) -> tuple:
+        """仅包含河道副本清单真实展示内容与关联元数据，杜绝无关 raid_db 变动引发整块重绘。"""
+        raids: list[dict] = self.config.get("autojoin_raid_configs", []) or []
+        out = []
+        for cfg in raids:
+            entry = self._resolve_aj_catalog_entry(cfg)
+            out.append((
+                str(cfg.get("name") or ""),
+                str(cfg.get("questId") or ""),
+                bool(cfg.get("enabled", True)),
+                int(cfg.get("hpMin", 0) or 0),
+                int(cfg.get("hpMax", 100) or 100),
+                int(cfg.get("maxPlayers", 30) or 30),
+                bool(cfg.get("summonRefresh", False)),
+                int(cfg.get("skillRefreshCount", 0) or 0),
+                int(cfg.get("retreatTurns", 0) or 0),
+                int(cfg.get("minHonor", 0) or 0),
+                entry.quest_id if entry is not None else "",
+                entry.boss_img_id if entry is not None else "",
+                entry.quest_thumb if entry is not None else "",
+                entry.note if entry is not None else "",
+                (entry.aliases[0] if entry.aliases else "") if entry is not None else "",
+            ))
+        return tuple(out)
+
+    def _sync_aj_edit_highlight_inplace(self) -> None:
+        """编辑态切换仅原地修改对应行背景与边框，绝不销毁重建整个清单。"""
+        for idx, ref in enumerate(self._aj_row_refs):
+            is_editing = idx == self._aj_edit_idx
+            bg = COLORS["accent_soft"] if is_editing else COLORS["surface"]
+            bd = COLORS["accent"] if is_editing else COLORS["border"]
+            row = ref.get("row")
+            if isinstance(row, tk.Frame) and row.winfo_exists():
+                row.configure(bg=bg, highlightbackground=bd)
+            for w in ref.get("bg_widgets") or ():
+                try:
+                    if w.winfo_exists():
+                        w.configure(bg=bg)
+                except tk.TclError:
+                    pass
+
     def _render_aj_raid_list(self) -> None:
+        self._last_aj_list_sig = self._aj_list_display_sig()
         for w in self.aj_raid_list_frame.winfo_children():
             w.destroy()
-        self._aj_photo_refs.clear()
+        self._aj_row_refs.clear()
         raids: list[dict] = self.config.get("autojoin_raid_configs", []) or []
         if not raids:
             tk.Label(self.aj_raid_list_frame, text="暂无副本配置，请添加、抓取 chapterName 或「从副本库选择」",
@@ -1799,15 +1966,19 @@ class HubApp:
             )
             tb.pack(side="left", padx=(0, self._s(8)))
 
-            entry = self._resolve_aj_catalog_entry(cfg)
-            photo = self._load_raid_thumb_photo(
-                entry, icon_px, self._aj_photo_refs, self._schedule_aj_list_rerender, "aj"
-            )
+            bg_widgets: list[tk.Misc] = [tb]
             clickable_widgets: list[tk.Misc] = []
-            if photo is not None:
-                ico_lbl = tk.Label(row, image=photo, bg=bg, width=icon_px, height=icon_px, cursor="hand2")
-                ico_lbl.pack(side="left", padx=(0, self._s(8)))
-                clickable_widgets.append(ico_lbl)
+
+            entry = self._resolve_aj_catalog_entry(cfg)
+            if entry is not None and (entry.boss_img_id or entry.quest_thumb):
+                ico_box = tk.Frame(row, bg=bg, width=icon_px, height=icon_px, cursor="hand2")
+                ico_box.pack(side="left", padx=(0, self._s(8)))
+                ico_box.pack_propagate(False)
+                ico_lbl = tk.Label(ico_box, bg=bg, cursor="hand2")
+                ico_lbl.place(relx=0.5, rely=0.5, anchor="center")
+                self._bind_raid_thumb_label(entry, ico_lbl, icon_px, self._aj_photo_refs, "aj")
+                bg_widgets.extend([ico_box, ico_lbl])
+                clickable_widgets.extend([ico_box, ico_lbl])
 
             info_box = tk.Frame(row, bg=bg, cursor="hand2")
             info_box.pack(side="left", fill="x", expand=True)
@@ -1817,6 +1988,7 @@ class HubApp:
             nm = tk.Label(title_line, text=raw_name, bg=bg, fg=COLORS["fg"],
                           font=(FONT_UI, 9, "bold"), anchor="w", cursor="hand2")
             nm.pack(side="left")
+            bg_widgets.extend([info_box, title_line, nm])
             clickable_widgets.extend([info_box, title_line, nm])
 
             if entry is not None:
@@ -1827,10 +1999,12 @@ class HubApp:
                         font=(FONT_UI, 8), anchor="w", cursor="hand2",
                     )
                     sub_lbl.pack(side="left", padx=(self._s(6), 0))
+                    bg_widgets.append(sub_lbl)
                     clickable_widgets.append(sub_lbl)
 
             tags_row = tk.Frame(info_box, bg=bg, cursor="hand2")
             tags_row.pack(fill="x", pady=(self._s(2), 0))
+            bg_widgets.append(tags_row)
             tag_specs: list[tuple[str, str, str]] = [
                 (f"HP {cfg.get('hpMin', 0)}~{cfg.get('hpMax', 100)}%", COLORS["card_alt"], COLORS["fg_sub"]),
                 (f"<{cfg.get('maxPlayers', 30)}人", COLORS["card_alt"], COLORS["fg_sub"]),
@@ -1867,12 +2041,16 @@ class HubApp:
             del_btn.bind("<Button-1>", lambda _e, i=idx: self._delete_aj_raid(i))
             del_btn.bind("<Enter>", lambda _e, b=del_btn: b.configure(fg=COLORS["red_fg"]))
             del_btn.bind("<Leave>", lambda _e, b=del_btn: b.configure(fg=COLORS["muted"]))
+            bg_widgets.append(del_btn)
+
+            self._aj_row_refs.append({"row": row, "bg_widgets": bg_widgets})
 
     def _toggle_aj_raid(self, idx: int, val: bool) -> None:
         raids = self.config.get("autojoin_raid_configs", []) or []
         if 0 <= idx < len(raids):
             raids[idx]["enabled"] = bool(val)
             self.config.set("autojoin_raid_configs", raids)
+            self._last_aj_list_sig = self._aj_list_display_sig()
 
     def _enter_aj_edit(self, idx: int) -> None:
         raids = self.config.get("autojoin_raid_configs", []) or []
@@ -1897,9 +2075,9 @@ class HubApp:
             self._aj_honor_wan_var.set(f"{int(round(mh_wan))}" if abs(mh_wan - round(mh_wan)) < 1e-6 else f"{mh_wan:.2f}".rstrip("0").rstrip("."))
         self.aj_add_btn.configure(text="保存")
         self.aj_cancel_btn.pack(side="left", padx=(self._s(4), 0))
-        self._render_aj_raid_list()
+        self._sync_aj_edit_highlight_inplace()
 
-    def _cancel_aj_edit(self) -> None:
+    def _cancel_aj_edit(self, *, rerender: bool = False) -> None:
         self._aj_edit_idx = -1
         self._aj_pending_quest_id = ""
         self._aj_name_var.set("")
@@ -1913,7 +2091,10 @@ class HubApp:
         self._aj_honor_wan_var.set("0")
         self.aj_add_btn.configure(text="添加")
         self.aj_cancel_btn.pack_forget()
-        self._render_aj_raid_list()
+        if rerender:
+            self._render_aj_raid_list()
+        else:
+            self._sync_aj_edit_highlight_inplace()
 
     def _submit_aj_raid(self) -> None:
         name = self._aj_name_var.get().strip()
@@ -1968,7 +2149,7 @@ class HubApp:
                 upd["questId"] = resolved_qid
             raids[self._aj_edit_idx].update(upd)
             self.config.set("autojoin_raid_configs", raids)
-            self._cancel_aj_edit()
+            self._cancel_aj_edit(rerender=True)
             self.aj_fetch_hint.configure(text=f"已更新：{name}", fg=COLORS["green_fg"])
             return
 
@@ -1980,7 +2161,7 @@ class HubApp:
             "enabled": True, "questId": resolved_qid, **custom_fields,
         })
         self.config.set("autojoin_raid_configs", raids)
-        self._cancel_aj_edit()
+        self._cancel_aj_edit(rerender=True)
         self.aj_fetch_hint.configure(text=f"已添加：{name}", fg=COLORS["green_fg"])
 
     def _delete_aj_raid(self, idx: int) -> None:
@@ -1989,7 +2170,7 @@ class HubApp:
             removed = raids.pop(idx)
             self.config.set("autojoin_raid_configs", raids)
             if self._aj_edit_idx == idx:
-                self._cancel_aj_edit()
+                self._cancel_aj_edit(rerender=True)
             else:
                 if self._aj_edit_idx > idx:
                     self._aj_edit_idx -= 1
@@ -2702,26 +2883,39 @@ class HubApp:
 
     def start_superkey(self, mode: str = "attack") -> None:
         self.engine.superkey.start(mode)
+        self.engine.superkey.clear_timer()
         self._sk_deadline = None
         if self._sk_timer_enabled.get():
             mins = self._commit_sk_timer_minutes()
-            self._sk_deadline = time.monotonic() + mins * 60
+            self.engine.superkey.set_timer(mins)
+            self._sk_deadline = self.engine.superkey._timer_deadline
             self.log.info("SuperKey", f"定时结束：{mins} 分钟后自动停止")
         self._update_sk_countdown()
         self._refresh_ui()
 
     def stop_superkey(self, reason: str = "F8") -> None:
         self._sk_deadline = None
+        self.engine.superkey.clear_timer()
+        if self.engine.autohost.is_active:
+            self.engine.autohost.stop(reason, restore_superkey=False)
         self.engine.superkey.stop(reason)
         self._update_sk_countdown()
         self._refresh_ui()
 
     def _update_sk_countdown(self) -> None:
         txt = ""
-        if self._sk_deadline and self.engine.superkey.enabled:
-            left = self._sk_deadline - time.monotonic()
+        rem, paused = self.engine.superkey.timer_remaining_s()
+        if paused and rem is not None:
+            left = max(0.0, rem)
+            if left >= 3600:
+                txt = f"定时已暂停 {int(left // 3600)}:{int(left % 3600 // 60):02d}:{int(left % 60):02d}（自发中）"
+            else:
+                txt = f"定时已暂停 {int(left // 60):02d}:{int(left % 60):02d}（自发中）"
+        elif rem is not None and self.engine.superkey.enabled:
+            left = rem
             if left <= 0:
                 self._sk_deadline = None
+                self.engine.superkey.clear_timer()
                 stopped_now = self.engine.superkey.request_graceful_stop("定时到")
                 if not stopped_now and self.engine.superkey.is_draining:
                     txt = "定时到 · 等待本场结束"
@@ -2857,11 +3051,16 @@ class HubApp:
             art_s["enhances"], art_s["resets"], art_s["cups_used"], art_s["treasure_used"],
         )
 
+        ah = self.engine.autohost
+        ah_jam_on = bool(self.config.get("autohost_jam_trigger_enabled", False))
+        ah_jam_stat = self.engine.autojoin.get_jam_window_status()
+        ah_tuple = (ah.is_active, ah.is_paused, ah.state_version, ah_jam_on, ah_jam_stat)
+
         ui_key = (
             captcha_on, running, draining, mode_str, connected,
             stats_tuple, dbg, float_vis, loop_on,
             boss_on, sr_tuple, loop_cyc_on,
-            aj_on, aj_vis, aj_ar, aj_fr, aj_stats_tuple, aj_live_tuple, ac_tuple, art_tuple,
+            aj_on, aj_vis, aj_ar, aj_fr, aj_stats_tuple, aj_live_tuple, ah_tuple, ac_tuple, art_tuple,
         )
         if ui_key != self._last_ui_key:
             self._last_ui_key = ui_key
@@ -2887,6 +3086,7 @@ class HubApp:
                 "superkey": (COLORS["yellow"] if draining else (COLORS["cyan"] if self.engine.superkey.mode == "full" else COLORS["accent"])) if running else "",
                 "loop": COLORS["accent"] if loop_on else "",
                 "autojoin": COLORS["accent"] if aj_on else "",
+                "autohost": COLORS["yellow"] if ah.is_paused else (COLORS["cyan"] if ah.is_active else ""),
                 "artifact": COLORS["yellow"] if art.enhancing else "",
                 "autocollect": COLORS["accent"] if ac_on else "",
             }
@@ -2956,6 +3156,12 @@ class HubApp:
             self.aj_visible_toggle.set_value(aj_vis)
             self.aj_autoreturn_toggle.set_value(aj_ar)
             self.aj_fast_refresh_toggle.set_value(aj_fr)
+            self.aj_lockout_toggle.set_value(bool(self.config.get("aj_lockout_buffer_enabled", True)))
+            self.aj_jam_autohost_toggle.set_value(ah_jam_on)
+            j_cnt, j_th, j_win = ah_jam_stat
+            self.aj_jam_status_lbl.configure(
+                text=f"堵车自动自发：{j_cnt}/{j_th} 次（{j_win}分钟内）" + (" · 插播中" if ah.is_active and ah.run_mode == "jam" else "")
+            )
             self.aj_stats_lbl.configure(
                 text=(
                     f"统计：抢入 {ajs['joined']} | 回河道 {ajs['returned']} | "
@@ -3048,14 +3254,20 @@ class HubApp:
 
         if self._active_tab == "farm":
             self.farm_panel.refresh()
+        elif self._active_tab == "special_drops":
+            self.special_drops_panel.refresh()
         elif self._active_tab == "raid_catalog":
             self.raid_catalog_panel.refresh()
+        elif self._active_tab == "autohost":
+            self.autohost_panel.refresh()
 
         cur_db_ver = self.engine.raid_db.version
         if cur_db_ver != self._last_raid_db_ver:
             self._last_raid_db_ver = cur_db_ver
-            self._render_boss_list()
-            self._render_aj_raid_list()
+            if self._boss_list_display_sig() != self._last_boss_list_sig:
+                self._render_boss_list()
+            if self._aj_list_display_sig() != self._last_aj_list_sig:
+                self._render_aj_raid_list()
 
         self.floating.refresh()
 

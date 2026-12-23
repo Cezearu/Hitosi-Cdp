@@ -32,7 +32,8 @@ __all__ = ["AutoCollectModule", "DETECT_COLLECT_JS", "select_collect_target"]
 
 _UNCLAIMED_HASH = "#quest/assist/unclaimed"
 _RESULT_MULTI_HASH = "#result_multi/"
-_RESULT_RAID_RE = re.compile(r"#result_multi/(?:empty/)?([\w-]+)")
+_RESULT_DETAIL_HASH = "#result_multi/detail/"
+_RESULT_RAID_RE = re.compile(r"#result_multi/(?:empty/)?(\d+)")
 
 # 收菜页只读探测（一次评估拿回冲突弹窗、未领取列表与结算宝箱/按钮状态）
 DETECT_COLLECT_JS = r"""
@@ -57,6 +58,7 @@ DETECT_COLLECT_JS = r"""
   let firstRaidId = '';
   let unclaimedCount = 0;
   const unclaimedIds = [];
+  const unclaimedMeta = [];
   if (hash.indexOf('#quest/assist/unclaimed') !== -1) {
     const btns = document.querySelectorAll('.btn-multi-raid.lis-raid[data-href^="result_multi/"]');
     unclaimedCount = btns.length;
@@ -64,7 +66,28 @@ DETECT_COLLECT_JS = r"""
       const dh = b.getAttribute('data-href') || '';
       const parts = dh.split('/');
       if (parts.length >= 2 && parts[1]) {
-        unclaimedIds.push(parts[1]);
+        const rid = parts[1];
+        unclaimedIds.push(rid);
+        let qid = (b.getAttribute('data-quest-id') || '').trim();
+        let cname = (b.getAttribute('data-chapter-name') || '').trim();
+        if (!cname) {
+          const nmEl = b.querySelector('.txt-raid-name, .txt-quest-name, .prt-raid-name, .txt-enemy-name');
+          if (nmEl) cname = (nmEl.textContent || '').trim();
+        }
+        let bossImgId = '';
+        const imgs = b.querySelectorAll('img');
+        for (const im of imgs) {
+          const src = im.getAttribute('src') || '';
+          if (!qid) {
+            const mq = src.match(/\/(?:lobby|quest\/assets\/lobby)\/(\d+)/i);
+            if (mq) qid = mq[1];
+          }
+          if (!bossImgId) {
+            const me = src.match(/\/assets\/enemy\/[sm]\/(\d+)/i);
+            if (me) bossImgId = me[1];
+          }
+        }
+        unclaimedMeta.push({ raidId: rid, questId: qid, chapterName: cname, bossImgId });
       }
     }
     if (unclaimedIds.length > 0) {
@@ -74,7 +97,7 @@ DETECT_COLLECT_JS = r"""
 
   let isEmpty = false;
   let hasBackBtn = false;
-  if (hash.indexOf('#result_multi/') !== -1) {
+  if (hash.indexOf('#result_multi/') !== -1 && hash.indexOf('#result_multi/detail/') === -1) {
     isEmpty = hash.indexOf('/empty') !== -1;
     const backBtn = document.querySelector('.btn-control, .btn-result-ok');
     hasBackBtn = !!(backBtn && vis(backBtn));
@@ -86,6 +109,7 @@ DETECT_COLLECT_JS = r"""
     conflict,
     firstRaidId,
     unclaimedIds,
+    unclaimedMeta,
     unclaimedCount,
     isEmpty,
     hasBackBtn,
@@ -103,9 +127,10 @@ def select_collect_target(targets: list[dict], *, main_target_id: str = "") -> d
     for t in candidates:
         if _UNCLAIMED_HASH in str(t.get("url", "")):
             return t
-    # 2. 次优匹配停留在 #result_multi 的标签页
+    # 2. 次优匹配停留在 #result_multi 的标签页（排除手动翻看的历史详情页 #result_multi/detail/）
     for t in candidates:
-        if _RESULT_MULTI_HASH in str(t.get("url", "")):
+        u = str(t.get("url", ""))
+        if _RESULT_MULTI_HASH in u and _RESULT_DETAIL_HASH not in u:
             return t
     return None
 
@@ -122,12 +147,14 @@ class AutoCollectModule:
         captcha: CaptchaGuard,
         *,
         on_raid_finished: Callable[[str, str], None] | None = None,
+        on_unclaimed_meta: Callable[[list[dict[str, str]]], None] | None = None,
     ) -> None:
         self.main_session = main_session
         self.config = config
         self.log = logger
         self.captcha = captcha
         self._on_raid_finished = on_raid_finished
+        self._on_unclaimed_meta = on_unclaimed_meta
 
         self.session = GbfSession(
             config,
@@ -188,6 +215,9 @@ class AutoCollectModule:
     def unclaimed_url(self) -> str:
         return f"{self.origin}/{_UNCLAIMED_HASH}"
 
+    def set_unclaimed_meta_callback(self, fn: Callable[[list[dict[str, str]]], None] | None) -> None:
+        self._on_unclaimed_meta = fn
+
     def _notify_raid_finished(self, raid_id: str, stage: str) -> None:
         if not raid_id or self._on_raid_finished is None:
             return
@@ -246,7 +276,7 @@ class AutoCollectModule:
 
     def _on_result_index_200(self, path: str) -> None:
         h = self.last_hash or self.session.current_hash
-        if _RESULT_MULTI_HASH in h:
+        if _RESULT_MULTI_HASH in h and _RESULT_DETAIL_HASH not in h:
             self._result_200_for_hash = h
 
     # ---------------- tab creation & binding ----------------
@@ -386,6 +416,12 @@ class AutoCollectModule:
             if first_rid and first_rid not in unclaimed_ids:
                 unclaimed_ids.insert(0, first_rid)
             # 跨标签页即时通知：凡出现在未领取列表的 raidId 均已确认结束
+            raw_meta = info.get("unclaimedMeta")
+            if isinstance(raw_meta, list) and raw_meta and self._on_unclaimed_meta is not None:
+                try:
+                    self._on_unclaimed_meta([m for m in raw_meta if isinstance(m, dict)])
+                except Exception as exc:  # noqa: BLE001
+                    self.log.debug("AutoCollect", f"未领取副本元数据回调异常: {exc}")
             for rid in unclaimed_ids:
                 self._notify_raid_finished(rid, "unclaimed")
 
@@ -427,8 +463,8 @@ class AutoCollectModule:
                     self._busy = False
             return
 
-        # 优先级 3：结算结果页（#result_multi/...）
-        if _RESULT_MULTI_HASH in h:
+        # 优先级 3：结算结果页（#result_multi/...，排除手动翻看的历史详情页 #result_multi/detail/）
+        if _RESULT_MULTI_HASH in h and _RESULT_DETAIL_HASH not in h:
             self._next_refresh_at = None
             if self._result_hash_seen != h:
                 self._result_hash_seen = h
@@ -459,7 +495,8 @@ class AutoCollectModule:
                         time.sleep(delay_s)
                         if not self.enabled or self.captcha.is_active:
                             return
-                        if _RESULT_MULTI_HASH not in (self.session.current_hash or ""):
+                        cur_h = self.session.current_hash or ""
+                        if _RESULT_MULTI_HASH not in cur_h or _RESULT_DETAIL_HASH in cur_h:
                             self.log.debug("AutoCollect", "页面已手动切走，取消自动返回列表")
                             return
                         if self._navigate(self.unclaimed_url, reason="结算完成回未领取列表"):

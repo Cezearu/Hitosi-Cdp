@@ -329,7 +329,11 @@ class LoopModule:
                 and (now - self._last_settled_result_at) < 30.0
                 and stayed >= 0.2
             )
-            if not body_settled and stayed < self.RESULT_STUCK_GRACE_S:
+            grace_s = max(
+                self.RESULT_STUCK_GRACE_S,
+                float(self.config.get("result_wait_timeout_ms", 6000) or 6000) / 1000.0,
+            )
+            if not body_settled and stayed < grace_s:
                 return
             self._acted = True
         self.stats["rescues"] += 1
@@ -337,7 +341,7 @@ class LoopModule:
             self.log.info("Loop", "结算页响应体已入账 → 补跳目标 URL")
             self.navigator.jump_single(self.target_url, reason="结算页入账补跳")
         else:
-            self.log.info("Loop", f"结算页滞留超 {self.RESULT_STUCK_GRACE_S:.1f}s → 补跳目标 URL")
+            self.log.info("Loop", f"结算页滞留超 {grace_s:.1f}s → 补跳目标 URL")
             self.navigator.jump_single(self.target_url, reason="结算页滞留补跳")
 
     def _handle_raid_turn(self, info: dict, cur_hash: str) -> None:

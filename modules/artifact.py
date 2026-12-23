@@ -262,7 +262,8 @@ def decide_artifact_action(
     if s_lv + remaining_ups < t_lv or c_lv >= 5:
         return "reset", 1
 
-    return "enhance", next_checkpoint_lv(c_lv, strategy)
+    max_needed_lv = min(5, c_lv + (t_lv - s_lv))
+    return "enhance", min(next_checkpoint_lv(c_lv, strategy), max_needed_lv)
 
 
 def find_option_index_for_target_lv(
@@ -365,6 +366,7 @@ class ArtifactEnhanceModule:
         self._last_err_log = 0.0
         self._last_preview_at = 0.0
         self._stalled_ticks = 0
+        self._pending_enhance: dict[str, Any] | None = None
 
         self.config.subscribe(self._on_config_changed)
 
@@ -536,6 +538,7 @@ class ArtifactEnhanceModule:
                 self.stats = {"enhances": 0, "resets": 0, "cups_used": 0, "treasure_used": 0}
                 self._persist_stats()
             self._stalled_ticks = 0
+            self._pending_enhance = None
             self._enhancing = True
             self.status_text = f"运行中：冲刺词条 {t_skill} → Lv {t_lv}"
 
@@ -564,6 +567,7 @@ class ArtifactEnhanceModule:
         was = self._enhancing
         self._enhancing = False
         self._locked_artifact_id = ""
+        self._pending_enhance = None
         if was:
             self.status_text = f"已停止：{reason}"
             self.log.info("Artifact", f"圣遗物强化已停止（{reason}）| 统计={self.stats}")
@@ -795,6 +799,7 @@ class ArtifactEnhanceModule:
         # 3. 强化成功全屏动画层 (.prt-cjs-container.show) -> 点击跳过
         cjs = state.get("cjs")
         if cjs:
+            self._pending_enhance = None
             self._stalled_ticks = 0
             self._click_box(cjs, "跳过强化动画")
             self._sleep_interruptible(self._rand_delay_s())
@@ -858,6 +863,7 @@ class ArtifactEnhanceModule:
         # 8a. 若停留在图4强化结果页（含「続けて強化する」按钮），先点继续强化回到素材页
         cont = state.get("continueBtn")
         if cont and cont.get("box"):
+            self._pending_enhance = None
             self._stalled_ticks = 0
             clicked = self._scroll_and_click(state, cont["box"], "続けて強化する")
             self._sleep_interruptible(self._rand_delay_s() if clicked else 0.25)
@@ -867,6 +873,21 @@ class ArtifactEnhanceModule:
         sel = state.get("select")
         use_mat = state.get("useMat")
         if sel and use_mat and use_mat.get("box"):
+            # 防重放确认：上次点击「強化する」后若页面尚未推进，短暂等待而不重复点击，超时停机保护
+            pend = self._pending_enhance
+            if pend is not None:
+                if cur_lv != pend["from_lv"] or cur_id != pend["artifact_id"]:
+                    self._pending_enhance = None
+                else:
+                    waited = time.monotonic() - float(pend["clicked_at"])
+                    if waited < 5.0:
+                        self._sleep_interruptible(0.25)
+                        return
+                    msg = f"点击強化する(Lv{cur_lv}→{pend['to_lv']})超 5s 页面未响应，已停止防止重复扣杯"
+                    self.stop_enhance(msg)
+                    self._notify("圣遗物强化已停止", msg)
+                    return
+
             opt = find_option_index_for_target_lv(sel.get("options") or [], next_lv)
             if opt is None:
                 self.stop_enhance(f"下拉框无 Lv {cur_lv}→{next_lv} 选项（武器杯不足）")
@@ -874,14 +895,18 @@ class ArtifactEnhanceModule:
                 return
             target_opt_idx, cups_needed = opt
 
-            # 校验强化后的杯子保留下限
+            # 校验强化后的杯子保留下限（解析失败 fail-closed，绝不放行扣光库存）
             pair = parse_preview_cup_remaining(sel.get("previewText", ""))
             if pair is not None:
                 rem_after = pair[1]
             elif self.cup_count >= 0:
                 rem_after = self.cup_count - cups_needed
             else:
-                rem_after = min_cups + 1
+                preview_raw = str(sel.get("previewText", "") or "")[:100]
+                msg = f"无法解析武器强化杯余量，为保护下限已停止（preview={preview_raw!r}）"
+                self.stop_enhance(msg)
+                self._notify("圣遗物强化已停止", msg)
+                return
 
             if rem_after < min_cups:
                 msg = f"武器强化杯预计剩余 {rem_after} < 保留下限 {min_cups}，已自动停止"
@@ -911,6 +936,12 @@ class ArtifactEnhanceModule:
             self._stalled_ticks = 0
             clicked = self._scroll_and_click(state, use_mat["box"], f"強化する (Lv{cur_lv}→{next_lv})")
             if clicked:
+                self._pending_enhance = {
+                    "artifact_id": cur_id,
+                    "from_lv": cur_lv,
+                    "to_lv": next_lv,
+                    "clicked_at": time.monotonic(),
+                }
                 self.stats["enhances"] += 1
                 self.stats["cups_used"] += cups_needed
                 if self._locked_artifact_id:
@@ -920,6 +951,7 @@ class ArtifactEnhanceModule:
             else:
                 self._sleep_interruptible(0.25)
             return
+        self._pending_enhance = None
 
         # 8c. 初始素材页（图1）：确保在「アイテム」分页并点击武器强化杯
         tab_item = state.get("tabItem")
@@ -987,7 +1019,16 @@ class ArtifactEnhanceModule:
 
             counts = parse_reset_treasure_counts(body)
             cost = 0
-            if counts is not None:
+            if counts is None:
+                if min_treasure > 0:
+                    cancel = pop.get("cancel")
+                    if cancel and cancel.get("box"):
+                        self._click_box(cancel["box"], "余量解析失败取消重置")
+                    msg = f"无法解析重置素材余量，为保护下限({min_treasure})已取消并停止（body={body[:80]!r}）"
+                    self.stop_enhance(msg)
+                    self._notify("圣遗物强化已停止", msg)
+                    return
+            else:
                 before, after = counts
                 cost = max(0, before - after)
                 self.reset_treasure_count = before

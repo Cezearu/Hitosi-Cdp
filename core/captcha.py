@@ -64,10 +64,6 @@ class CaptchaGuard:
         owner: str | None,
     ) -> bool:
         """更新验证码可见状态，返回 True 表示当前应打断一切自动化动作。"""
-        if "supporter" not in (hash_str or ""):
-            self._reset_if_needed()
-            return False
-
         if not captcha_visible:
             self._reset_if_needed()
             return False

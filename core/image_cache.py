@@ -361,13 +361,26 @@ class ImageCache:
         self,
         thumb_id: str,
         *,
-        size: tuple[int, int] = (64, 36),
+        size: tuple[int, int] = (58, 41),
         on_ready: Callable[[Path], None] | None = None,
     ) -> Path | None:
         url = quest_thumb_url(thumb_id)
         if not url:
             return None
         return self._get_or_fetch("quest", thumb_id, url, size[0], size[1], on_ready)
+
+    def get_url_png(
+        self,
+        url: str,
+        *,
+        size: tuple[int, int] = (204, 62),
+        on_ready: Callable[[Path], None] | None = None,
+    ) -> Path | None:
+        clean = str(url or "").strip()
+        if not clean or not (clean.startswith("http://") or clean.startswith("https://")):
+            return None
+        digest = hashlib.sha1(clean.encode("utf-8")).hexdigest()[:16]
+        return self._get_or_fetch("banner", digest, clean, size[0], size[1], on_ready)
 
     def _get_or_fetch(
         self,

@@ -102,9 +102,14 @@ class Navigator:
             return self._gen == gen
 
     def _navigate_raw(self, url: str) -> bool:
+        if self._is_blocked():
+            return False
         try:
             client = self.session.ensure_connected()
-            client.call("Page.navigate", {"url": url}, timeout=8.0)
+            res = client.call("Page.navigate", {"url": url}, timeout=8.0)
+            if isinstance(res, dict) and res.get("errorText"):
+                self.log.warn("Nav", f"Page.navigate 返回错误 ({url}): {res.get('errorText')}")
+                return False
             self.session.update_location(url=url)
             return True
         except (CdpError, OSError) as exc:
@@ -112,6 +117,8 @@ class Navigator:
             return False
 
     def _reload_raw(self) -> bool:
+        if self._is_blocked():
+            return False
         try:
             client = self.session.ensure_connected()
             client.call("Page.reload", {"ignoreCache": False}, timeout=8.0)
@@ -176,6 +183,9 @@ class Navigator:
             cur_h = self.session.fetch_hash(timeout=2.5)
         except (CdpError, OSError):
             cur_h = self.session.current_hash
+        if not self._is_valid(gen):
+            self._clear_guard(gen)
+            return
         if (not cur_h) or any(k in cur_h for k in ("#result", "supporter", "#raid")):
             self._set_guard(gen, 0.35)
             self._navigate_raw(target_url)
@@ -308,6 +318,9 @@ class Navigator:
                 cur_hash = self.session.fetch_hash(timeout=3.0)
             except (CdpError, OSError):
                 cur_hash = self.session.current_hash
+            if not self._is_valid(gen):
+                self._clear_guard(gen)
+                return
             if "supporter" in cur_hash or "#result" in cur_hash or cur_hash == "":
                 self.log.debug("Nav", f"Jump#2 -> {url} (cur={cur_hash})")
                 self._navigate_raw(url)
@@ -341,6 +354,9 @@ class Navigator:
                     cur = self.session.fetch_hash(timeout=3.0)
                 except (CdpError, OSError):
                     cur = self.session.current_hash
+                if not self._is_valid(gen):
+                    self._clear_guard(gen)
+                    return
                 if cur != expected_hash:
                     self.log.debug(
                         "Nav",

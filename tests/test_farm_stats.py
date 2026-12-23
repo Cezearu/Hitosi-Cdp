@@ -263,6 +263,193 @@ class FarmStatsTests(unittest.TestCase):
         self.assertTrue(convert_to_png_gdiplus(_make_png_32x32(), out, max_w=24, max_h=24))
         self.assertEqual(out.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
+    def test_cross_device_settlement_backfills_quest_and_ignores_detail_page(self) -> None:
+        """手机进本、电脑收菜（未见过 start.json）时从结算包补记副本击杀；历史详情 /detail/ 绝不污染统计。"""
+        from core.raid_db import RaidCatalog
+
+        raid_db = RaidCatalog(Path(self._tmp.name) / "raid_catalog.json", logger=self.log)
+        raid_db._merge_entry_unlocked(  # noqa: SLF001
+            {
+                "quest_id": "305701",
+                "chapter_name": "ヴェルサシアＨＬ",
+                "boss_names": ["Lv350 ヴェルサシア"],
+                "boss_img_id": "6109901",
+                "ap": 100,
+            },
+            source="test",
+            priority=4,
+        )
+        self.farm._raid_db = raid_db  # noqa: SLF001
+
+        # 1. 跨端结算（仅有 resultmulti/content/index，从未收到 start.json）→ 补记 1 次副本击杀 + 掉落入账
+        self.farm.on_api_json(
+            ApiJsonEvent(
+                url="https://game.granbluefantasy.jp/resultmulti/content/index/47619250839",
+                path="/resultmulti/content/index/47619250839",
+                request_data=None,
+                response_data={
+                    "option": {
+                        "result_data": {
+                            "quest_id": "305701",
+                            "rewards": {
+                                "reward_list": {
+                                    "1": [
+                                        {"type": "item/article", "id": "619", "count": 10, "name": "ヴェルサシアの角"}
+                                    ]
+                                },
+                                "artifact_list": [],
+                            },
+                        }
+                    }
+                },
+            )
+        )
+        agg = self.farm.aggregate("today")
+        self.assertEqual(len(agg["quests"]), 1)
+        self.assertEqual(agg["quests"][0]["questId"], "305701")
+        self.assertEqual(agg["quests"][0]["bossName"], "Lv350 ヴェルサシア")
+        self.assertEqual(agg["quests"][0]["bossImgId"], "6109901")
+        self.assertEqual(agg["quests"][0]["count"], 1)
+        self.assertEqual(agg["rewards"][0]["count"], 10)
+
+        # 2. 即使后续同 raid_id 再次收到 start.json 或重复结算，也绝不重复计次
+        self.farm.on_api_json(
+            ApiJsonEvent(
+                url="https://game.granbluefantasy.jp/rest/multiraid/start.json",
+                path="/rest/multiraid/start.json",
+                request_data=None,
+                response_data={"raid_id": 47619250839, "quest_id": 305701},
+            )
+        )
+        self.assertEqual(self.farm.aggregate("today")["quests"][0]["count"], 1)
+
+        # 3. 仅有 URL 编码 HTML data（无 JSON quest_id）时亦能提取并按 Boss 名反查补记
+        self.farm.on_api_json(
+            ApiJsonEvent(
+                url="https://game.granbluefantasy.jp/resultmulti/content/index/47619250999",
+                path="/resultmulti/content/index/47619250999",
+                request_data=None,
+                response_data={
+                    "data": "%3Cdiv%20class%3D%22txt-quest-name%22%3E%E3%83%B4%E3%82%A7%E3%83%AB%E3%82%B5%E3%82%B7%E3%82%A2%EF%BC%A8%EF%BC%AC%3C%2Fdiv%3E",
+                    "option": {
+                        "result_data": {
+                            "rewards": {
+                                "reward_list": {"1": [{"type": "item/article", "id": "619", "count": 2}]},
+                                "artifact_list": [],
+                            }
+                        }
+                    },
+                },
+            )
+        )
+        self.assertEqual(self.farm.aggregate("today")["quests"][0]["count"], 2)
+
+        # 4. 翻看历史结算详情 /resultmulti/content/detail/<id> 绝不计入今日掉落或击杀
+        self.farm.on_api_json(
+            ApiJsonEvent(
+                url="https://game.granbluefantasy.jp/resultmulti/content/detail/47610000001",
+                path="/resultmulti/content/detail/47610000001",
+                request_data=None,
+                response_data={
+                    "option": {
+                        "result_data": {
+                            "quest_id": "305701",
+                            "rewards": {
+                                "reward_list": {"1": [{"type": "item/article", "id": "619", "count": 99}]},
+                                "artifact_list": [],
+                            },
+                        }
+                    }
+                },
+            )
+        )
+        agg_after = self.farm.aggregate("today")
+        self.assertEqual(agg_after["quests"][0]["count"], 2)
+        self.assertEqual(agg_after["rewards"][0]["count"], 12)
+
+    def test_pinned_outer_display_and_farm_panel_collapse_controls(self) -> None:
+        """掉落物默认仅展示出货通知与右键外层固定项；展开后可见全部，左键改通知、右键改外层展示。"""
+        import tkinter as tk
+        from core.image_cache import ImageCache
+        from ui.farm_panel import FarmPanel
+
+        # 仅将 FFJ 登记至出货通知
+        self.farm.add_watch_item(key="item/evolution_20004", img_id="item/evolution/m/20004", name="ヒヒイロカネ")
+        # 结算产出 3 种掉落：FFJ(已通知)、角(普通)、沙漏(普通)
+        self.farm.on_api_json(
+            ApiJsonEvent(
+                url="https://game.granbluefantasy.jp/resultmulti/content/index/47592088801",
+                path="/resultmulti/content/index/47592088801",
+                request_data=None,
+                response_data={
+                    "option": {
+                        "result_data": {
+                            "rewards": {
+                                "reward_list": {
+                                    "1": [
+                                        {"type": "item/article", "id": 79, "thumbnail_img": "79", "name": "バハムートの角", "count": 4},
+                                        {"type": "item/article", "id": 215, "thumbnail_img": "215", "name": "刻の流砂", "count": 1},
+                                    ],
+                                    "11": [
+                                        {"type": "item/evolution", "id": 20004, "thumbnail_img": "20004", "name": "ヒヒイロカネ", "count": 1},
+                                    ],
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        )
+        # 仅 FFJ 触发出货通知
+        self.assertEqual(len(self.win_notifies), 1)
+        self.assertIn("ヒヒイロカネ", self.win_notifies[0][1])
+
+        cache = ImageCache(Path(self._tmp.name) / "img_cache", self.log)
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                panel = FarmPanel(root, self.farm, cache, self.cfg)
+                # 1. 默认折叠态：外层仅显示出货通知中的 FFJ
+                self.assertFalse(panel._rewards_expanded)  # noqa: SLF001
+                self.assertEqual(list(panel._reward_cells.keys()), ["item/evolution_20004"])  # noqa: SLF001
+                self.assertIn("展开全部 (3)", panel.expand_rewards_btn.cget("text"))
+
+                # 2. 点击展开按钮：展示当日全部 3 种掉落
+                panel._toggle_rewards_expanded()  # noqa: SLF001
+                self.assertTrue(panel._rewards_expanded)  # noqa: SLF001
+                self.assertEqual(
+                    set(panel._reward_cells.keys()),  # noqa: SLF001
+                    {"item/evolution_20004", "item/article_79", "item/article_215"},
+                )
+
+                # 3. 右键「バハムートの角」：加入外层默认显示，但不加入出货通知
+                panel._on_toggle_pinned_by_key("item/article_79")  # noqa: SLF001
+                self.assertTrue(self.farm.is_pinned(key="item/article_79"))
+                self.assertFalse(self.farm.is_watched(key="item/article_79"))
+
+                # 4. 左键「刻の流砂」：加入出货通知
+                panel._on_toggle_watch_by_key("item/article_215")  # noqa: SLF001
+                self.assertTrue(self.farm.is_watched(key="item/article_215"))
+                self.assertFalse(self.farm.is_pinned(key="item/article_215"))
+
+                # 5. 收起后：FFJ(通知)、流砂(通知)、角(外层默认显示) 均在外层展示
+                panel._toggle_rewards_expanded()  # noqa: SLF001
+                self.assertFalse(panel._rewards_expanded)  # noqa: SLF001
+                self.assertEqual(
+                    set(panel._reward_cells.keys()),  # noqa: SLF001
+                    {"item/evolution_20004", "item/article_79", "item/article_215"},
+                )
+
+                # 6. 折叠态下再次右键「バハムートの角」取消外层显示 -> 立即从外层收起
+                panel._on_toggle_pinned_by_key("item/article_79")  # noqa: SLF001
+                self.assertFalse(self.farm.is_pinned(key="item/article_79"))
+                self.assertNotIn("item/article_79", panel._reward_cells)  # noqa: SLF001
+            finally:
+                root.destroy()
+        finally:
+            cache.stop()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

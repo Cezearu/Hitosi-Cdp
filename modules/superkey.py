@@ -31,7 +31,7 @@ from core.config import ConfigStore
 from core.logger import LogBus
 from core.navigator import Navigator
 from core.network_bus import BattleActionEvent, NetworkBus
-from core.pngmini import decode_png
+from core.pngmini import png_rect_average_rgb
 from core.session import GbfSession
 
 __all__ = ["BattleCtx", "SuperKeyModule", "DETECT_PAGE_JS"]
@@ -92,11 +92,11 @@ DETECT_PAGE_JS = r"""
     const staminaAfter = isNaN(bpAfterRaw) ? null : bpAfterRaw;
     let ok = null;
     if (!captcha) {
-      for (const el of document.querySelectorAll('.btn-usual-ok.se-quest-start')) {
+      for (const el of document.querySelectorAll('.btn-usual-ok.se-quest-start, .prt-btn-deck .btn-usual-ok')) {
         const r = el.getBoundingClientRect();
         if (r.width < 10 || r.height < 10) continue;
         const cs = getComputedStyle(el);
-        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) continue;
         if (cs.pointerEvents === 'none') continue;
         if (el.classList.contains('disable') || el.classList.contains('btn-disable')) continue;
         if (el.getAttribute('aria-disabled') === 'true') continue;
@@ -324,7 +324,17 @@ DETECT_READY_JS = r"""
       }
     }
   }
-  return JSON.stringify({ hash, ready, tap, auto, vw: innerWidth, vh: innerHeight });
+  let captcha = false;
+  for (const el of document.querySelectorAll('.prt-popup-header')) {
+    const r = el.getBoundingClientRect();
+    if (r.width > 10 && r.height > 10 && vis(el)) {
+      if ((el.textContent || '').indexOf('画像認証') !== -1) {
+        captcha = true;
+        break;
+      }
+    }
+  }
+  return JSON.stringify({ hash, href: location.href || '', ready, tap, auto, captcha, vw: innerWidth, vh: innerHeight });
 })()
 """
 
@@ -421,6 +431,128 @@ SCROLL_SEED_BTN_JS = r"""
 })()
 """
 
+# 战斗页「救援依頼（放野）」入口按钮与弹窗确认按钮只读探测（并记录弹窗按钮清单便于实机校验）
+DETECT_BACKUP_JS = r"""
+(() => {
+  const hash = location.hash || '';
+  const vis = el => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return r.width > 8 && r.height > 8
+      && cs.display !== 'none' && cs.visibility !== 'hidden'
+      && parseFloat(cs.opacity || '1') > 0 && cs.pointerEvents !== 'none';
+  };
+  const toBox = el => {
+    if (!vis(el)) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.left, y: r.top, w: r.width, h: r.height, cls: String(el.className || '').trim().slice(0, 60) };
+  };
+
+  let entryBtn = null;
+  for (const sel of ['.btn-assist', '[class*="btn-assist"]']) {
+    for (const el of document.querySelectorAll(sel)) {
+      const cls = String(el.className || '');
+      if (/(disable|off)/i.test(cls)) continue;
+      const box = toBox(el);
+      if (box) { entryBtn = box; break; }
+    }
+    if (entryBtn) break;
+  }
+
+  let continuePopup = false;
+  let cheerDismissBtn = null;
+  let popup = null;
+  for (const hdr of document.querySelectorAll('.prt-popup-header')) {
+    if (!vis(hdr)) continue;
+    const htxt = (hdr.textContent || '').replace(/\s+/g, ' ').trim();
+    if (htxt.indexOf('コンティニュー') !== -1) {
+      continuePopup = true;
+      continue;
+    }
+    const root = hdr.closest('.popup-view-root, .pop-usual, .pop-raid-assist') || hdr.parentElement;
+    const bodyEl = root ? root.querySelector('.prt-popup-body') : null;
+    const btxt = bodyEl ? (bodyEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+    if (htxt.indexOf('参戦メンバーの応援') !== -1 && root && !cheerDismissBtn) {
+      const cancelEl = root.querySelector('.btn-usual-cancel, .btn-usual-close');
+      const cbox = toBox(cancelEl);
+      if (cbox) cheerDismissBtn = cbox;
+      continue;
+    }
+    if (htxt.indexOf('応援') !== -1 && btxt.indexOf('応援しました') !== -1 && root && !cheerDismissBtn) {
+      const okEl = root.querySelector('.btn-usual-ok, .btn-usual-close, .btn-usual-cancel');
+      const obox = toBox(okEl);
+      if (obox) cheerDismissBtn = obox;
+      continue;
+    }
+    if (htxt.indexOf('救援') === -1) continue;
+    const btns = [];
+    let confirmBtn = null;
+    let closeBtn = null;
+    const isDone = (
+      btxt.indexOf('送りました') !== -1
+      || btxt.indexOf('送信しました') !== -1
+      || btxt.indexOf('依頼しました') !== -1
+      || btxt.indexOf('出しました') !== -1
+    );
+    const unavailable = !isDone && (
+      btxt.indexOf('できません') !== -1
+      || btxt.indexOf('送れません') !== -1
+      || btxt.indexOf('依頼できません') !== -1
+      || /あと\s*\d+\s*分/.test(btxt)
+    );
+    if (root) {
+      const seen = new Set();
+      for (const b of root.querySelectorAll('.btn-usual-text, .btn-usual-ok, .btn-usual-close, .btn-usual-cancel, [class*="btn-"]')) {
+        if (seen.has(b) || !vis(b)) continue;
+        seen.add(b);
+        const cls = String(b.className || '').trim();
+        const txt = (b.textContent || '').replace(/\s+/g, ' ').trim();
+        const box = toBox(b);
+        if (!box) continue;
+        btns.push({ cls: cls.slice(0, 50), text: txt.slice(0, 30) });
+        if (/(close|cancel)/i.test(cls)) {
+          if (!closeBtn) closeBtn = box;
+          continue;
+        }
+        if (/(disable)/i.test(cls)) continue;
+        if (!unavailable && (txt.indexOf('救援依頼') !== -1 || txt.indexOf('依頼') !== -1 || /btn-usual-text|btn-usual-ok/i.test(cls))) {
+          if (!confirmBtn) confirmBtn = box;
+        }
+      }
+    }
+    popup = { header: htxt, body: btxt.slice(0, 140), isDone, unavailable, confirmBtn, closeBtn, btns: btns.slice(0, 8) };
+    break;
+  }
+
+  return JSON.stringify({ hash, entryBtn, popup, continuePopup, cheerDismissBtn, vw: innerWidth, vh: innerHeight });
+})()
+"""
+
+# 放野弹窗按钮超出视口时平滑滚入视野中心
+SCROLL_BACKUP_BTN_JS = r"""
+(() => {
+  for (const hdr of document.querySelectorAll('.prt-popup-header')) {
+    const cs = getComputedStyle(hdr);
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    if ((hdr.textContent || '').indexOf('救援') === -1) continue;
+    const root = hdr.closest('.popup-view-root, .pop-usual, .pop-raid-assist') || hdr.parentElement;
+    if (!root) continue;
+    const target = root.querySelector('.btn-usual-text, .btn-usual-ok');
+    if (target) {
+      target.scrollIntoView({ block: 'center', inline: 'nearest' });
+      return true;
+    }
+  }
+  const entry = document.querySelector('.btn-assist');
+  if (entry) {
+    entry.scrollIntoView({ block: 'center', inline: 'nearest' });
+    return true;
+  }
+  return false;
+})()
+"""
+
 _SUPPORTER_RAID_RE = re.compile(r"supporter_raid", re.I)
 _MULTI_RAID_ID_RE = re.compile(r"#raid_multi/(\d+)")
 _ANY_RAID_ID_RE = re.compile(r"#raid(?:_multi)?/([\w-]+)", re.I)
@@ -465,6 +597,7 @@ class SuperKeyModule:
         navigator: Navigator,
         captcha: CaptchaGuard,
         network: NetworkBus | None = None,
+        is_autohost_active: Callable[[], bool] | None = None,
     ) -> None:
         self.session = session
         self.config = config
@@ -472,14 +605,21 @@ class SuperKeyModule:
         self.navigator = navigator
         self.captcha = captcha
         self.network = network
+        self._is_autohost_active = is_autohost_active or (lambda: False)
 
         self.enabled = False
         self.mode = "attack"  # "attack" | "full"
         self.auto_bp = True
         self.dry_run = False
-        # 由 AutoJoin 主动串联补豆时置 True，避免被动 _handle_extra 重复点击
+        # 由 AutoJoin 主动串联补豆 / AutoHost 放野点击时置 True，避免常规点击撞车
         self.external_bp_flow_active = False
+        self.external_backup_flow_active = False
         self._bp_override_enabled = False
+
+        # 定时结束倒计时状态（支持自动自发插播期间冻结暂停与回归后继续倒计时）
+        self._timer_lock = threading.Lock()
+        self._timer_deadline: float | None = None
+        self._timer_paused_remaining_s: float | None = None
 
         # 自动胜利信独立状态（不依赖 SuperKey 启动 / 不依赖河道加入总开关，按 raid_id 防重复）
         self._cheer_lock = threading.Lock()
@@ -524,6 +664,55 @@ class SuperKeyModule:
         self.session.add_hash_listener(self._on_hash_changed)
         if self.network is not None:
             self.network.subscribe_battle_action(self._on_battle_action)
+
+    def set_autohost_active_checker(self, fn: Callable[[], bool]) -> None:
+        self._is_autohost_active = fn
+
+    # ---------------- 定时倒计时（支持自动自发插播冻结与恢复） ----------------
+
+    def set_timer(self, minutes: float) -> None:
+        secs = max(1.0, float(minutes) * 60.0)
+        with self._timer_lock:
+            self._timer_deadline = time.monotonic() + secs
+            self._timer_paused_remaining_s = None
+
+    def clear_timer(self) -> None:
+        with self._timer_lock:
+            self._timer_deadline = None
+            self._timer_paused_remaining_s = None
+
+    def pause_timer(self, reason: str = "") -> float | None:
+        with self._timer_lock:
+            if self._timer_paused_remaining_s is not None:
+                return self._timer_paused_remaining_s
+            if self._timer_deadline is None:
+                return None
+            rem = max(0.0, self._timer_deadline - time.monotonic())
+            self._timer_paused_remaining_s = rem
+            self._timer_deadline = None
+        if reason:
+            self.log.info("SuperKey", f"定时倒计时已暂停（剩余 {int(rem // 60):02d}:{int(rem % 60):02d}，原因：{reason}）")
+        return rem
+
+    def resume_timer(self, reason: str = "") -> float | None:
+        with self._timer_lock:
+            rem = self._timer_paused_remaining_s
+            if rem is None:
+                return None
+            self._timer_deadline = time.monotonic() + max(0.0, rem)
+            self._timer_paused_remaining_s = None
+        if reason:
+            self.log.info("SuperKey", f"定时倒计时已恢复（剩余 {int(rem // 60):02d}:{int(rem % 60):02d}，原因：{reason}）")
+        return rem
+
+    def timer_remaining_s(self) -> tuple[float | None, bool]:
+        """返回 (剩余秒数或None, 是否处于暂停冻结状态)。"""
+        with self._timer_lock:
+            if self._timer_paused_remaining_s is not None:
+                return self._timer_paused_remaining_s, True
+            if self._timer_deadline is not None:
+                return self._timer_deadline - time.monotonic(), False
+            return None, False
 
     # ---------------- 自动胜利信（独立下属功能） ----------------
 
@@ -679,8 +868,14 @@ class SuperKeyModule:
 
     def _on_battle_action(self, ev: BattleActionEvent) -> None:
         """监听战斗动作回包：1) 自动胜利信团灭 F5；2) 定时收尾期间检测终局 WIN / 团灭 / 结算跳转即彻底停止。"""
-        # 1. 自动胜利信（独立于 SuperKey 开关状态）
-        if ev.has_lose and not ev.has_win and self.auto_cheer_enabled and not self.captcha.is_active:
+        # 1. 自动胜利信（独立于 SuperKey 开关状态；自动自发运行期间让位防干扰）
+        if (
+            ev.has_lose
+            and not ev.has_win
+            and self.auto_cheer_enabled
+            and not self.captcha.is_active
+            and not self._is_autohost_active()
+        ):
             cur_hash = self.session.current_hash or ""
             if "#raid_multi/" in cur_hash and "#result" not in cur_hash:
                 raid_id = str(ev.raid_id or self._extract_multi_raid_id(cur_hash) or "").strip()
@@ -777,7 +972,7 @@ class SuperKeyModule:
         if "コンティニュー" in popup_hdr:
             return True
 
-        if not self.auto_cheer_enabled or self.captcha.is_active or self.navigator.is_navigating:
+        if not self.auto_cheer_enabled or self.captcha.is_active or self.navigator.is_navigating or self._is_autohost_active():
             return False
 
         raid_id = self._extract_multi_raid_id(str(info.get("hash") or ""))
@@ -829,6 +1024,7 @@ class SuperKeyModule:
         was = self.enabled
         self.enabled = False
         self._stop_flag = True
+        self._bp_stop_requested = True
         ctx = self.active_battle
         if ctx is not None and ctx.state == BattleCtx.READY_TAP:
             ctx.state = BattleCtx.FIGHTING if ctx.acted else BattleCtx.LOADING
@@ -843,11 +1039,13 @@ class SuperKeyModule:
         """统一打断判定：未启用 / 手动停止 / 验证码最高优先级冻结 / 正在导航。"""
         if self.captcha.is_active:
             return True
-        if self._bp_override_enabled:
-            return False
-        if not self.enabled or self._stop_flag:
-            return True
         if self.navigator.is_navigating:
+            return True
+        if self.external_backup_flow_active:
+            return False
+        if self._bp_override_enabled:
+            return bool(getattr(self, "_bp_stop_requested", False))
+        if not self.enabled or self._stop_flag:
             return True
         return False
 
@@ -1000,40 +1198,42 @@ class SuperKeyModule:
     # ---------------- FULL 像素亮度判定 ----------------
 
     def full_button_score(self, box: dict, viewport_w: float | None = None) -> tuple[tuple[int, int, int], int]:
-        x0, y0, bw, bh = float(box["x"]), float(box["y"]), float(box["w"]), float(box["h"])
-        sx = float(box.get("sx", 0.0) or 0.0)
-        sy = float(box.get("sy", 0.0) or 0.0)
-        clip_x = max(0.0, sx + x0 + bw * 0.15)
-        clip_y = max(0.0, sy + y0 + bh * 0.25)
-        clip_w = max(2.0, bw * 0.70)
-        clip_h = max(2.0, bh * 0.55)
+        """截整屏（不带 clip，避免 Chrome 改写视口导致画面闪 1~2 帧及 CSS zoom 坐标偏移），
+        按实际截图宽度与视口宽度比例换算按钮内部 70%×55% 区域，早停解码并计算平均 RGB 与亮度。"""
         raw = self._client().call(
             "Page.captureScreenshot",
-            {
-                "format": "png",
-                "clip": {
-                    "x": clip_x,
-                    "y": clip_y,
-                    "width": clip_w,
-                    "height": clip_h,
-                    "scale": 1,
-                },
-            },
+            {"format": "png"},
             timeout=8,
         )
         png_bytes = base64.b64decode(raw["data"])
         if png_bytes[:8] != b"\x89PNG\r\n\x1a\n" or len(png_bytes) < 24:
             raise ValueError("invalid png header")
 
-        w, h, rgb = decode_png(png_bytes)
-        n = w * h
-        if n <= 0 or len(rgb) < n * 3:
+        img_w = int.from_bytes(png_bytes[16:20], "big")
+        img_h = int.from_bytes(png_bytes[20:24], "big")
+        if img_w <= 0 or img_h <= 0:
             return (0, 0, 0), 0
-        tot_r = sum(rgb[0:n * 3:3])
-        tot_g = sum(rgb[1:n * 3:3])
-        tot_b = sum(rgb[2:n * 3:3])
-        avg = (round(tot_r / n), round(tot_g / n), round(tot_b / n))
-        return avg, round(sum(avg) / 3)
+
+        vw = float(viewport_w) if viewport_w and float(viewport_w) > 0 else float(img_w)
+        scale = img_w / vw
+        x0, y0, bw, bh = float(box["x"]), float(box["y"]), float(box["w"]), float(box["h"])
+        raw_left = int(x0 * scale + bw * scale * 0.15)
+        raw_right = int((x0 + bw) * scale - bw * scale * 0.15)
+        raw_top = int(y0 * scale + bh * scale * 0.25)
+        raw_bottom = int((y0 + bh) * scale - bh * scale * 0.20)
+        if raw_right <= raw_left:
+            raw_right = raw_left + 1
+        if raw_bottom <= raw_top:
+            raw_bottom = raw_top + 1
+
+        left = max(0, min(img_w, raw_left))
+        right = max(0, min(img_w, raw_right))
+        top = max(0, min(img_h, raw_top))
+        bottom = max(0, min(img_h, raw_bottom))
+        if left >= right or top >= bottom:
+            return (0, 0, 0), 0
+
+        return png_rect_average_rgb(png_bytes, left, top, right, bottom)
 
     # ---------------- 阶段动作 ----------------
 
@@ -1164,6 +1364,7 @@ class SuperKeyModule:
         """在 #quest/assist 或 #quest/extra 页面执行纯 CDP 键鼠吃 ソウルシード 补满 BP，返回是否确认完成。"""
         prev_override = self._bp_override_enabled
         if allow_when_disabled:
+            self._bp_stop_requested = False
             self._bp_override_enabled = True
         try:
             return self._refill_bp_inner(
@@ -1324,6 +1525,181 @@ class SuperKeyModule:
                 time.sleep(0.25)
         return True
 
+    # ---------------- 自动放野（纯 CDP 键鼠两步点击 + 弹窗 DOM 日志探测） ----------------
+
+    def request_backup(self, *, expected_raid_id: str = "", dismiss_cheer_popup: bool = False) -> bool:
+        """在多人战斗页执行纯键鼠两步放野（点击救援依頼入口 → 点击弹窗确认），并记录 DOM 按钮线索。"""
+        if self.captcha.is_active or self.navigator.is_navigating:
+            return False
+        if self.dry_run:
+            return True
+
+        self.external_backup_flow_active = True
+        try:
+            data = self.session.eval_json(DETECT_BACKUP_JS, timeout=4.0)
+            cur_hash = str(data.get("hash") or "")
+            if expected_raid_id and expected_raid_id not in cur_hash:
+                return False
+            if data.get("continuePopup"):
+                self.log.info("SuperKey", "自动放野跳过：当前存在大红续关弹窗（严禁碰弹窗）")
+                return False
+
+            popup = data.get("popup")
+            vw, vh = data.get("vw"), data.get("vh")
+
+            # 团灭回访补援时，若「参戦メンバーの応援」/「応援」弹窗遮挡救援按钮，先点取消/关闭露出 .btn-assist（绝不碰コンティニュー）
+            if dismiss_cheer_popup and not popup and data.get("cheerDismissBtn"):
+                cbox = data["cheerDismissBtn"]
+                dx, dy = self.pick_point(cbox, inset=0.18, vw=vw, vh=vh)
+                self.move_smooth(dx, dy, random.uniform(100.0, 180.0))
+                if self.captcha.is_active or self.navigator.is_navigating:
+                    return False
+                self.click(dx, dy, hold_ms=30.0)
+                self.log.info("SuperKey", f"自动放野前置：已关闭应援遮挡弹窗 ({cbox.get('cls', '')}) @ ({dx:.0f},{dy:.0f})")
+                time.sleep(0.35)
+                data = self.session.eval_json(DETECT_BACKUP_JS, timeout=4.0)
+                cur_hash = str(data.get("hash") or "")
+                if expected_raid_id and expected_raid_id not in cur_hash:
+                    return False
+                if data.get("continuePopup"):
+                    self.log.info("SuperKey", "自动放野跳过：关闭应援弹窗后出现大红续关弹窗（严禁碰弹窗）")
+                    return False
+                popup = data.get("popup")
+                vw, vh = data.get("vw"), data.get("vh")
+
+            # 第一步：若救援弹窗尚未打开，点击 .btn-assist 打开弹窗
+            if not popup:
+                entry_btn = data.get("entryBtn")
+                if not entry_btn:
+                    self.log.warn("SuperKey", "自动放野跳过：当前战斗页未找到可见的救援依頼按钮 (.btn-assist)")
+                    return False
+                if vh and (entry_btn["y"] < 8 or entry_btn["y"] + entry_btn["h"] > vh - 8):
+                    try:
+                        self._client().evaluate(SCROLL_BACKUP_BTN_JS, timeout=3.0)
+                        time.sleep(0.20)
+                        data = self.session.eval_json(DETECT_BACKUP_JS, timeout=4.0)
+                        entry_btn = data.get("entryBtn") or entry_btn
+                        vw, vh = data.get("vw"), data.get("vh")
+                    except (CdpError, OSError):
+                        pass
+                px, py = self.pick_point(entry_btn, inset=0.15, vw=vw, vh=vh)
+                self.move_smooth(px, py, random.uniform(120.0, 220.0))
+                if self.captcha.is_active or self.navigator.is_navigating:
+                    return False
+                self.click(px, py, hold_ms=35.0)
+                self.log.info("SuperKey", f"自动放野①：已点击救援入口 ({entry_btn.get('cls', '')}) @ ({px:.0f},{py:.0f})")
+
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    if self.captcha.is_active or self.navigator.is_navigating:
+                        return False
+                    time.sleep(0.18)
+                    data = self.session.eval_json(DETECT_BACKUP_JS, timeout=4.0)
+                    popup = data.get("popup")
+                    vw, vh = data.get("vw"), data.get("vh")
+                    if popup:
+                        break
+
+            if not popup:
+                self.log.warn("SuperKey", "自动放野未确认：点击救援按钮后 4s 内未出现救援弹窗")
+                return False
+
+            self.log.info(
+                "BackupProbe",
+                f"放野弹窗探测 header={popup.get('header', '')!r} vh={vh} confirm={popup.get('confirmBtn')} btns={popup.get('btns', [])}",
+            )
+
+            if popup.get("unavailable"):
+                self.log.info("SuperKey", f"自动放野跳过：当前救援冷却中或不可发送（{popup.get('body', '')[:60]}）")
+                return False
+
+            # 第二步：点击弹窗内救援依頼确认按钮（等弹窗展开动画稳定后重读坐标，超出视口则先滚入视野，最多 2 次尝试）
+            confirmed = False
+            if not popup.get("isDone"):
+                time.sleep(0.38)
+                try:
+                    settled = self.session.eval_json(DETECT_BACKUP_JS, timeout=4.0)
+                    if settled.get("popup"):
+                        popup = settled["popup"]
+                        vw, vh = settled.get("vw"), settled.get("vh")
+                except (CdpError, OSError):
+                    pass
+                for attempt in range(1, 3):
+                    confirm_btn = popup.get("confirmBtn")
+                    if not confirm_btn:
+                        self.log.warn("SuperKey", "自动放野中止：救援弹窗内未识别到确认按钮（请查看 BackupProbe 日志）")
+                        return False
+                    if vh and (confirm_btn["y"] < 8 or confirm_btn["y"] + confirm_btn["h"] > vh - 8):
+                        try:
+                            self._client().evaluate(SCROLL_BACKUP_BTN_JS, timeout=3.0)
+                            time.sleep(0.24)
+                            refreshed = self.session.eval_json(DETECT_BACKUP_JS, timeout=4.0)
+                            if refreshed.get("popup"):
+                                popup = refreshed["popup"]
+                                confirm_btn = popup.get("confirmBtn") or confirm_btn
+                                vw, vh = refreshed.get("vw"), refreshed.get("vh")
+                        except (CdpError, OSError):
+                            pass
+
+                    time.sleep(random.uniform(0.22, 0.40))
+                    cx, cy = self.pick_point(confirm_btn, inset=0.18, vw=vw, vh=vh)
+                    self.move_smooth(cx, cy, random.uniform(120.0, 220.0))
+                    if self.captcha.is_active or self.navigator.is_navigating:
+                        return False
+                    self.click(cx, cy, hold_ms=40.0 if attempt == 1 else 50.0)
+                    self.log.info(
+                        "SuperKey",
+                        f"自动放野②：已点击确认按钮第 {attempt} 次 ({confirm_btn.get('cls', '')}) @ ({cx:.0f},{cy:.0f}) [vh={vh}]",
+                    )
+
+                    # 等待完成提示窗（救援依頼を送りました！）或弹窗关闭
+                    deadline2 = time.monotonic() + (2.5 if attempt == 1 else 3.5)
+                    while time.monotonic() < deadline2:
+                        if self.captcha.is_active or self.navigator.is_navigating:
+                            return False
+                        time.sleep(0.22)
+                        d2 = self.session.eval_json(DETECT_BACKUP_JS, timeout=4.0)
+                        p2 = d2.get("popup")
+                        vw, vh = d2.get("vw"), d2.get("vh")
+                        if not p2:
+                            confirmed = True
+                            break
+                        if p2.get("isDone"):
+                            confirmed = True
+                            ok_b = p2.get("confirmBtn") or p2.get("closeBtn")
+                            if ok_b:
+                                if vh and (ok_b["y"] < 8 or ok_b["y"] + ok_b["h"] > vh - 8):
+                                    try:
+                                        self._client().evaluate(SCROLL_BACKUP_BTN_JS, timeout=3.0)
+                                        time.sleep(0.20)
+                                        d3 = self.session.eval_json(DETECT_BACKUP_JS, timeout=4.0)
+                                        p3 = d3.get("popup") or {}
+                                        ok_b = p3.get("confirmBtn") or p3.get("closeBtn") or ok_b
+                                        vw, vh = d3.get("vw"), d3.get("vh")
+                                    except (CdpError, OSError):
+                                        pass
+                                ox, oy = self.pick_point(ok_b, inset=0.18, vw=vw, vh=vh)
+                                self.click(ox, oy, hold_ms=30.0)
+                            break
+                        popup = p2
+                    if confirmed:
+                        break
+                if not confirmed:
+                    self.log.warn("SuperKey", f"自动放野未确认成功：确认按钮点击后弹窗仍未关闭/未出现完成提示 (vh={vh})")
+                    return False
+                return True
+            else:
+                ok_b = popup.get("confirmBtn") or popup.get("closeBtn")
+                if ok_b:
+                    ox, oy = self.pick_point(ok_b, inset=0.18, vw=vw, vh=vh)
+                    self.click(ox, oy, hold_ms=30.0)
+                return True
+        except (CdpError, OSError, ValueError, TypeError) as exc:
+            self.log.warn("SuperKey", f"自动放野 CDP 交互异常: {exc}")
+            return False
+        finally:
+            self.external_backup_flow_active = False
+
     # ---------------- 主步进（由 UnifiedEngine 驱动） ----------------
 
     def is_in_ready_tap(self) -> bool:
@@ -1335,6 +1711,14 @@ class SuperKeyModule:
             return
         info = self.session.eval_json(DETECT_READY_JS, timeout=4.0)
         cur_hash = info.get("hash") or ""
+        if info.get("captcha"):
+            self.captcha.update(
+                url=str(info.get("href") or self.session.current_url),
+                hash_str=cur_hash,
+                captcha_visible=True,
+                owner="SuperKey",
+            )
+            return
         if cur_hash != ctx.raid_hash:
             ctx.state = BattleCtx.FIGHTING if ctx.acted else BattleCtx.LOADING
             ctx.tap_started_at = None
@@ -1487,6 +1871,9 @@ class SuperKeyModule:
         # 大红续关弹窗最高安全保护：严禁任何点击，绝不误吃エリクシール
         if "コンティニュー" in popup_hdr:
             return
+        # 外部正在执行自动放野点击流程时避让
+        if self.external_backup_flow_active:
+            return
         # 应援相关弹窗期间静默避让，不触发攻击/FULL 兜底
         if "参戦メンバーの応援" in popup_hdr or (
             "応援" in popup_hdr and "応援しました" in str(info.get("popupBody", "") or "")
@@ -1584,6 +1971,6 @@ class SuperKeyModule:
                     ctx.acted = True
                     ctx.full_state = "off"
                     self.stats["fulls"] += 1
-                    self.log.info("SuperKey", f"兜底：FULL 未亮（亮度={bright}），补点 FULL")
+                    self.log.info("SuperKey", f"兜底：FULL 未亮（RGB={rgb} 亮度={bright}），补点 FULL")
                     if not self.dry_run:
                         self.click(px, py)

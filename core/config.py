@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -17,8 +19,27 @@ __all__ = [
     "DEFAULT_AJ_RAIDS",
     "LOOP_JUMP_MODES",
     "ARTIFACT_STRATEGIES",
+    "backup_corrupt_file",
     "ConfigStore",
 ]
+
+
+def backup_corrupt_file(path: Path) -> Path | None:
+    """将解析失败的数据/配置文件隔离备份为 .corrupt-<ts>，防止下次写入覆盖原始数据。"""
+    try:
+        if not path.exists() or not path.is_file():
+            return None
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        suffix = path.suffix or ".json"
+        cand = path.with_name(f"{path.stem}.corrupt-{ts}{suffix}")
+        idx = 1
+        while cand.exists():
+            cand = path.with_name(f"{path.stem}.corrupt-{ts}_{idx}{suffix}")
+            idx += 1
+        shutil.copy2(path, cand)
+        return cand
+    except OSError:
+        return None
 
 DEFAULT_BOSS_LIST: list[str] = [
     "Lv200 マクタンマカル",
@@ -204,6 +225,10 @@ PARAM_DEFS: list[ParamDef] = [
              desc="河道速刷模式开启时，A 出去后等待 WIN/结束信号的最小延时（无结束信号即 F5 跳过动画）"),
     ParamDef("aj_fast_refresh_wait_max", "河道自动加入参数", "速刷 A 出去判胜等待上限", "int", 1000, 100, 5000, "ms",
              desc="河道速刷模式开启时，A 出去后等待 WIN/结束信号的最大延时"),
+    ParamDef("aj_lockout_transition_sec", "河道自动加入参数", "直前缓冲转场抵扣", "float", 4.5, 0.0, 15.0, "s",
+             desc="离场→回河道→抢本→加载→入场动画的预估自然耗时（从本回合预估直前中扣除）"),
+    ParamDef("aj_lockout_allow_sec", "河道自动加入参数", "直前缓冲允许吃直前", "float", 0.5, 0.0, 10.0, "s",
+             desc="允许进下一场后最多承受的残余直前秒数（越大越早回河道抢房，越小越稳）"),
 
     # ---- 自动收菜（后台双标签页结算）参数 ----
     ParamDef("ac_refresh_base", "自动收菜参数", "无未领取列表刷新基准", "int", 10000, 3000, 60000, "ms",
@@ -213,6 +238,20 @@ PARAM_DEFS: list[ParamDef] = [
     ParamDef("ac_action_delay_min", "自动收菜参数", "进入/返回动作延迟下限", "int", 600, 100, 5000, "ms",
              desc="发现待结算副本进入或结算后返回列表前的最小随机缓冲"),
     ParamDef("ac_action_delay_max", "自动收菜参数", "进入/返回动作延迟上限", "int", 1400, 100, 8000, "ms"),
+
+    # ---- 自动自发参数（全部真接线至 AutoHostModule & AutoJoinModule） ----
+    ParamDef("ah_jam_window_min", "自动自发参数", "河道堵车统计时间窗", "int", 10, 1, 120, "分",
+             desc="河道加入在该时间窗内累计达到堵车次数阈值时，自动插播 1 场自发"),
+    ParamDef("ah_jam_threshold", "自动自发参数", "河道堵车触发次数", "int", 3, 1, 20, "次",
+             desc="时间窗内累计出现多少次同时参战上限（堵车）弹窗后触发自动自发"),
+    ParamDef("ah_supporter_timeout_s", "自动自发参数", "自发选召页进本超时", "int", 35, 10, 180, "s",
+             desc="跳转到自发选召页后超过此秒数仍未进本则重试或暂停告警"),
+    ParamDef("ah_battle_stale_timeout_s", "自动自发参数", "自发战斗兜底超时", "int", 900, 60, 7200, "s",
+             desc="自发进入战斗后超过此秒数仍无结束信号则判定异常结束并继续下一场"),
+    ParamDef("ah_between_delay_min", "自动自发参数", "连发场间缓冲下限", "int", 800, 100, 10000, "ms",
+             desc="上一场自发结算完成后跳转下一场自发前的最小随机停顿"),
+    ParamDef("ah_between_delay_max", "自动自发参数", "连发场间缓冲上限", "int", 1600, 100, 15000, "ms",
+             desc="上一场自发结算完成后跳转下一场自发前的最大随机停顿"),
 
     # ---- 圣遗物强化参数 ----
     ParamDef("artifact_target_skill", "圣遗物强化参数", "目标词条序号", "int", 4, 1, 4, "",
@@ -259,6 +298,7 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "autojoin_visible": True,
     "autojoin_auto_return": True,
     "autojoin_fast_refresh": False,
+    "aj_lockout_buffer_enabled": True,
     "autojoin_raid_configs": [dict(x) for x in DEFAULT_AJ_RAIDS],
     "autojoin_slot_refresh": {"slot1": False, "slot2": False, "slot3": False, "slot4": False},
     # SuperKey 定时停止 & 自动胜利信（独立开关，无需按 F8/F9/F10 启动 SuperKey）
@@ -267,11 +307,16 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "sk_auto_cheer": False,
     # 自动收菜（后台双标签页结算）
     "autocollect_enabled": False,
+    # 自动自发（每日自发清单 + 河道堵车联动 + 自动放野）
+    "autohost_items": [],
+    "autohost_skill_refresh_enabled": False,
+    "autohost_jam_trigger_enabled": False,
     # 肝度统计 & 出货通知（双标签页汇总，Windows 通知 + PushDeer + Telegram）
     "drop_notify_win_enabled": True,
     "drop_notify_pushdeer_enabled": False,
     "drop_notify_tg_enabled": True,
     "drop_watch_items": [],
+    "drop_pinned_items": [],
     # 圣遗物强化通知开关与按 ID 绑定的累计消耗缓存
     "artifact_notify_win": True,
     "artifact_notify_pushdeer": False,
@@ -285,6 +330,7 @@ class ConfigStore:
         self._lock = threading.RLock()
         self._data: dict[str, Any] = {}
         self._listeners: list[Callable[[str, Any], None]] = []
+        self.last_load_warning: str = ""
         self._load_defaults()
         self.load()
 
@@ -300,16 +346,21 @@ class ConfigStore:
 
     def load(self) -> None:
         with self._lock:
+            self.last_load_warning = ""
             if not self.path.exists():
                 self.save()
                 return
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    for k, v in raw.items():
-                        self._data[k] = self._coerce(k, v)
-            except Exception:  # noqa: BLE001
-                pass
+                if not isinstance(raw, dict):
+                    raise ValueError(f"配置文件顶层应为 JSON 对象，实际为 {type(raw).__name__}")
+                for k, v in raw.items():
+                    self._data[k] = self._coerce(k, v)
+            except Exception as exc:  # noqa: BLE001
+                bak = backup_corrupt_file(self.path)
+                bak_note = f"，原文件已备份至 {bak.name}" if bak is not None else ""
+                self.last_load_warning = f"配置文件 {self.path.name} 解析失败，已回退默认配置{bak_note}: {exc}"
+                self._load_defaults()
 
     def save(self) -> None:
         with self._lock:
@@ -390,6 +441,45 @@ class ConfigStore:
                         })
                     return out
                 return [dict(x) for x in DEFAULT_AJ_RAIDS]
+            if key == "autohost_items":
+                if isinstance(value, list):
+                    out = []
+                    seen_qids: set[str] = set()
+                    for item in value:
+                        if not isinstance(item, dict):
+                            continue
+                        qid = str(item.get("questId") or item.get("quest_id") or "").strip()
+                        if not qid or qid in seen_qids:
+                            continue
+                        seen_qids.add(qid)
+                        try:
+                            target_cnt = max(1, min(20, int(float(item.get("targetCount", 1) or 1))))
+                        except (TypeError, ValueError):
+                            target_cnt = 1
+                        sk_mode = str(item.get("skMode") or "full").strip().lower()
+                        if sk_mode not in ("full", "attack"):
+                            sk_mode = "full"
+                        try:
+                            b_turn = max(0, min(99, int(float(item.get("backupTurn", 0) or 0))))
+                        except (TypeError, ValueError):
+                            b_turn = 0
+                        try:
+                            b_honor = max(0, min(999_999_999, int(round(float(item.get("backupHonor", 0) or 0)))))
+                        except (TypeError, ValueError):
+                            b_honor = 0
+                        out.append({
+                            "questId": qid,
+                            "name": str(item.get("name") or "").strip(),
+                            "enabled": bool(item.get("enabled", True)),
+                            "targetCount": target_cnt,
+                            "skMode": sk_mode,
+                            "autoBackup": bool(item.get("autoBackup", False)),
+                            "backupTurn": b_turn,
+                            "backupHonor": b_honor,
+                            "hostUrl": str(item.get("hostUrl") or "").strip(),
+                        })
+                    return out
+                return []
             if key == "autojoin_slot_refresh":
                 base = {"slot1": False, "slot2": False, "slot3": False, "slot4": False}
                 if isinstance(value, dict):

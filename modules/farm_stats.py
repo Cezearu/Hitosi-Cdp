@@ -23,9 +23,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import unquote
 
 from core.captcha import CaptchaGuard
-from core.config import ConfigStore
+from core.config import ConfigStore, backup_corrupt_file
 from core.logger import LogBus
 from core.network_bus import ApiJsonEvent, NetworkBus
 
@@ -41,9 +42,17 @@ MAX_HISTORY_DAYS = 365
 MAX_DEDUP_IDS = 5000
 
 _START_PATH_RE = re.compile(r"/rest/(?:raid|multiraid)/start\.json", re.I)
-_RESULT_INDEX_ID_RE = re.compile(r"/result(?:multi)?/content/index/(\d+)", re.I)
+_RESULT_INDEX_ID_RE = re.compile(r"/result(?:multi)?/content/(?:index|skip_raid)/(\d+)", re.I)
 _SUPPORTER_RAID_BP_RE = re.compile(r"#quest/supporter_raid/(\d+)/(\d+)/\d+/(\d+)", re.I)
 _GBF_ASSET_URL_RE = re.compile(r"/sp/assets/([^?#]+?)(?:\.(?:jpg|jpeg|png|gif))?(?:[?#]|$)", re.I)
+_URL_QID_RE = re.compile(r"(?:quest_id=|supporter(?:_[a-z]+)?/(?:\d+/)?)(\d+)", re.I)
+_HTML_DATA_QID_RE = re.compile(r'data-quest-id=["\'](\d+)["\']', re.I)
+_HTML_ENEMY_IMG_RE = re.compile(r"/assets/enemy/[sm]/(\d+)", re.I)
+_HTML_QUEST_NAME_RE = re.compile(
+    r'class=["\'][^"\']*\b(?:txt-enemy-name|txt-quest-name|prt-quest-title)\b[^"\']*["\'][^>]*>(.*?)</',
+    re.I | re.S,
+)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def get_farm_date(now_dt: datetime | None = None) -> str:
@@ -160,12 +169,16 @@ class FarmStatsModule:
         captcha: CaptchaGuard,
         *,
         on_win_notify: Callable[[str, str], None] | None = None,
+        raid_db: Any = None,
+        special_drops: Any = None,
     ) -> None:
         self.data_path = Path(data_path)
         self.config = config
         self.log = logger
         self.captcha = captcha
         self._on_win_notify = on_win_notify
+        self._raid_db = raid_db
+        self._special_drops = special_drops
 
         self._lock = threading.RLock()
         self._version = 0  # 数据变更版本号（供 UI 轻量脏检测刷新）
@@ -182,6 +195,7 @@ class FarmStatsModule:
         self._replicard_quests: set[str] = set()
         self._pending_raid_bp: dict[str, int] = {}
         self._self_hosted_raids: set[str] = set()
+        self._unclaimed_raid_meta: dict[str, dict[str, str]] = {}
         self._watched_networks: list[NetworkBus] = []
 
         self.load()
@@ -293,46 +307,53 @@ class FarmStatsModule:
                 return
             try:
                 raw = json.loads(self.data_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                self.log.warn("Farm", f"读取肝度统计文件失败，使用空状态: {exc}")
+                if not isinstance(raw, dict):
+                    raise ValueError(f"顶层应为 JSON 对象，实际为 {type(raw).__name__}")
+
+                ft = raw.get("farmToday")
+                if isinstance(ft, dict) and ft.get("date"):
+                    new_today = {
+                        "date": str(ft["date"]),
+                        "ap": int(ft.get("ap", 0) or 0),
+                        "aap": int(ft.get("aap", 0) or 0),
+                        "bp": int(ft.get("bp", 0) or 0),
+                        "quests": _clean_junk_quests(ft.get("quests")),
+                        "rewards": _clean_rewards(ft.get("rewards")),
+                        "raidIds": [int(x) for x in (ft.get("raidIds") or []) if str(x).isdigit()][-MAX_DEDUP_IDS:],
+                    }
+                else:
+                    new_today = self._farm_today
+
+                new_history = self._farm_history
+                hist = raw.get("farmHistory")
+                if isinstance(hist, list):
+                    cleaned: list[dict[str, Any]] = []
+                    for h in hist:
+                        if isinstance(h, dict) and h.get("date"):
+                            cleaned.append({
+                                "date": str(h["date"]),
+                                "ap": int(h.get("ap", 0) or 0),
+                                "aap": int(h.get("aap", 0) or 0),
+                                "bp": int(h.get("bp", 0) or 0),
+                                "quests": _clean_junk_quests(h.get("quests")),
+                                "rewards": _clean_rewards(h.get("rewards")),
+                            })
+                    new_history = cleaned[:MAX_HISTORY_DAYS]
+
+                s_ids = [str(x) for x in (raw.get("settledRaidIds") or []) if x][-MAX_DEDUP_IDS:]
+                c_ids = [str(x) for x in (raw.get("countedStartRaidIds") or []) if x][-MAX_DEDUP_IDS:]
+
+                self._farm_today = new_today
+                self._farm_history = new_history
+                self._settled_raid_ids = s_ids
+                self._settled_set = set(s_ids)
+                self._counted_start_ids = c_ids
+                self._counted_start_set = set(c_ids)
+            except (OSError, ValueError, TypeError) as exc:
+                bak = backup_corrupt_file(self.data_path)
+                bak_note = f"（已隔离备份至 {bak.name}）" if bak is not None else ""
+                self.log.warn("Farm", f"读取肝度统计文件失败，使用空状态{bak_note}: {exc}")
                 return
-            if not isinstance(raw, dict):
-                return
-
-            ft = raw.get("farmToday")
-            if isinstance(ft, dict) and ft.get("date"):
-                self._farm_today = {
-                    "date": str(ft["date"]),
-                    "ap": int(ft.get("ap", 0) or 0),
-                    "aap": int(ft.get("aap", 0) or 0),
-                    "bp": int(ft.get("bp", 0) or 0),
-                    "quests": _clean_junk_quests(ft.get("quests")),
-                    "rewards": _clean_rewards(ft.get("rewards")),
-                    "raidIds": [int(x) for x in (ft.get("raidIds") or []) if str(x).isdigit()][-MAX_DEDUP_IDS:],
-                }
-
-            hist = raw.get("farmHistory")
-            if isinstance(hist, list):
-                cleaned: list[dict[str, Any]] = []
-                for h in hist:
-                    if isinstance(h, dict) and h.get("date"):
-                        cleaned.append({
-                            "date": str(h["date"]),
-                            "ap": int(h.get("ap", 0) or 0),
-                            "aap": int(h.get("aap", 0) or 0),
-                            "bp": int(h.get("bp", 0) or 0),
-                            "quests": _clean_junk_quests(h.get("quests")),
-                            "rewards": _clean_rewards(h.get("rewards")),
-                        })
-                self._farm_history = cleaned[:MAX_HISTORY_DAYS]
-
-            s_ids = [str(x) for x in (raw.get("settledRaidIds") or []) if x][-MAX_DEDUP_IDS:]
-            self._settled_raid_ids = s_ids
-            self._settled_set = set(s_ids)
-
-            c_ids = [str(x) for x in (raw.get("countedStartRaidIds") or []) if x][-MAX_DEDUP_IDS:]
-            self._counted_start_ids = c_ids
-            self._counted_start_set = set(c_ids)
 
     def save(self) -> None:
         with self._lock:
@@ -433,6 +454,183 @@ class FarmStatsModule:
             old = self._counted_start_ids.pop(0)
             if old not in self._counted_start_ids:
                 self._counted_start_set.discard(old)
+
+    @staticmethod
+    def _extract_result_quest_meta(
+        res: dict[str, Any],
+        opt: dict[str, Any],
+        rd: dict[str, Any],
+    ) -> tuple[str, str, str]:
+        """从结算响应的 JSON 字段及可选 HTML data 片段中提取 (quest_id, boss_or_quest_name, boss_img_id)。"""
+        qid = ""
+        for cand in (
+            rd.get("quest_id"),
+            opt.get("quest_id"),
+            res.get("quest_id"),
+            (rd.get("quest") or {}).get("quest_id") if isinstance(rd.get("quest"), dict) else None,
+            (rd.get("quest_info") or {}).get("quest_id") if isinstance(rd.get("quest_info"), dict) else None,
+        ):
+            s = str(cand or "").strip()
+            if s.isdigit():
+                qid = s
+                break
+
+        if not qid:
+            for url_cand in (
+                rd.get("url"),
+                rd.get("back_url"),
+                opt.get("back_link"),
+                res.get("url"),
+            ):
+                m = _URL_QID_RE.search(str(url_cand or ""))
+                if m:
+                    qid = m.group(1)
+                    break
+
+        boss_name = ""
+        for name_cand in (
+            rd.get("enemy_name"),
+            rd.get("boss_name"),
+            rd.get("quest_name"),
+            rd.get("chapter_name"),
+            opt.get("quest_name"),
+            opt.get("chapter_name"),
+        ):
+            s = str(name_cand or "").strip()
+            if s:
+                boss_name = s
+                break
+
+        boss_img_id = ""
+        for img_cand in (
+            rd.get("enemy_image"),
+            rd.get("boss_image"),
+            rd.get("enemy_id"),
+        ):
+            s = str(img_cand or "").strip()
+            if s:
+                boss_img_id = s.split("_")[-1] if "_" in s else s
+                break
+
+        raw_html = res.get("data")
+        if isinstance(raw_html, str) and raw_html and (not qid or not boss_name or not boss_img_id):
+            decoded = unquote(raw_html) if "%" in raw_html else raw_html
+            if not qid:
+                m_q = _HTML_DATA_QID_RE.search(decoded) or _URL_QID_RE.search(decoded)
+                if m_q:
+                    qid = m_q.group(1)
+            if not boss_img_id:
+                m_img = _HTML_ENEMY_IMG_RE.search(decoded)
+                if m_img:
+                    boss_img_id = m_img.group(1)
+            if not boss_name:
+                m_nm = _HTML_QUEST_NAME_RE.search(decoded)
+                if m_nm:
+                    cleaned = _HTML_TAG_RE.sub("", m_nm.group(1)).strip()
+                    if cleaned:
+                        boss_name = cleaned
+
+        return qid, boss_name, boss_img_id
+
+    def remember_unclaimed_raids(self, items: list[dict[str, str]]) -> None:
+        """缓存未领取列表 DOM 提取的 raid_id -> (questId / chapterName / bossImgId)，供跨端结算补记击杀。"""
+        if not items:
+            return
+        with self._lock:
+            if len(self._unclaimed_raid_meta) > 300:
+                self._unclaimed_raid_meta.clear()
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                rid = str(it.get("raidId") or it.get("raid_id") or "").strip()
+                if not rid:
+                    continue
+                self._unclaimed_raid_meta[rid] = {
+                    "quest_id": str(it.get("questId") or it.get("quest_id") or "").strip(),
+                    "chapter_name": str(it.get("chapterName") or it.get("chapter_name") or "").strip(),
+                    "boss_img_id": str(it.get("bossImgId") or it.get("boss_img_id") or "").strip(),
+                }
+
+    def _backfill_quest_from_result_unlocked(
+        self,
+        raid_id: str,
+        res: dict[str, Any],
+        opt: dict[str, Any],
+        rd: dict[str, Any],
+    ) -> bool:
+        """跨端进本（如手机进战、电脑收菜）未捕获 start.json 时，凭未领取提示与结算响应补记 1 次副本击杀。"""
+        if not raid_id or raid_id in self._counted_start_set:
+            return False
+
+        qid, boss_name, boss_img_id = self._extract_result_quest_meta(res, opt, rd)
+        hint = self._unclaimed_raid_meta.pop(raid_id, None) or {}
+        if not qid and hint.get("quest_id"):
+            qid = hint["quest_id"]
+        if not boss_name and hint.get("chapter_name"):
+            boss_name = hint["chapter_name"]
+        if not boss_img_id and hint.get("boss_img_id"):
+            boss_img_id = hint["boss_img_id"]
+        ap_val = 0
+        is_rep = False
+
+        # 结合本地 RaidCatalog 与历史记录补齐缺失的 quest_id / Boss 名 / 头像 / AP
+        entry = None
+        if self._raid_db is not None:
+            if qid:
+                entry = self._raid_db.get(qid)
+            if entry is None and boss_name:
+                entry = self._raid_db.find_by_boss_name(boss_name) or self._raid_db.find_by_chapter_name(boss_name)
+                if entry is not None and not qid:
+                    qid = str(entry.quest_id or "").strip()
+
+        if entry is not None:
+            p_name = entry.primary_boss_name() if callable(getattr(entry, "primary_boss_name", None)) else getattr(entry, "primary_boss_name", "")
+            # 若 boss_name 实际是未领取页的 chapter_name，优先转为标准战内 Boss 名（含 LvXXX）
+            if p_name and (not boss_name or boss_name == entry.chapter_name):
+                boss_name = str(p_name).strip()
+            elif not boss_name:
+                boss_name = str(entry.chapter_name or "").strip()
+            if not boss_img_id:
+                boss_img_id = str(entry.boss_img_id or "").strip()
+            if entry.ap:
+                ap_val = int(entry.ap or 0)
+
+        if qid:
+            hist = self.lookup_quest_meta(qid)
+            if hist:
+                if not boss_name and hist.get("boss_name"):
+                    boss_name = str(hist["boss_name"])
+                if not boss_img_id and hist.get("boss_img_id"):
+                    boss_img_id = str(hist["boss_img_id"])
+                if not ap_val and hist.get("ap"):
+                    ap_val = int(hist["ap"] or 0)
+                if hist.get("is_replicard"):
+                    is_rep = True
+
+        resolved_qid = qid or (f"name:{boss_name}" if boss_name else "")
+        if not resolved_qid:
+            self.log.debug(
+                "Farm",
+                f"跨端结算未能识别副本 (raid={raid_id} rd_keys={list(rd.keys())[:10]})",
+            )
+            return False
+
+        self._record_counted_start_id(raid_id)
+        q_obj = self._find_or_create_quest(resolved_qid)
+        if ap_val and not q_obj.get("ap"):
+            q_obj["ap"] = ap_val
+        if is_rep:
+            q_obj["isReplicard"] = True
+        if boss_img_id and not q_obj.get("bossImgId"):
+            q_obj["bossImgId"] = boss_img_id
+        if boss_name and not q_obj.get("bossName"):
+            q_obj["bossName"] = boss_name
+        q_obj["count"] = int(q_obj.get("count", 0)) + 1
+        self.log.debug(
+            "Farm",
+            f"跨端结算补记副本击杀 +1 (raid={raid_id} quest={resolved_qid} boss={q_obj.get('bossName', '')})",
+        )
+        return True
 
     # ---------------- API event ingestion ----------------
 
@@ -542,8 +740,8 @@ class FarmStatsModule:
                     q_obj["count"] = int(q_obj.get("count", 0)) + 1
                     dirty = True
 
-            # 6. 战斗结算掉落（严格按 raid_id 去重，彻底避免主副双窗或重开历史结算页重复计数）
-            if "/empty" not in path:
+            # 6. 战斗结算掉落（严格按 raid_id 去重，排除 empty 与历史详情 detail，防止重复计数）
+            if "/empty" not in path and "/detail/" not in path:
                 opt = res.get("option")
                 rd = opt.get("result_data") if isinstance(opt, dict) else None
                 if isinstance(rd, dict) and isinstance(rd.get("rewards"), dict):
@@ -564,6 +762,8 @@ class FarmStatsModule:
                             if rid_str:
                                 self._record_settled_id(rid_str)
                                 settled_raid_id = rid_str
+                                if self._backfill_quest_from_result_unlocked(rid_str, res, opt, rd):
+                                    dirty = True
 
                             # 解析常规掉落 reward_list
                             if isinstance(reward_list, dict):
@@ -666,11 +866,85 @@ class FarmStatsModule:
         self.add_watch_item(key=key, img_id=img_id, name=name)
         return True
 
+    # ---------------- default outer display items (外层默认显示) ----------------
+
+    def get_pinned_items(self) -> list[dict[str, str]]:
+        raw = self.config.get("drop_pinned_items", []) or []
+        out: list[dict[str, str]] = []
+        for x in raw:
+            if isinstance(x, dict) and (x.get("key") or x.get("imgId")):
+                out.append({
+                    "key": str(x.get("key", "") or ""),
+                    "imgId": _normalize_img_id(str(x.get("imgId", "") or "")),
+                    "name": str(x.get("name", "") or ""),
+                })
+        return out
+
+    def is_pinned(self, *, key: str = "", img_id: str = "") -> bool:
+        norm_img = _normalize_img_id(img_id)
+        for p in self.get_pinned_items():
+            if key and p.get("key") == key:
+                return True
+            if norm_img and p.get("imgId") and p["imgId"] == norm_img:
+                return True
+        return False
+
+    def add_pinned_item(self, *, key: str = "", img_id: str = "", name: str = "") -> tuple[bool, str]:
+        norm_img = _normalize_img_id(img_id)
+        if not key and not norm_img:
+            return False, "无效的物品标识"
+        items = self.get_pinned_items()
+        for p in items:
+            if (key and p.get("key") == key) or (norm_img and p.get("imgId") == norm_img):
+                return False, "该物品已在外层默认显示列表中"
+        items.append({"key": key, "imgId": norm_img, "name": name.strip()})
+        self.config.set("drop_pinned_items", items)
+        self.log.info("Farm", f"已加入外层默认显示：{name or key or norm_img}")
+        return True, f"已加入外层默认显示：{name or key or norm_img}"
+
+    def remove_pinned_item(self, *, key: str = "", img_id: str = "") -> bool:
+        norm_img = _normalize_img_id(img_id)
+        items = self.get_pinned_items()
+        kept = [
+            p for p in items
+            if not ((key and p.get("key") == key) or (norm_img and p.get("imgId") and p["imgId"] == norm_img))
+        ]
+        if len(kept) == len(items):
+            return False
+        self.config.set("drop_pinned_items", kept)
+        self.log.info("Farm", f"已移出外层默认显示：{key or norm_img}")
+        return True
+
+    def toggle_pinned_item(self, *, key: str = "", img_id: str = "", name: str = "") -> bool:
+        """切换物品的外层默认显示状态（不触发出货通知），返回切换后是否默认显示。"""
+        if self.is_pinned(key=key, img_id=img_id):
+            self.remove_pinned_item(key=key, img_id=img_id)
+            return False
+        self.add_pinned_item(key=key, img_id=img_id, name=name)
+        return True
+
+    def is_default_visible_reward(self, *, key: str = "", img_id: str = "") -> bool:
+        """掉落物统计折叠态下是否默认显示：出货通知登记物品或右键固定物品。"""
+        return self.is_watched(key=key, img_id=img_id) or self.is_pinned(key=key, img_id=img_id)
+
+    @staticmethod
+    def _drop_special_item_key(drop: dict[str, Any]) -> str:
+        dk = str(drop.get("key", "") or "").strip()
+        di = _normalize_img_id(str(drop.get("imgId", "") or ""))
+        nm = str(drop.get("name", "") or "").strip()
+        if dk in ("item/evolution_20004", "17_20004") or di.endswith("item/evolution/m/20004") or "ヒヒイロカネ" in nm:
+            return "17_20004"
+        if dk in ("item/article_215", "10_215") or di.endswith("item/article/m/215") or "刻の流砂" in nm:
+            return "10_215"
+        return ""
+
     def _check_drop_watch(self, drops: list[dict[str, Any]], raid_id: str) -> None:
         watch = self.get_watch_items()
         if not watch:
             return
         hits: list[str] = []
+        matched_special_keys: set[str] = set()
+        other_hits: list[str] = []
         for d in drops:
             dk = str(d.get("key", ""))
             di = _normalize_img_id(str(d.get("imgId", "")))
@@ -679,18 +953,45 @@ class FarmStatsModule:
                 wi = w.get("imgId", "")
                 if (wk and dk == wk) or (wi and di == wi):
                     label = d.get("name") or w.get("name") or dk or di
-                    hits.append(f"{label} x{d.get('count', 1)}")
+                    item_txt = f"{label} x{d.get('count', 1)}"
+                    hits.append(item_txt)
+                    sp_key = self._drop_special_item_key(d)
+                    if sp_key:
+                        matched_special_keys.add(sp_key)
+                    else:
+                        other_hits.append(item_txt)
                     break
         if not hits:
             return
 
-        summary = "、".join(hits)
+        # 若命中金/沙漏且已关联 SpecialDropsModule，则输出简洁格式：[Hitosi-出货] 26.12.6，大巴蓝箱出金，42蓝箱
+        sp_bodies: list[str] = []
+        if matched_special_keys and raid_id and self._special_drops is not None:
+            try:
+                recs = self._special_drops.get_records_for_raid(raid_id)
+                for rec in recs:
+                    if str(rec.get("item_key") or "") in matched_special_keys:
+                        sp_bodies.append(self._special_drops.format_drop_notify_body(rec))
+            except Exception as exc:  # noqa: BLE001
+                self.log.debug("Farm", f"读取特殊掉落通知详情失败，回退默认文案: {exc}")
+
         ts = time.strftime("%H:%M:%S")
-        self.log.info("Farm", f"★ 出货通知：{summary}！(raid={raid_id or '-'})")
+        if sp_bodies:
+            body_text = "；".join(sp_bodies)
+            if other_hits:
+                body_text += f"；另获：{'、'.join(other_hits)}"
+            win_msg = body_text
+            push_msg = f"[Hitosi-出货] {body_text}"
+            self.log.info("Farm", f"★ 出货通知：{body_text}！(raid={raid_id or '-'})")
+        else:
+            summary = "、".join(hits)
+            win_msg = f"获得：{summary}（{ts}）"
+            push_msg = f"[Hitosi-出货] 获得：{summary}！时间：{ts}"
+            self.log.info("Farm", f"★ 出货通知：{summary}！(raid={raid_id or '-'})")
 
         if bool(self.config.get("drop_notify_win_enabled", True)) and self._on_win_notify is not None:
             try:
-                self._on_win_notify("Hitosi · 出货通知！", f"获得：{summary}（{ts}）")
+                self._on_win_notify("Hitosi · 出货通知！", win_msg)
             except Exception as exc:  # noqa: BLE001
                 self.log.debug("Farm", f"Windows 通知触发失败: {exc}")
 
@@ -705,7 +1006,7 @@ class FarmStatsModule:
             channels.append("telegram")
         if channels:
             self.captcha.push_async(
-                f"[Hitosi-出货] 获得：{summary}！时间：{ts}",
+                push_msg,
                 channels=tuple(channels),
             )
 

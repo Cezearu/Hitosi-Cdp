@@ -63,6 +63,8 @@ CMD_QUIT = 1099
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 shell32 = ctypes.windll.shell32
 
 LRESULT = ctypes.c_ssize_t

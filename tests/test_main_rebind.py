@@ -259,7 +259,7 @@ class TestSuperKeyRebindUiPopup(unittest.TestCase):
             eng.start = MagicMock()  # type: ignore[method-assign]
             eng.stop = MagicMock()  # type: ignore[method-assign]
 
-            app = HubApp(eng, cfg, log, base_dir=APP_ROOT, enable_tray=False)
+            app = HubApp(eng, cfg, log, base_dir=APP_ROOT, enable_tray=False, enable_hotkeys=False, start_engine=False)
             try:
                 self.assertEqual(app.sk_rebind_btn.cget("text"), "取消并重新绑定")
                 # 自动连接刷新不弹出截图窗
