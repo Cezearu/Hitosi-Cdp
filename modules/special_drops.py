@@ -1100,6 +1100,8 @@ class SpecialDropsModule:
         rid_str = m.group(1) if m else str(res.get("raid_id") or rd.get("raid_id") or "").strip()
         if not rid_str:
             return
+        if any(net.is_trial_raid(rid_str) for net in self._watched_networks):
+            return
 
         tz_now = (now_dt or datetime.now(timezone.utc)).astimezone(DROP_TZ)
         date_str = tz_now.strftime("%Y-%m-%d")

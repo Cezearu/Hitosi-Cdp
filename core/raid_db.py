@@ -94,8 +94,15 @@ _ASSET_EVENT_DIR_RE = re.compile(r"/events?/([a-z][a-z0-9_]*?)(?:(\d+))?(?:/|$)"
 _NON_EVENT_SLUGS = frozenset({
     "top", "index", "list", "history", "archive", "detail", "result", "help", "notice",
 })
-_SUPPORTER_QID_RE = re.compile(r"^#quest/supporter/(\d+)(?:/|$)", re.I)
+_SUPPORTER_QID_RE = re.compile(r"^#quest/supporter/(\d+)(?:/(\d+))?(?:/|$)", re.I)
 _SUPPORTER_STR_QID_RE = re.compile(r"^#quest/supporter/str_params/.*?(?:^|[&?])quest_id=(\d+)", re.I)
+_EXTRA_HASH_RE = re.compile(r"^#quest/extra(?:/|$)", re.I)
+_NON_EVENT_RESET_RE = re.compile(
+    r"^#(?:mypage|quest/(?:index|extra|free|island|assist|multi|stage|main)|lobby|casino|arcarum|replicard|cooperate)(?:/|$)",
+    re.I,
+)
+_EXTRA_COLLECTION_ID = "extra"
+_EXTRA_QUEST_TYPES = frozenset({"5", "22"})
 _SKIP_QID_RE = re.compile(r"quest_id=(\d+)", re.I)
 
 _LV_BOSS_RE = re.compile(r"^lv\d+\s+\S+", re.I)
@@ -144,6 +151,14 @@ DEFAULT_COLLECTIONS: list[dict[str, Any]] = [
         "hash_prefixes": ["proving", "tower"],
         "banner_url": "",
         "order": 50,
+    },
+    {
+        "collection_id": "extra",
+        "name": "Extra / 特殊本",
+        "mode": "flat",
+        "hash_prefixes": [],
+        "banner_url": "",
+        "order": 60,
     },
 ]
 
@@ -535,9 +550,12 @@ class RaidCatalog:
         self._active_event_ctx: tuple[str, int, str, str, float] | None = None
         # 当活动路由本身不带数字期号（如 #event/godslayer），Banner 路径常带独立期号（如 /events/godslayer18001/）
         self._active_event_fuzzy_banner: bool = False
+        # 当前活跃的 Extra/特殊本路由上下文时间戳（用于将 #quest/extra 进入的副本归入「Extra / 特殊本」扁平合集）
+        self._active_extra_ctx_ts: float = 0.0
         self._last_supporter_qid: str = ""
         self._loaded_schema_version = 0
         self._initialized_collections = False
+        self._extra_default_seeded = False
 
         self.load()
 
@@ -609,6 +627,9 @@ class RaidCatalog:
                                 c = RaidCollection.from_dict(c_raw)
                                 if c is not None:
                                     self._collections[c.collection_id] = c
+                    self._extra_default_seeded = bool(raw.get("extra_default_seeded", False)) or (
+                        _EXTRA_COLLECTION_ID in self._collections
+                    )
 
                     for ed_raw in raw.get("editions") or []:
                         if isinstance(ed_raw, dict):
@@ -658,6 +679,23 @@ class RaidCatalog:
                     terra_coll.hash_prefixes = ["godslayer", "terra"]
                     need_save = True
 
+                # 一次性补齐默认扁平合集「Extra / 特殊本」，并将先前因串台误归入活动期的 /22 特殊本移回
+                if not self._extra_default_seeded:
+                    self._extra_default_seeded = True
+                    self._ensure_extra_collection_unlocked()
+                    for ent in self._entries.values():
+                        if ent.scope == "multi" or ent.user_locked.get("scope"):
+                            continue
+                        m_ex = _SUPPORTER_QID_RE.match(ent.host_url or "")
+                        if m_ex and (m_ex.group(2) or "") == "22":
+                            if ent.collection_id != _EXTRA_COLLECTION_ID or ent.edition_id:
+                                ent.scope = "event"
+                                ent.category = "event"
+                                ent.collection_id = _EXTRA_COLLECTION_ID
+                                ent.edition_id = ""
+                                ent.updated_at = _now_iso()
+                    need_save = True
+
         if need_save:
             self.save()
 
@@ -678,10 +716,27 @@ class RaidCatalog:
         if self._initialized_collections:
             return
         self._initialized_collections = True
+        self._extra_default_seeded = True
         for raw in DEFAULT_COLLECTIONS:
             c = RaidCollection.from_dict(raw)
             if c is not None and c.collection_id not in self._collections:
                 self._collections[c.collection_id] = c
+
+    def _ensure_extra_collection_unlocked(self) -> RaidCollection:
+        coll = self._collections.get(_EXTRA_COLLECTION_ID)
+        if coll is not None:
+            return coll
+        coll = RaidCollection(
+            collection_id=_EXTRA_COLLECTION_ID,
+            name="Extra / 特殊本",
+            mode="flat",
+            hash_prefixes=[],
+            banner_url="",
+            order=60,
+            auto_discovered=False,
+        )
+        self._collections[_EXTRA_COLLECTION_ID] = coll
+        return coll
 
     def _migrate_v1_to_v2_unlocked(self) -> None:
         """v1 -> v2 一次性数据清洗：移除 Wiki 垃圾与错配 seed，清空旧别名/备注，初始化活动模板。"""
@@ -769,6 +824,7 @@ class RaidCatalog:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "version": self.SCHEMA_VERSION,
+                "extra_default_seeded": bool(self._extra_default_seeded),
                 "updated_at": _now_iso(),
                 "groups": [
                     g.to_dict()
@@ -860,7 +916,7 @@ class RaidCatalog:
         _set_str("group_thumb", patch.get("group_thumb"), force=(priority >= 3))
         _set_str("level", patch.get("level"), force=(priority >= 3))
         _set_str("element", str(patch.get("element") or "").lower(), force=False)
-        _set_str("boss_img_id", patch.get("boss_img_id"), force=(priority >= 4))
+        _set_str("boss_img_id", patch.get("boss_img_id"), force=False)
 
         _set_int("ap", patch.get("ap"), force=(priority >= 3))
         _set_int("bp", patch.get("bp"), force=(priority >= 3))
@@ -1095,6 +1151,44 @@ class RaidCatalog:
         entry.updated_at = _now_iso()
         return True
 
+    def _is_extra_ctx_active_unlocked(self) -> bool:
+        return bool(
+            self._active_extra_ctx_ts > 0.0
+            and (time.monotonic() - self._active_extra_ctx_ts) <= self.EVENT_CTX_TTL_S
+        )
+
+    def _bind_quest_to_extra_unlocked(self, qid: str) -> bool:
+        """将从 #quest/extra 或特殊本选召路由进入的非多人副本自动归档到「Extra / 特殊本」扁平合集。"""
+        if not qid:
+            return False
+        entry = self._entries.get(qid)
+        if entry is not None:
+            if entry.scope == "multi" or entry.user_locked.get("scope"):
+                return False
+            if entry.scope == "event" and entry.collection_id:
+                return False
+        else:
+            entry = RaidEntry(quest_id=qid, scope="event", category="event", sources=["extra_route"])
+            self._entries[qid] = entry
+
+        coll = self._ensure_extra_collection_unlocked()
+        entry.scope = "event"
+        entry.category = "event"
+        entry.collection_id = coll.collection_id
+        entry.edition_id = ""
+        if "extra_route" not in entry.sources:
+            entry.sources.append("extra_route")
+        entry.updated_at = _now_iso()
+        return True
+
+    def _bind_quest_to_active_context_unlocked(self, qid: str, *, quest_type: str = "") -> bool:
+        if self._active_event_ctx is not None:
+            if self._bind_quest_to_active_event_unlocked(qid):
+                return True
+        if self._is_extra_ctx_active_unlocked() or quest_type in _EXTRA_QUEST_TYPES:
+            return self._bind_quest_to_extra_unlocked(qid)
+        return False
+
     def _record_host_url_unlocked(
         self,
         qid: str,
@@ -1171,6 +1265,9 @@ class RaidCatalog:
                     verified=verified,
                     lock_field=lock_field,
                 )
+                m_ex = _SUPPORTER_QID_RE.match(norm)
+                if m_ex and (m_ex.group(2) or "") in _EXTRA_QUEST_TYPES:
+                    self._bind_quest_to_extra_unlocked(qid)
                 entry = self._entries.get(qid)
         self.save()
         return entry
@@ -1185,12 +1282,25 @@ class RaidCatalog:
         with self._lock:
             m_ev = _EVENT_HASH_RE.match(nh)
             if m_ev:
+                self._active_extra_ctx_ts = 0.0
                 if self._activate_event_slug_unlocked(m_ev.group(1)):
                     changed = True
+            elif _EXTRA_HASH_RE.match(nh):
+                # 进入 #quest/extra（特殊星本/宝珠本/半减本等）立即清除先前活动上下文，防止串台
+                self._active_event_ctx = None
+                self._active_event_fuzzy_banner = False
+                self._active_extra_ctx_ts = time.monotonic()
+            elif _NON_EVENT_RESET_RE.match(nh):
+                # 离开活动页返回主页/常规任务/河道等路由时立即清空活动与 Extra 上下文，防止串台
+                self._active_event_ctx = None
+                self._active_event_fuzzy_banner = False
+                self._active_extra_ctx_ts = 0.0
             else:
-                m_sup = _SUPPORTER_QID_RE.match(nh) or _SUPPORTER_STR_QID_RE.match(nh)
-                if m_sup:
-                    qid = m_sup.group(1).strip()
+                m_sup = _SUPPORTER_QID_RE.match(nh)
+                m_sup_str = None if m_sup else _SUPPORTER_STR_QID_RE.match(nh)
+                if m_sup or m_sup_str:
+                    qid = (m_sup.group(1) if m_sup else m_sup_str.group(1)).strip()  # type: ignore[union-attr]
+                    q_type = (m_sup.group(2) or "").strip() if m_sup else ""
                     self._last_supporter_qid = qid
                     # 被动实测捕获精确自发选召链接（排除 supporter_raid / 扫荡）
                     # 注：若该条目当前为 wiki_unverified 待核对链接，延后至选召页无报错加载后再转正
@@ -1207,9 +1317,17 @@ class RaidCatalog:
                             if self._record_host_url_unlocked(qid, norm_h, source="game_verified", verified=True):
                                 self._passive_captures += 1
                                 changed = True
-                    # 若刚从活动页跳入选召页（或活跃上下文有效），自动归档该 quest_id
+                    # 自动归档：优先按活动路由归入对应活动期次；从 #quest/extra 或特殊本类型(/5,/22)进入则归入「Extra / 特殊本」
+                    if _EXTRA_HASH_RE.match(oh):
+                        self._active_event_ctx = None
+                        self._active_event_fuzzy_banner = False
+                        self._active_extra_ctx_ts = time.monotonic()
                     if _EVENT_HASH_RE.match(oh) or self._active_event_ctx is not None:
                         if self._bind_quest_to_active_event_unlocked(qid):
+                            self._passive_captures += 1
+                            changed = True
+                    elif self._is_extra_ctx_active_unlocked() or q_type in _EXTRA_QUEST_TYPES:
+                        if self._bind_quest_to_extra_unlocked(qid):
                             self._passive_captures += 1
                             changed = True
         if changed:
@@ -1617,7 +1735,7 @@ class RaidCatalog:
                 priority=3,
             ):
                 changed = True
-            if self._bind_quest_to_active_event_unlocked(qid):
+            if self._bind_quest_to_active_context_unlocked(qid):
                 changed = True
             if changed:
                 self._passive_captures += 1
@@ -1642,7 +1760,7 @@ class RaidCatalog:
         with self._lock:
             if self._merge_entry_unlocked(patch, source="game_battle", priority=4):
                 changed = True
-            if self._bind_quest_to_active_event_unlocked(qid):
+            if self._bind_quest_to_active_context_unlocked(qid):
                 changed = True
             if changed:
                 self._passive_captures += 1

@@ -35,8 +35,15 @@ __all__ = [
     "parse_quest_id",
 ]
 
-FONT_UI = "Microsoft YaHei UI"
-FONT_MONO = "Consolas"
+if sys.platform == "darwin":
+    FONT_UI = "PingFang SC"
+    FONT_MONO = "Menlo"
+elif sys.platform == "win32":
+    FONT_UI = "Microsoft YaHei UI"
+    FONT_MONO = "Consolas"
+else:
+    FONT_UI = "Noto Sans CJK SC"
+    FONT_MONO = "DejaVu Sans Mono"
 
 # 曜石纯黑 + 薄荷青点缀（与 assets/app_icon.png 主色 #77C7AF 呼应）
 COLORS: dict[str, str] = {
@@ -1120,6 +1127,9 @@ class VectorIcon(tk.Canvas):
         elif n == "flag":
             self._line((6, 3), (6, 21))
             self._line((6, 4), (19, 4), (16, 9), (19, 14), (6, 14), close=True)
+        elif n == "disc":
+            self._oval(3, 3, 21, 21)
+            self._oval(9.2, 9.2, 14.8, 14.8, fill=self._fg)
         else:
             self._used_fallback = True
             self._oval(4, 4, 20, 20)

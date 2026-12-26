@@ -64,6 +64,12 @@ class Navigator:
             if self._waiting_result_gen == self._gen:
                 self._result_ev.set()
 
+    def notify_result_ready(self) -> None:
+        """外部确认当前场次已结算（例如后台收菜抢先收完或主窗被重定向至 #quest/index），立即唤醒 Step#2。"""
+        with self._lock:
+            if self._waiting_result_gen == self._gen:
+                self._result_ev.set()
+
     @property
     def is_navigating(self) -> bool:
         return time.monotonic() < self._navigating_until
@@ -160,6 +166,7 @@ class Navigator:
         target_url: str,
         after_ms: int,
         wait_timeout_s: float,
+        resolve_step2_url: Callable[[], str] | None = None,
     ) -> None:
         got = self._result_ev.wait(timeout=wait_timeout_s)
         with self._lock:
@@ -179,6 +186,7 @@ class Navigator:
             self.log.warn("Nav", f"Step#2: 等待结算200超时({wait_timeout_s:.1f}s)，兜底跳目标页")
 
         # 发第二跳前复检：若用户/外部已离开 raid/supporter/result 路径则不误跳
+        # （委托模式额外放行 #quest/index：后台收菜抢先结算后游戏会重定向至 #quest/index）
         try:
             cur_h = self.session.fetch_hash(timeout=2.5)
         except (CdpError, OSError):
@@ -186,14 +194,31 @@ class Navigator:
         if not self._is_valid(gen):
             self._clear_guard(gen)
             return
-        if (not cur_h) or any(k in cur_h for k in ("#result", "supporter", "#raid")):
+        allowed_keys = ("#result", "supporter", "#raid", "#quest/index") if resolve_step2_url is not None else ("#result", "supporter", "#raid")
+        if (not cur_h) or any(k in cur_h for k in allowed_keys):
+            final_url = target_url
+            if resolve_step2_url is not None:
+                try:
+                    final_url = str(resolve_step2_url() or "").strip()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warn("Nav", f"Step#2 动态目标决策异常，回退原目标: {exc}")
+                    final_url = target_url
+            if not final_url:
+                self._clear_guard(gen)
+                return
             self._set_guard(gen, 0.35)
-            self._navigate_raw(target_url)
+            self._navigate_raw(final_url)
         else:
             self.log.debug("Nav", f"Step#2 跳过：当前已离开战斗/结算路径 ({cur_h})")
             self._clear_guard(gen)
 
-    def arm_after_reload_win(self, target_url: str, *, reason: str = "") -> None:
+    def arm_after_reload_win(
+        self,
+        target_url: str,
+        *,
+        reason: str = "",
+        resolve_step2_url: Callable[[], str] | None = None,
+    ) -> None:
         """接管已发出的单次 F5 刷新：不再重复 reload，直接等待结算响应体入账后跳回 target_url。"""
         if not target_url or self._is_blocked():
             return
@@ -219,7 +244,7 @@ class Navigator:
         )
         threading.Thread(
             target=self._wait_result_and_jump,
-            args=(gen, target_url, after_ms, wait_timeout_s),
+            args=(gen, target_url, after_ms, wait_timeout_s, resolve_step2_url),
             name="nav-arm-win",
             daemon=True,
         ).start()
@@ -232,13 +257,14 @@ class Navigator:
         is_multi: bool = True,
         mode: str | None = None,
         reason: str = "",
+        resolve_step2_url: Callable[[], str] | None = None,
     ) -> None:
         """战斗胜利后执行结算消费并回到 target_url（按配置模式调度，默认方案 R）。"""
         if not target_url or self._is_blocked():
             return
         eff_mode = mode or str(self.config.get("loop_jump_mode", "reload_event"))
         if eff_mode == "fixed_double":
-            self.jump_double(target_url, reason=reason)
+            self.jump_double(target_url, reason=reason, resolve_step2_url=resolve_step2_url)
             return
 
         d1 = _rand_ms(
@@ -285,11 +311,17 @@ class Navigator:
                 self._clear_guard(gen)
                 return
 
-            self._wait_result_and_jump(gen, target_url, after_ms, wait_timeout_s)
+            self._wait_result_and_jump(gen, target_url, after_ms, wait_timeout_s, resolve_step2_url)
 
         threading.Thread(target=worker, name="nav-win", daemon=True).start()
 
-    def jump_double(self, url: str, *, reason: str = "") -> None:
+    def jump_double(
+        self,
+        url: str,
+        *,
+        reason: str = "",
+        resolve_step2_url: Callable[[], str] | None = None,
+    ) -> None:
         """传统固定时间二段跳（保留为可选模式）。"""
         if not url or self._is_blocked():
             return
@@ -321,9 +353,20 @@ class Navigator:
             if not self._is_valid(gen):
                 self._clear_guard(gen)
                 return
-            if "supporter" in cur_hash or "#result" in cur_hash or cur_hash == "":
-                self.log.debug("Nav", f"Jump#2 -> {url} (cur={cur_hash})")
-                self._navigate_raw(url)
+            allowed_keys = ("supporter", "#result", "#quest/index") if resolve_step2_url is not None else ("supporter", "#result")
+            if cur_hash == "" or any(k in cur_hash for k in allowed_keys):
+                final_url = url
+                if resolve_step2_url is not None:
+                    try:
+                        final_url = str(resolve_step2_url() or "").strip()
+                    except Exception as exc:  # noqa: BLE001
+                        self.log.warn("Nav", f"Jump#2 动态目标决策异常，回退原目标: {exc}")
+                        final_url = url
+                if not final_url:
+                    self._clear_guard(gen)
+                    return
+                self.log.debug("Nav", f"Jump#2 -> {final_url} (cur={cur_hash})")
+                self._navigate_raw(final_url)
             else:
                 self.log.debug("Nav", f"Jump#2 跳过：当前已离开 supporter/result ({cur_hash})")
 

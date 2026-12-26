@@ -108,6 +108,18 @@ PARAM_DEFS: list[ParamDef] = [
              desc="Chrome 远程调试端口地址（需 --remote-debugging-port 启动）"),
     ParamDef("url_match", "连接与调试", "目标页面匹配串", "str", "granbluefantasy",
              desc="从 Chrome 标签页中筛选包含该子串的 GBF 页面"),
+    ParamDef("auto_launch_chrome", "连接与调试", "启动无主战页时自动启动 Chrome", "bool", True,
+             desc="启动时若未检测到可用 GBF 主战页，自动拉起带调试端口的 Chrome 实例并绑定主战页"),
+    ParamDef("auto_open_collect_tab", "连接与调试", "自动启动后顺便新建收菜页", "bool", True,
+             desc="自动启动并绑定主战页后，在后台新建并绑定收菜页（#quest/assist/unclaimed）"),
+    ParamDef("chrome_exe_path", "连接与调试", "Chrome 可执行文件路径", "str", "",
+             desc="留空自动检测系统 Chrome（如 C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe）"),
+    ParamDef("chrome_user_data_dir", "连接与调试", "Chrome 用户数据目录", "str", str(Path.home() / "GBFAgent"),
+             desc="对应 --user-data-dir 参数（留空默认使用当前用户目录下的 GBFAgent）"),
+    ParamDef("chrome_profile_dir", "连接与调试", "Chrome 配置文件目录名", "str", "Default",
+             desc="对应 --profile-directory 参数（默认 Default）"),
+    ParamDef("chrome_start_url", "连接与调试", "Chrome 启动目标地址", "str", "https://game.granbluefantasy.jp/",
+             desc="自动启动 Chrome 时默认打开的 GBF 入口地址"),
     ParamDef("debug_mode", "连接与调试", "Debug 日志模式", "bool", False,
              desc="开启后在运行日志区输出详细事件与调试信息；关闭仅输出关键状态"),
 
@@ -269,6 +281,12 @@ PARAM_DEFS: list[ParamDef] = [
              desc="每次强化/点击/重置步骤之间的最小随机缓冲"),
     ParamDef("artifact_action_delay_max", "圣遗物强化参数", "操作步进延迟上限", "int", 650, 200, 5000, "ms",
              desc="每次强化/点击/重置步骤之间的最大随机缓冲"),
+
+    # ---- 高难战斗全量录制参数 ----
+    ParamDef("br_reload_delay_min", "高难战斗录制", "拿完数据后 F5 延迟下限", "int", 80, 0, 2000, "ms",
+             desc="收到 normal_attack_result 等完整回包并写盘后，自动触发 F5 刷新的最小随机延迟"),
+    ParamDef("br_reload_delay_max", "高难战斗录制", "拿完数据后 F5 延迟上限", "int", 180, 0, 3000, "ms",
+             desc="收到 normal_attack_result 等完整回包并写盘后，自动触发 F5 刷新的最大随机延迟"),
 ]
 
 PARAM_MAP: dict[str, ParamDef] = {p.key: p for p in PARAM_DEFS}
@@ -321,6 +339,14 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "artifact_notify_win": True,
     "artifact_notify_pushdeer": False,
     "artifact_stats_cache": {},
+    # 高难战斗全量录制（默认仅针对天元 / 极法）
+    "br_enabled": False,
+    "br_target_tengen": True,
+    "br_target_faa0": True,
+    "br_record_all_raids": False,
+    "br_auto_reload_after_attack": True,
+    "br_auto_reload_after_skill": False,
+    "br_capture_ws": True,
 }
 
 
@@ -453,9 +479,10 @@ class ConfigStore:
                             continue
                         seen_qids.add(qid)
                         try:
-                            target_cnt = max(1, min(20, int(float(item.get("targetCount", 1) or 1))))
+                            target_cnt = max(1, int(float(item.get("targetCount", 1) or 1)))
                         except (TypeError, ValueError):
                             target_cnt = 1
+                        unlimited = bool(item.get("unlimited", False))
                         sk_mode = str(item.get("skMode") or "full").strip().lower()
                         if sk_mode not in ("full", "attack"):
                             sk_mode = "full"
@@ -472,6 +499,7 @@ class ConfigStore:
                             "name": str(item.get("name") or "").strip(),
                             "enabled": bool(item.get("enabled", True)),
                             "targetCount": target_cnt,
+                            "unlimited": unlimited,
                             "skMode": sk_mode,
                             "autoBackup": bool(item.get("autoBackup", False)),
                             "backupTurn": b_turn,

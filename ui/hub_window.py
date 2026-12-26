@@ -22,6 +22,7 @@ from core.logger import LogBus, LogEntry
 from core.tray import TrayIcon, ensure_default_ico
 from core.version import APP_NAME, APP_SUBTITLE, __version__
 from ui.autohost_panel import AutoHostPanel
+from ui.battle_record_panel import BattleRecordPanel
 from ui.farm_panel import FarmPanel
 from ui.floating_panel import FloatingPanel
 from ui.raid_catalog_panel import RaidCatalogPanel
@@ -59,6 +60,7 @@ class HubApp:
         ("loop", "repeat", "周回助手"),
         ("autojoin", "swords", "河道加入"),
         ("autohost", "flag", "自动自发"),
+        ("battle_record", "disc", "高难录像"),
         ("artifact", "sparkles", "圣遗物强化"),
         ("autocollect", "inbox", "自动收菜"),
         ("farm", "chart", "肝度统计"),
@@ -87,6 +89,7 @@ class HubApp:
         self.root = tk.Tk()
         self._scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
         self._running = True
+        self.restart_requested = False
         self._last_pump_err_at = 0.0
         self._last_sk_countdown_text = ""
         self.root.report_callback_exception = self._on_tk_exception
@@ -392,7 +395,7 @@ class HubApp:
 
             self._nav_items[key] = (row, bar, ic_widget, tx_lbl, dot_cv)
 
-        # 导航栏底部：清晰的悬浮条显/隐按钮 + 退出程序按钮
+        # 导航栏底部：清晰的悬浮条显/隐按钮 + 重启 / 退出并排按钮（不额外增加纵向高度）
         nav_bottom = tk.Frame(nav, bg=COLORS["nav_bg"], pady=self._s(9), padx=self._s(10))
         nav_bottom.pack(side="bottom", fill="x")
         tk.Frame(nav_bottom, bg=COLORS["border"], height=1).pack(fill="x", pady=(0, self._s(8)))
@@ -404,12 +407,24 @@ class HubApp:
         )
         self.float_toggle_btn.pack(fill="x", pady=(0, self._s(6)))
 
-        quit_btn = ModernButton(
-            nav_bottom, text="退出程序", command=self.quit,
-            variant="danger_soft", font=(FONT_UI, 8, "bold"),
-            padx=self._s(8), pady=self._s(5), radius=self._s(7), expand_width=True,
+        nav_act_row = tk.Frame(nav_bottom, bg=COLORS["nav_bg"])
+        nav_act_row.pack(fill="x")
+        nav_act_row.columnconfigure(0, weight=1, uniform="nav_act")
+        nav_act_row.columnconfigure(1, weight=1, uniform="nav_act")
+
+        self.restart_btn = ModernButton(
+            nav_act_row, text="重启", command=self.restart,
+            variant="teal", font=(FONT_UI, 8, "bold"),
+            padx=self._s(6), pady=self._s(5), radius=self._s(7), expand_width=True,
         )
-        quit_btn.pack(fill="x")
+        self.restart_btn.grid(row=0, column=0, sticky="ew", padx=(0, self._s(3)))
+
+        self.quit_btn = ModernButton(
+            nav_act_row, text="退出", command=self.quit,
+            variant="danger_soft", font=(FONT_UI, 8, "bold"),
+            padx=self._s(6), pady=self._s(5), radius=self._s(7), expand_width=True,
+        )
+        self.quit_btn.grid(row=0, column=1, sticky="ew", padx=(self._s(3), 0))
 
         # ---- 右侧主区域 ----
         self.main_area = tk.Frame(container, bg=COLORS["bg"])
@@ -471,6 +486,13 @@ class HubApp:
             scale=self._scale,
         )
         self._panels["autohost"] = self.autohost_panel
+        self.battle_record_panel = BattleRecordPanel(
+            self.main_area,
+            self.engine.battle_recorder,
+            self.config,
+            scale=self._scale,
+        )
+        self._panels["battle_record"] = self.battle_record_panel
         self._panels["artifact"] = self._build_artifact_panel(self.main_area)
         self._panels["autocollect"] = self._build_autocollect_panel(self.main_area)
         self.farm_panel = FarmPanel(
@@ -531,6 +553,8 @@ class HubApp:
             self.special_drops_panel.refresh()
         elif key == "raid_catalog":
             self.raid_catalog_panel.refresh()
+        elif key == "battle_record":
+            self.battle_record_panel.refresh(force=True)
         self._active_tab = key
         for tkey, _, tlabel in self.TABS:
             if tkey == key:
@@ -1259,25 +1283,37 @@ class HubApp:
         self,
         entry,
         target_lbl: tk.Label,
-        px: int,
+        px: int | tuple[int, int],
         cache_refs: dict[str, tk.PhotoImage],
         prefix: str,
+        *,
+        quest_only: bool = False,
     ) -> bool:
         """优先读取本地缓存缩略图并绑定到 target_lbl；缺失时异步原地回填，不重建列表。"""
         if entry is None:
             return False
-        if entry.boss_img_id:
-            ref_key = f"{prefix}:b:{entry.quest_id}:{entry.boss_img_id}:{px}"
+        w, h = (px, px) if isinstance(px, int) else (int(px[0]), int(px[1]))
+        if quest_only:
+            if not entry.quest_thumb:
+                return False
+            ref_key = f"{prefix}:q:{entry.quest_id}:{entry.quest_thumb}:{w}x{h}"
+            png_path = self.engine.image_cache.get_quest_png(
+                entry.quest_thumb,
+                size=(w, h),
+                on_ready=lambda p, lbl=target_lbl, rk=ref_key: self._apply_raid_thumb_async(lbl, rk, p, cache_refs),
+            )
+        elif entry.boss_img_id:
+            ref_key = f"{prefix}:b:{entry.quest_id}:{entry.boss_img_id}:{w}x{h}"
             png_path = self.engine.image_cache.get_boss_png(
                 entry.boss_img_id,
-                size=(px, px),
+                size=(w, h),
                 on_ready=lambda p, lbl=target_lbl, rk=ref_key: self._apply_raid_thumb_async(lbl, rk, p, cache_refs),
             )
         elif entry.quest_thumb:
-            ref_key = f"{prefix}:q:{entry.quest_id}:{entry.quest_thumb}:{px}"
+            ref_key = f"{prefix}:q:{entry.quest_id}:{entry.quest_thumb}:{w}x{h}"
             png_path = self.engine.image_cache.get_quest_png(
                 entry.quest_thumb,
-                size=(px, px),
+                size=(w, h),
                 on_ready=lambda p, lbl=target_lbl, rk=ref_key: self._apply_raid_thumb_async(lbl, rk, p, cache_refs),
             )
         else:
@@ -1913,7 +1949,6 @@ class HubApp:
                 int(cfg.get("retreatTurns", 0) or 0),
                 int(cfg.get("minHonor", 0) or 0),
                 entry.quest_id if entry is not None else "",
-                entry.boss_img_id if entry is not None else "",
                 entry.quest_thumb if entry is not None else "",
                 entry.note if entry is not None else "",
                 (entry.aliases[0] if entry.aliases else "") if entry is not None else "",
@@ -1946,7 +1981,8 @@ class HubApp:
             tk.Label(self.aj_raid_list_frame, text="暂无副本配置，请添加、抓取 chapterName 或「从副本库选择」",
                      bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9), pady=self._s(6)).pack(fill="x")
             return
-        icon_px = self._s(32)
+        thumb_w = self._s(48)
+        thumb_h = self._s(34)
         for idx, cfg in enumerate(raids):
             is_editing = idx == self._aj_edit_idx
             bg = COLORS["accent_soft"] if is_editing else COLORS["surface"]
@@ -1970,13 +2006,15 @@ class HubApp:
             clickable_widgets: list[tk.Misc] = []
 
             entry = self._resolve_aj_catalog_entry(cfg)
-            if entry is not None and (entry.boss_img_id or entry.quest_thumb):
-                ico_box = tk.Frame(row, bg=bg, width=icon_px, height=icon_px, cursor="hand2")
+            if entry is not None and entry.quest_thumb:
+                ico_box = tk.Frame(row, bg=bg, width=thumb_w, height=thumb_h, cursor="hand2")
                 ico_box.pack(side="left", padx=(0, self._s(8)))
                 ico_box.pack_propagate(False)
                 ico_lbl = tk.Label(ico_box, bg=bg, cursor="hand2")
                 ico_lbl.place(relx=0.5, rely=0.5, anchor="center")
-                self._bind_raid_thumb_label(entry, ico_lbl, icon_px, self._aj_photo_refs, "aj")
+                self._bind_raid_thumb_label(
+                    entry, ico_lbl, (thumb_w, thumb_h), self._aj_photo_refs, "aj", quest_only=True
+                )
                 bg_widgets.extend([ico_box, ico_lbl])
                 clickable_widgets.extend([ico_box, ico_lbl])
 
@@ -2760,7 +2798,14 @@ class HubApp:
         log_dir = self.log.log_file.parent if self.log.log_file else (self._base_dir / "data" / "logs")
         log_dir.mkdir(parents=True, exist_ok=True)
         try:
-            os.startfile(str(log_dir))  # type: ignore[attr-defined]
+            if sys.platform == "win32":
+                os.startfile(str(log_dir))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                import subprocess
+                subprocess.Popen(["open", str(log_dir)])
+            else:
+                import subprocess
+                subprocess.Popen(["xdg-open", str(log_dir)])
         except Exception as exc:  # noqa: BLE001
             self.log.warn("Core", f"无法打开日志目录 ({log_dir}): {exc}")
 
@@ -2964,6 +3009,9 @@ class HubApp:
                     self.bring_to_front()
                 elif ev == "tray_toggle_float":
                     self._toggle_floating()
+                elif ev == "tray_restart":
+                    self.restart()
+                    return
                 elif ev == "tray_quit":
                     self.quit()
                     return
@@ -3056,11 +3104,17 @@ class HubApp:
         ah_jam_stat = self.engine.autojoin.get_jam_window_status()
         ah_tuple = (ah.is_active, ah.is_paused, ah.state_version, ah_jam_on, ah_jam_stat)
 
+        br_st = self.engine.battle_recorder.get_live_status()
+        br_tuple = (
+            br_st["enabled"], br_st["recording"], br_st["turn"],
+            br_st["packet_count"], br_st["state_version"],
+        )
+
         ui_key = (
             captcha_on, running, draining, mode_str, connected,
             stats_tuple, dbg, float_vis, loop_on,
             boss_on, sr_tuple, loop_cyc_on,
-            aj_on, aj_vis, aj_ar, aj_fr, aj_stats_tuple, aj_live_tuple, ah_tuple, ac_tuple, art_tuple,
+            aj_on, aj_vis, aj_ar, aj_fr, aj_stats_tuple, aj_live_tuple, ah_tuple, br_tuple, ac_tuple, art_tuple,
         )
         if ui_key != self._last_ui_key:
             self._last_ui_key = ui_key
@@ -3087,6 +3141,7 @@ class HubApp:
                 "loop": COLORS["accent"] if loop_on else "",
                 "autojoin": COLORS["accent"] if aj_on else "",
                 "autohost": COLORS["yellow"] if ah.is_paused else (COLORS["cyan"] if ah.is_active else ""),
+                "battle_record": COLORS["red_fg"] if br_st["recording"] else (COLORS["accent"] if br_st["enabled"] else ""),
                 "artifact": COLORS["yellow"] if art.enhancing else "",
                 "autocollect": COLORS["accent"] if ac_on else "",
             }
@@ -3260,6 +3315,8 @@ class HubApp:
             self.raid_catalog_panel.refresh()
         elif self._active_tab == "autohost":
             self.autohost_panel.refresh()
+        elif self._active_tab == "battle_record":
+            self.battle_record_panel.refresh()
 
         cur_db_ver = self.engine.raid_db.version
         if cur_db_ver != self._last_raid_db_ver:
@@ -3482,7 +3539,9 @@ class HubApp:
         self._rebind_preview_after_id = self.root.after(1000, _tick)
         return win
 
-    def quit(self) -> None:
+    def _shutdown(self, *, join_threads: bool = False) -> None:
+        if not self._running:
+            return
         self._running = False
         self._close_rebind_screenshot_popup()
         self._commit_all_settings()
@@ -3495,7 +3554,34 @@ class HubApp:
         self.hotkeys.stop()
         if self.tray is not None:
             self.tray.stop()
-        self.root.after(120, self.root.destroy)
+        if join_threads:
+            try:
+                if self.hotkeys.is_alive():
+                    self.hotkeys.join(timeout=1.0)
+            except Exception:  # noqa: BLE001
+                pass
+            if self.tray is not None:
+                try:
+                    if self.tray.is_alive():
+                        self.tray.join(timeout=1.0)
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            self.root.after(120, self.root.destroy)
+        except tk.TclError:
+            pass
+
+    def restart(self) -> None:
+        """优雅停止当前实例并请求入口进程在释放单实例锁后重新拉起程序。"""
+        if not self._running:
+            return
+        self.restart_requested = True
+        self.log.info("Core", "正在重启程序…")
+        self._shutdown(join_threads=True)
+
+    def quit(self) -> None:
+        self.restart_requested = False
+        self._shutdown(join_threads=False)
 
     def run(self) -> None:
         self.root.mainloop()

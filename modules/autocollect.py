@@ -138,6 +138,11 @@ def select_collect_target(targets: list[dict], *, main_target_id: str = "") -> d
 class AutoCollectModule:
     CONFLICT_COOLDOWN_S = 3.5
     RESULT_FALLBACK_TIMEOUT_S = 12.0
+    MIN_WAKE_INTERVAL_S = 2.5
+    MIN_RELOAD_INTERVAL_S = 4.0
+    EMPTY_RECONCILE_SETTLE_S = 3.0
+    FAST_POLL_MIN_S = 4.5
+    FAST_POLL_MAX_S = 6.5
 
     def __init__(
         self,
@@ -182,6 +187,11 @@ class AutoCollectModule:
         # 内部节拍状态
         self._busy = False
         self._next_refresh_at: float | None = None
+        self._last_wake_at: float = 0.0
+        self._last_reload_at: float = 0.0
+        self._empty_reconciled_at: float = -1.0
+        self._fast_poll_checker: Callable[[], bool] | None = None
+        self._on_unclaimed_empty: Callable[[], Any] | None = None
         self._last_conflict_at: float = 0.0
         self._result_hash_seen: str = ""
         self._result_entered_at: float = 0.0
@@ -204,6 +214,36 @@ class AutoCollectModule:
     @property
     def target_id(self) -> str:
         return self.session.target_id
+
+    @property
+    def is_monitoring_active(self) -> bool:
+        h = self.last_hash or self.session.current_hash or ""
+        return bool(self.enabled and self.connected and (_UNCLAIMED_HASH in h or _RESULT_MULTI_HASH in h))
+
+    def set_fast_poll_checker(self, fn: Callable[[], bool] | None) -> None:
+        self._fast_poll_checker = fn
+
+    def set_unclaimed_empty_callback(self, fn: Callable[[], Any] | None) -> None:
+        self._on_unclaimed_empty = fn
+
+    def request_immediate_refresh(self, reason: str = "") -> None:
+        """外部联动（如河道堵车 / 无限自发换场）：唤醒收菜页尽快刷一次未领取列表，带防频刷与防打断渲染保护。"""
+        if not self.enabled or not self.connected or self.captcha.is_active:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if (now - self._last_wake_at) < self.MIN_WAKE_INTERVAL_S:
+                return
+            self._last_wake_at = now
+            min_due = (self._last_reload_at + self.MIN_RELOAD_INTERVAL_S) if self._last_reload_at > 0.0 else 0.0
+            if min_due > now:
+                # 刚触发过 Page.reload 不足 4s：让当前未领取页完成 AJAX 渲染后再刷，绝不中途打断
+                if self._next_refresh_at is None or self._next_refresh_at > min_due:
+                    self._next_refresh_at = min_due
+            else:
+                self._next_refresh_at = 0.0
+        if reason:
+            self.log.debug("AutoCollect", f"收到加速查菜唤醒（{reason}）")
 
     @property
     def origin(self) -> str:
@@ -232,6 +272,12 @@ class AutoCollectModule:
         return random.randint(lo, hi) / 1000.0
 
     def _rand_refresh_delay_s(self) -> float:
+        if self._fast_poll_checker is not None:
+            try:
+                if self._fast_poll_checker():
+                    return random.uniform(self.FAST_POLL_MIN_S, self.FAST_POLL_MAX_S)
+            except Exception:  # noqa: BLE001
+                pass
         base = int(self.config.get("ac_refresh_base", 10000))
         rmin = int(self.config.get("ac_refresh_range_min", -2345))
         rmax = max(rmin, int(self.config.get("ac_refresh_range_max", 2678)))
@@ -344,6 +390,9 @@ class AutoCollectModule:
             client = self.session.ensure_connected()
             client.call("Page.navigate", {"url": url}, timeout=8.0)
             self.session.update_location(url=url)
+            if _UNCLAIMED_HASH in url:
+                with self._lock:
+                    self._last_reload_at = time.monotonic()
             self.log.debug("AutoCollect", f"navigate ({reason}) -> {url}")
             return True
         except (CdpError, OSError) as exc:
@@ -353,6 +402,8 @@ class AutoCollectModule:
     def _reload(self, reason: str) -> bool:
         try:
             client = self.session.ensure_connected()
+            with self._lock:
+                self._last_reload_at = time.monotonic()
             client.call("Page.reload", {"ignoreCache": False}, timeout=8.0)
             self.log.debug("AutoCollect", f"reload ({reason})")
             return True
@@ -371,7 +422,10 @@ class AutoCollectModule:
             self.session.update_location(url=href)
         else:
             self.session.update_location(hash_str=h)
-        self.unclaimed_count = int(info.get("unclaimedCount", 0) or 0)
+        if _UNCLAIMED_HASH in h:
+            self.unclaimed_count = int(info.get("unclaimedCount", 0) or 0)
+        elif _RESULT_MULTI_HASH not in h:
+            self.unclaimed_count = 0
 
         if not self.enabled:
             self.status_text = "已连接（待机）"
@@ -447,15 +501,33 @@ class AutoCollectModule:
                 threading.Thread(target=do_enter, name="ac-enter", daemon=True).start()
                 return
 
-            # 列表为空 → 按基准 + 随机偏移定时刷新
-            if self._next_refresh_at is None:
-                delay_s = self._rand_refresh_delay_s()
-                self._next_refresh_at = now + delay_s
-                self.log.debug("AutoCollect", f"暂无待结算副本，{delay_s:.2f}s 后刷新列表")
-            remain = max(0.0, self._next_refresh_at - now)
+            # 列表为空且页面已稳定渲染（距上次刷新/跳回 ≥ 3s）→ 通知河道模块清理超限残留幽灵记录
+            if (
+                self._on_unclaimed_empty is not None
+                and self._last_reload_at > 0.0
+                and (now - self._last_reload_at) >= self.EMPTY_RECONCILE_SETTLE_S
+                and self._empty_reconciled_at != self._last_reload_at
+            ):
+                self._empty_reconciled_at = self._last_reload_at
+                try:
+                    self._on_unclaimed_empty()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.debug("AutoCollect", f"未领取空列表校准回调异常: {exc}")
+
+            # 列表为空 → 按基准 + 随机偏移定时刷新（同时严守最小刷新间距，避免打断正在加载的列表）
+            with self._lock:
+                if self._next_refresh_at is None:
+                    delay_s = self._rand_refresh_delay_s()
+                    self._next_refresh_at = now + delay_s
+                    self.log.debug("AutoCollect", f"暂无待结算副本，{delay_s:.2f}s 后刷新列表")
+                min_due = (self._last_reload_at + self.MIN_RELOAD_INTERVAL_S) if self._last_reload_at > 0.0 else 0.0
+                due_at = max(self._next_refresh_at, min_due)
+                remain = max(0.0, due_at - now)
+                should_reload = now >= due_at
+                if should_reload:
+                    self._next_refresh_at = None
             self.status_text = f"待机监控中（{remain:.1f}s 后刷新）"
-            if now >= self._next_refresh_at:
-                self._next_refresh_at = None
+            if should_reload:
                 self._busy = True
                 try:
                     self._reload("定时刷新未领取列表")
@@ -480,6 +552,7 @@ class AutoCollectModule:
                 m_rid = _RESULT_RAID_RE.search(h)
                 rid_label = m_rid.group(1) if m_rid else ""
                 if rid_label:
+                    self.unclaimed_count = max(0, self.unclaimed_count - 1)
                     self._notify_raid_finished(rid_label, "result")
 
                 delay_s = 0.6 + self._rand_action_delay_s()

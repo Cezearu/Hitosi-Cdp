@@ -33,11 +33,36 @@ __all__ = [
     "extract_abilities_from_raw",
     "sum_contributions",
     "estimate_turn_lockout_sec",
+    "payload_has_trial_flag",
 ]
 
 _GBF_HOSTS = ("granbluefantasy.jp", "mbga.jp")
 _START_RE = re.compile(r"/rest/(?:raid|multiraid)/start\.json")
 _RESULT_INDEX_RE = re.compile(r"^/result(?:multi)?/content/index/")
+_LOBBY_ROOM_HASH_RE = re.compile(r"#lobby/room/(\d+)", re.I)
+_SUPPORTER_LOBBY_ROOM_RE = re.compile(r"#quest/supporter_lobby/\d+/\d+/\d+/\d+/(\d+)", re.I)
+_RAID_MULTI_HASH_RE = re.compile(r"#raid_multi/(\d+)", re.I)
+_TRIAL_FLAG_KEYS = (
+    "is_trial",
+    "trial_flag",
+    "trial_mode",
+    "is_trial_mode",
+    "is_trial_battle",
+    "trial_battle_flag",
+    "is_practice",
+    "practice_flag",
+)
+_TRIAL_NESTED_KEYS = (
+    "lobby_room_data",
+    "room_data",
+    "room",
+    "lobby",
+    "option",
+    "quest",
+    "raid",
+    "battle",
+)
+_TRIAL_PROBE_KEY_RE = re.compile(r"trial|lobby|room|practice|mode|type|free|ap|quest|multi", re.I)
 
 # 白名单路径前缀/子串：只解析和拉取业务真正需要的 JSON，极低开销
 _WATCH_SUBSTRINGS = (
@@ -47,6 +72,12 @@ _WATCH_SUBSTRINGS = (
     "/quest/create_quest",
     "/quest/raid_deck_data_create",
     "/quest/unclaimed_reward",
+    "/party/deck",
+    "/party/job_equipped",
+    "/party/npc/",
+    "/npc/npc/",
+    "/party/calculate_setting",
+    "/party/save_calculate_setting",
     "/result/",
     "/resultmulti/",
 )
@@ -225,6 +256,48 @@ def _parse_post_json(post_data: str | None) -> dict[str, Any]:
         return {}
 
 
+def payload_has_trial_flag(obj: Any, *, _depth: int = 0) -> bool:
+    """检查 GBF API 请求/响应 JSON 是否携带试炼/训练模式标志位（安全忽略 0 / False / None）。"""
+    if not isinstance(obj, dict) or _depth > 2:
+        return False
+    for k in _TRIAL_FLAG_KEYS:
+        if k in obj:
+            val = obj.get(k)
+            if val is True or val == 1 or str(val).strip().lower() in ("1", "true"):
+                return True
+    for k in ("room_type", "battle_mode", "lobby_mode"):
+        val = obj.get(k)
+        if val is not None and str(val).strip().lower() == "trial":
+            return True
+    if _depth < 2:
+        for nk in _TRIAL_NESTED_KEYS:
+            sub = obj.get(nk)
+            if isinstance(sub, dict) and payload_has_trial_flag(sub, _depth=_depth + 1):
+                return True
+    return False
+
+
+def _summarize_trial_probe(obj: Any, *, max_len: int = 240) -> str:
+    """提取与试炼/共斗房间相关的精简键值摘要，供实机确认协议字段名（单次去重打印）。"""
+    if not isinstance(obj, dict):
+        return "{}"
+    parts: list[str] = []
+    for k, v in obj.items():
+        ks = str(k)
+        if _TRIAL_PROBE_KEY_RE.search(ks):
+            if isinstance(v, (str, int, float, bool)) or v is None:
+                parts.append(f"{ks}={v!r}")
+            elif isinstance(v, dict):
+                sub_parts = [
+                    f"{sk}={sv!r}"
+                    for sk, sv in v.items()
+                    if isinstance(sv, (str, int, float, bool)) or sv is None
+                ][:8]
+                parts.append(f"{ks}={{{', '.join(sub_parts)}}}")
+    text = ", ".join(parts) if parts else f"keys={list(obj.keys())[:12]}"
+    return text[:max_len]
+
+
 def _is_watched_gbf_url(url: str) -> tuple[bool, str]:
     try:
         u = urlparse(url)
@@ -273,11 +346,206 @@ class NetworkBus:
         self._on_request_sent: list[Callable[[str, str, str | None], None]] = []
         self._on_result_index_200: list[Callable[[str], None]] = []
         self._on_asset_url: list[Callable[[str], None]] = []
+        self._on_ws_frame: list[Callable[[str], None]] = []
 
         # 缓存最近一次进场 Boss 信息（供「一键抓取当前 Boss 名」与直奔结算使用）
         self.last_battle_start: BattleStartEvent | None = None
 
+        # 试炼房间（トライアルモード）与试炼战斗 raid_id 追踪表
+        self._trial_room_ids: list[str] = []
+        self._trial_room_set: set[str] = set()
+        self._trial_raid_ids: list[str] = []
+        self._trial_raid_set: set[str] = set()
+        self._pending_trial_entry_at: float = 0.0
+        self._last_lobby_room_id: str = ""
+        self._last_lobby_room_at: float = 0.0
+        self._probed_trial_keys: set[str] = set()
+
         self.session.add_cdp_listener(self._on_cdp_event)
+        self.session.add_hash_listener(self._on_session_hash_changed)
+
+    # ---------------- trial room / raid tracking ----------------
+
+    def mark_trial_room(self, room_id: str, *, source: str = "") -> bool:
+        rid = str(room_id or "").strip()
+        if not rid or not rid.isdigit():
+            return False
+        with self._lock:
+            if rid in self._trial_room_set:
+                return False
+            self._trial_room_ids.append(rid)
+            self._trial_room_set.add(rid)
+            if len(self._trial_room_ids) > 200:
+                old = self._trial_room_ids.pop(0)
+                if old not in self._trial_room_ids:
+                    self._trial_room_set.discard(old)
+        src_note = f"（来源={source}）" if source else ""
+        self.log.info("Trial", f"识别到试炼房间 room_id={rid}{src_note}，该房战斗将不计入肝度与自发统计")
+        return True
+
+    def mark_trial_raid(self, raid_id: str, *, source: str = "") -> bool:
+        rid = str(raid_id or "").strip()
+        if not rid or not rid.isdigit():
+            return False
+        with self._lock:
+            if rid in self._trial_raid_set:
+                return False
+            self._trial_raid_ids.append(rid)
+            self._trial_raid_set.add(rid)
+            if len(self._trial_raid_ids) > 500:
+                old = self._trial_raid_ids.pop(0)
+                if old not in self._trial_raid_ids:
+                    self._trial_raid_set.discard(old)
+        src_note = f"（来源={source}）" if source else ""
+        self.log.info("Trial", f"标记试炼战斗 raid_id={rid}{src_note}，跳过肝度与自发统计")
+        return True
+
+    def is_trial_room(self, room_id: str) -> bool:
+        rid = str(room_id or "").strip()
+        if not rid:
+            return False
+        with self._lock:
+            return rid in self._trial_room_set
+
+    def is_trial_raid(self, raid_id: str) -> bool:
+        rid = str(raid_id or "").strip()
+        if not rid:
+            return False
+        with self._lock:
+            return rid in self._trial_raid_set
+
+    def notify_popup(self, cur_hash: str, header: str, body: str) -> None:
+        """接收主页面弹窗通知，识别共斗大厅创建试炼房间的确认弹窗。"""
+        h = str(cur_hash or "")
+        hdr = str(header or "")
+        bd = str(body or "")
+        if "トライアルモード" in hdr or "トライアルモードでルームを作成" in bd:
+            with self._lock:
+                self._pending_trial_entry_at = time.monotonic()
+            m = _LOBBY_ROOM_HASH_RE.search(h)
+            if m:
+                self.mark_trial_room(m.group(1), source="弹窗")
+
+    def notify_trial_lobby_dom(self, cur_hash: str) -> None:
+        """当主页面位于 #lobby/room/<id> 且 DOM 显示トライアルモード标识时，立即登记试炼房。"""
+        m = _LOBBY_ROOM_HASH_RE.search(str(cur_hash or ""))
+        if m:
+            self.mark_trial_room(m.group(1), source="房间DOM")
+
+    def _on_session_hash_changed(self, old_hash: str, new_hash: str) -> None:
+        oh = str(old_hash or "").strip()
+        nh = str(new_hash or "").strip()
+        if not nh:
+            return
+        now = time.monotonic()
+        m_room = _LOBBY_ROOM_HASH_RE.search(nh)
+        m_sup_lobby = _SUPPORTER_LOBBY_ROOM_RE.search(nh)
+        if m_room or m_sup_lobby:
+            room_id = m_room.group(1) if m_room else m_sup_lobby.group(1)  # type: ignore[union-attr]
+            should_mark = False
+            with self._lock:
+                self._last_lobby_room_id = room_id
+                self._last_lobby_room_at = now
+                if m_room and self._pending_trial_entry_at > 0 and (now - self._pending_trial_entry_at) <= 60.0:
+                    self._pending_trial_entry_at = 0.0
+                    should_mark = True
+            if should_mark:
+                self.mark_trial_room(room_id, source="建房弹窗")
+            return
+
+        m_raid = _RAID_MULTI_HASH_RE.search(nh)
+        if m_raid:
+            raid_id = m_raid.group(1)
+            from_room = ""
+            m_old_room = _LOBBY_ROOM_HASH_RE.search(oh)
+            if m_old_room:
+                from_room = m_old_room.group(1)
+            elif not oh or oh.startswith("#lobby/"):
+                with self._lock:
+                    if self._last_lobby_room_id and (now - self._last_lobby_room_at) <= 20.0:
+                        from_room = self._last_lobby_room_id
+            if from_room and self.is_trial_room(from_room):
+                self.mark_trial_raid(raid_id, source=f"试炼房路由:{from_room}")
+
+    def _log_trial_probe_once(self, tag: str, obj_id: str, detail: str) -> None:
+        key = f"{tag}:{obj_id}"
+        with self._lock:
+            if key in self._probed_trial_keys:
+                return
+            self._probed_trial_keys.add(key)
+            if len(self._probed_trial_keys) > 300:
+                self._probed_trial_keys.clear()
+        self.log.info("TrialProbe", f"{tag} id={obj_id} | {detail}")
+
+    def _inspect_trial_api(self, path: str, post_data: str | None, data: dict[str, Any]) -> None:
+        """在派发 api_json 之前检查共斗房/建房/进战接口的试炼标志与房间关联，确保下游模块同步命中。"""
+        req = _parse_post_json(post_data)
+        cur_h = str(self.session.current_hash or "")
+        m_cur_room = _LOBBY_ROOM_HASH_RE.search(cur_h) or _SUPPORTER_LOBBY_ROOM_RE.search(cur_h)
+        cur_room_id = m_cur_room.group(1) if m_cur_room else ""
+
+        req_room_id = ""
+        for cand in (
+            req.get("room_id"),
+            req.get("lobby_id"),
+            req.get("lobby_room_id"),
+            data.get("room_id"),
+            data.get("lobby_id"),
+            (data.get("lobby_room_data") or {}).get("room_id") if isinstance(data.get("lobby_room_data"), dict) else None,
+        ):
+            s = str(cand or "").strip()
+            if s.isdigit():
+                req_room_id = s
+                break
+
+        eff_room_id = req_room_id or cur_room_id
+
+        if "/rest/lobby/" in path:
+            has_flag = payload_has_trial_flag(req) or payload_has_trial_flag(data)
+            if has_flag:
+                if eff_room_id:
+                    self.mark_trial_room(eff_room_id, source=f"API:{path}")
+                else:
+                    with self._lock:
+                        self._pending_trial_entry_at = time.monotonic()
+            if (eff_room_id and self.is_trial_room(eff_room_id)) or has_flag:
+                self._log_trial_probe_once(
+                    path,
+                    eff_room_id or "-",
+                    f"req={_summarize_trial_probe(req, max_len=110)} res={_summarize_trial_probe(data, max_len=160)}",
+                )
+            return
+
+        if "/quest/create_quest" in path:
+            raid_id = str(data.get("raid_id") or "").strip()
+            has_flag = payload_has_trial_flag(req) or payload_has_trial_flag(data)
+            # 仅当请求显式带房间号或当前页位于共斗房时才归属到房间，避免普通 #quest/supporter 自发误判
+            is_normal_supporter = cur_h.startswith("#quest/supporter/") and "supporter_lobby" not in cur_h
+            in_trial_room = bool(eff_room_id and not is_normal_supporter and self.is_trial_room(eff_room_id))
+            if raid_id and (in_trial_room or has_flag):
+                self.mark_trial_raid(raid_id, source=f"create_quest:room={eff_room_id or '-'}")
+                self._log_trial_probe_once(
+                    "/quest/create_quest",
+                    raid_id,
+                    f"req={_summarize_trial_probe(req, max_len=120)} res={_summarize_trial_probe(data, max_len=140)}",
+                )
+            return
+
+        if _START_RE.search(path):
+            raid_id = str(data.get("raid_id") or "").strip()
+            if raid_id and payload_has_trial_flag(data):
+                self.mark_trial_raid(raid_id, source="start.json标志位")
+            if raid_id and self.is_trial_raid(raid_id):
+                self._log_trial_probe_once(path, raid_id, _summarize_trial_probe(data, max_len=240))
+            return
+
+        if "/rest/multiraid/lobby_room_data/" in path:
+            m_rid = re.search(r"/lobby_room_data/(\d+)", path)
+            raid_id = m_rid.group(1) if m_rid else str(data.get("raid_id") or "").strip()
+            if raid_id and payload_has_trial_flag(data):
+                self.mark_trial_raid(raid_id, source="lobby_room_data")
+            if raid_id and self.is_trial_raid(raid_id):
+                self._log_trial_probe_once("lobby_room_data", raid_id, _summarize_trial_probe(data, max_len=240))
 
     # ---------------- lifecycle ----------------
 
@@ -330,6 +598,12 @@ class NetworkBus:
             if fn not in self._on_asset_url:
                 self._on_asset_url.append(fn)
 
+    def subscribe_ws_frame(self, fn: Callable[[str], None]) -> None:
+        """fn(payload_text) — 只读被动订阅战斗 WebSocket 文本帧（如 bossUpdate / memberJoin）。"""
+        with self._lock:
+            if fn not in self._on_ws_frame:
+                self._on_ws_frame.append(fn)
+
     # ---------------- CDP event ingestion (reader thread — non-blocking!) ----------------
 
     def _on_cdp_event(self, msg: dict) -> None:
@@ -337,6 +611,13 @@ class NetworkBus:
         if not method.startswith("Network."):
             return
         params = msg.get("params") or {}
+        if method == "Network.webSocketFrameReceived":
+            if self._on_ws_frame:
+                resp = params.get("response") or {}
+                payload = resp.get("payloadData")
+                if isinstance(payload, str) and payload:
+                    self._emit(self._on_ws_frame, payload)
+            return
         rid = params.get("requestId")
         if not rid:
             return
@@ -505,6 +786,9 @@ class NetworkBus:
             data = parsed
 
             self.log.debug(self._log_module, f"200 {path}")
+
+            # 0. 试炼房/试炼战元数据预检（必须在派发 api_json 之前完成，确保 FarmStats/AutoHost 同步识别）
+            self._inspect_trial_api(path, post_data, data)
 
             # 1. 全量白名单 API 事件
             api_ev = ApiJsonEvent(

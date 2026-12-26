@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import collections
+import json
 import random
 import re
 import threading
@@ -193,6 +194,16 @@ class AutoJoinModule:
         self._jam_timestamps: collections.deque[float] = collections.deque()
         self._last_popup_act_at = 0.0
 
+        # 活跃参战池（追踪通过河道参战进本、尚未确认结束的 raid_id，避免收菜间歇旧未领取误判释放坑位）
+        self._pending_assist_join_ids: dict[str, float] = {}
+        self._active_assist_raids: dict[str, float] = {}
+        self._finished_assist_ids: dict[str, float] = {}
+        self._jam_watch_snapshot: set[str] = set()
+        self._jam_watch_tracked_count: int = 0
+        self._jam_watch_post_finished_ids: set[str] = set()
+        self._jam_watch_nonhost_settled_ids: set[str] = set()
+        self._wake_autocollect: Callable[[str], None] | None = None
+
         # 原地补豆闭环状态
         self._bp_refill_running = False
         self._bp_refill_retry_after = 0.0
@@ -228,6 +239,7 @@ class AutoJoinModule:
 
         self.config.subscribe(self._on_config_changed)
         self.session.add_hash_listener(self._on_hash_changed)
+        self.network.subscribe_request_sent(self._on_request_sent)
         self.network.subscribe_battle_start(self._on_battle_start)
         self.network.subscribe_battle_action(self._on_battle_action)
         self.network.subscribe_api_json(self._on_api_json)
@@ -263,6 +275,16 @@ class AutoJoinModule:
         m = _CYCLE_ID_RE.search(hash_str or "")
         return m.group(1) if m else ""
 
+    @staticmethod
+    def extract_result_raid_id(hash_str: str) -> str:
+        """从 #result_multi/<id> 或 #result_multi/empty/<id> 提取数字 raid_id（排除历史详情页 detail）。"""
+        h = str(hash_str or "")
+        if "#result_multi/detail/" in h:
+            return ""
+        m = _RESULT_ID_RE.search(h)
+        rid = m.group(1) if m else ""
+        return rid if rid.isdigit() else ""
+
     def set_autohost_hooks(
         self,
         *,
@@ -273,6 +295,152 @@ class AutoJoinModule:
             self._is_autohost_active = is_autohost_active
         if on_jam_trigger is not None:
             self._on_jam_trigger = on_jam_trigger
+
+    def set_autocollect_wake_hook(self, fn: Callable[[str], None] | None) -> None:
+        self._wake_autocollect = fn
+
+    @property
+    def is_in_traffic_jam(self) -> bool:
+        with self._lock:
+            return self._traffic_jam_since is not None
+
+    # ---------------- active assist raid slot tracking (精准堵车坑位追踪) ----------------
+
+    ACTIVE_ASSIST_TTL_S = 5400.0
+    FINISHED_ASSIST_TTL_S = 900.0
+    PENDING_JOIN_TTL_S = 120.0
+
+    def _prune_assist_sets_unlocked(self, now: float) -> None:
+        for k in [k for k, ts in self._pending_assist_join_ids.items() if now - ts > self.PENDING_JOIN_TTL_S]:
+            self._pending_assist_join_ids.pop(k, None)
+        for k in [k for k, ts in self._active_assist_raids.items() if now - ts > self.ACTIVE_ASSIST_TTL_S]:
+            self._active_assist_raids.pop(k, None)
+        for k in [k for k, ts in self._finished_assist_ids.items() if now - ts > self.FINISHED_ASSIST_TTL_S]:
+            self._finished_assist_ids.pop(k, None)
+
+    def _remember_pending_assist_join(self, raid_id: str) -> None:
+        rid = str(raid_id or "").strip()
+        if not rid or not rid.isdigit():
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._prune_assist_sets_unlocked(now)
+            self._pending_assist_join_ids[rid] = now
+
+    def _mark_assist_raid_active(self, raid_id: str) -> None:
+        rid = str(raid_id or "").strip()
+        if not rid or not rid.isdigit():
+            return
+        if self.network.is_trial_raid(rid):
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._prune_assist_sets_unlocked(now)
+            if rid in self._finished_assist_ids:
+                return
+            self._active_assist_raids[rid] = now
+            self._pending_assist_join_ids.pop(rid, None)
+
+    def _mark_assist_raid_finished(self, raid_id: str, *, stage: str = "main") -> None:
+        rid = str(raid_id or "").strip()
+        if not rid or not rid.isdigit():
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._prune_assist_sets_unlocked(now)
+            was_in_snapshot = rid in self._jam_watch_snapshot
+            self._active_assist_raids.pop(rid, None)
+            self._pending_assist_join_ids.pop(rid, None)
+            self._finished_assist_ids[rid] = now
+            if self._jam_watch_tracked_count < 3:
+                if stage == "result" or was_in_snapshot:
+                    self._jam_watch_post_finished_ids.add(rid)
+            if stage == "result" and was_in_snapshot:
+                self._jam_watch_nonhost_settled_ids.add(rid)
+
+    def _on_request_sent(self, url: str, path: str, post_data: str | None) -> None:
+        if "/quest/raid_deck_data_create" not in (path or "") or not post_data:
+            return
+        try:
+            req = json.loads(post_data)
+        except ValueError:
+            return
+        if isinstance(req, dict):
+            rid = str(req.get("raid_id") or "").strip()
+            if rid.isdigit():
+                self._remember_pending_assist_join(rid)
+
+    def begin_jam_slot_watch(self) -> tuple[int, int]:
+        """堵车触发瞬间快照当前活跃参战集合 S，并立即唤醒后台收菜查清积压未领取。
+        返回 (快照大小 |S|, 预计需清理才释放1个真坑位的最少场次)。
+        """
+        now = time.monotonic()
+        with self._lock:
+            self._prune_assist_sets_unlocked(now)
+            self._jam_watch_snapshot = set(self._active_assist_raids.keys())
+            self._jam_watch_tracked_count = len(self._jam_watch_snapshot)
+            self._jam_watch_post_finished_ids.clear()
+            self._jam_watch_nonhost_settled_ids.clear()
+            snap_cnt = self._jam_watch_tracked_count
+        if self._wake_autocollect is not None:
+            try:
+                self._wake_autocollect("河道堵车立即查菜")
+            except Exception:  # noqa: BLE001
+                pass
+        need_clear = max(1, snap_cnt - 2) if snap_cnt >= 3 else 1
+        return snap_cnt, need_clear
+
+    def is_jam_slot_freed(self, *, unclaimed_count: int = 0) -> tuple[bool, str]:
+        """判定堵车后是否已至少释放 1 个真实参战坑位（且未触发 5 未领取上限）。"""
+        if unclaimed_count >= 5:
+            return False, f"未领取已满 {unclaimed_count}/5，等待收菜清出空位"
+        now = time.monotonic()
+        with self._lock:
+            self._prune_assist_sets_unlocked(now)
+            if self._jam_watch_tracked_count >= 3:
+                remaining = len(self._jam_watch_snapshot.intersection(self._active_assist_raids.keys()))
+                if remaining <= 2:
+                    freed = max(1, 3 - remaining)
+                    return True, f"活跃参战降至 {remaining}/3（已释放≥{freed}个真坑位）"
+                return False, f"真实参战仍满（快照剩 {remaining} 场待结，原记录 {self._jam_watch_tracked_count} 场）"
+            settled_cnt = len(self._jam_watch_post_finished_ids)
+            if settled_cnt >= 1:
+                return True, f"堵车后已确认结算 {settled_cnt} 场"
+            return False, "等待收菜确认空位（0/1）"
+
+    def reconcile_empty_unclaimed(self) -> int:
+        """当后台收菜在稳定渲染后确认未领取列表为空时，裁剪超过 GBF 3 本硬上限的陈旧幽灵记录。
+
+        原理：GBF 同时参战上限严格为 3；当未领取列表确认为 0 时，不可能再有“刚死但收菜尚未扫到”的旧本，
+        因此活跃池中超出最近 3 场的更早条目必然已结算/过期（例如手机端手动收菜或异常漏检）。
+        """
+        now = time.monotonic()
+        evicted: list[str] = []
+        with self._lock:
+            self._prune_assist_sets_unlocked(now)
+            if len(self._active_assist_raids) <= 3:
+                return 0
+            ordered = sorted(self._active_assist_raids.items(), key=lambda kv: kv[1])
+            excess = len(ordered) - 3
+            for rid, _ts in ordered[:excess]:
+                self._active_assist_raids.pop(rid, None)
+                self._finished_assist_ids[rid] = now
+                self._jam_watch_snapshot.discard(rid)
+                evicted.append(rid)
+            if self._jam_watch_tracked_count > 3:
+                self._jam_watch_tracked_count = len(self._jam_watch_snapshot)
+        if evicted:
+            self.log.info(
+                "AutoJoin",
+                f"收菜确认未领取为空，自动清理 {len(evicted)} 条超限残留活跃记录（{', '.join(evicted)}），活跃池校准为 3/3",
+            )
+        return len(evicted)
+
+    def get_active_assist_count(self) -> int:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_assist_sets_unlocked(now)
+            return len(self._active_assist_raids)
 
     def _is_yielded(self) -> bool:
         return bool(self._is_loop_locked() or self._is_autohost_active())
@@ -344,6 +512,19 @@ class AutoJoinModule:
 
     def _on_hash_changed(self, old_hash: str, new_hash: str) -> None:
         self._touch_heartbeat()
+        m_sup = re.search(r"#quest/supporter_raid/(\d+)", new_hash or "")
+        if m_sup:
+            self._remember_pending_assist_join(m_sup.group(1))
+        elif "#raid_multi/" in (new_hash or "") and "#result" not in (new_hash or ""):
+            new_rid = self.extract_raid_id(new_hash)
+            m_old_sup = re.search(r"#quest/supporter_raid/(\d+)", old_hash or "")
+            if new_rid and m_old_sup and m_old_sup.group(1) == new_rid:
+                self._mark_assist_raid_active(new_rid)
+        elif "#result_multi/" in (new_hash or "") and "#result_multi/detail/" not in (new_hash or ""):
+            res_rid = self.extract_result_raid_id(new_hash)
+            if res_rid:
+                self._mark_assist_raid_finished(res_rid, stage="main_result")
+
         with self._lock:
             self._assist_refresh_pending = False
             self._handled_popup_hash = ""
@@ -383,6 +564,11 @@ class AutoJoinModule:
             self._clear_cycle()
 
     def _on_battle_start(self, ev: BattleStartEvent) -> None:
+        if ev.raid_id:
+            with self._lock:
+                is_pending_assist = ev.raid_id in self._pending_assist_join_ids
+            if is_pending_assist:
+                self._mark_assist_raid_active(ev.raid_id)
         if self.cycle_active:
             self._touch_heartbeat()
             if ev.raid_id and not self.cycle_raid_id:
@@ -504,6 +690,8 @@ class AutoJoinModule:
             return
         # P1: 收到 WIN 信号最高优先走常规结束流程，绝不触发定制/技能刷新
         if ev.has_win:
+            if ev.raid_id:
+                self._mark_assist_raid_finished(ev.raid_id, stage="main_win")
             self._claim_event(ev)
             self._handle_battle_win(source=f"WIN:{ev.kind}")
             return
@@ -794,9 +982,11 @@ class AutoJoinModule:
         """接收后台自动收菜（AutoCollect）的跨标签页通知：某 raidId 已出现在未领取列表或已完成结算。"""
         if not raid_id:
             return
+        self._mark_assist_raid_finished(raid_id, stage=stage)
         now = time.monotonic()
         jam_early_return = False
         jam_count = 0
+        jam_goal = self.TRAFFIC_JAM_SETTLE_GOAL
         with self._lock:
             self._external_finished_ids[raid_id] = now
             stale = [k for k, ts in self._external_finished_ids.items() if now - ts > 90.0]
@@ -804,7 +994,8 @@ class AutoJoinModule:
                 self._external_finished_ids.pop(k, None)
 
             # 堵车等待期间（不受 autojoin_auto_return 开关限制，与 180s 堵车超时保持一致）：
-            # 仅统计后台收菜真正进入结算页确认完成的场次（stage == "result"），按 raidId 去重满 3 场即提前结束等待回河道
+            # 若本地快照 >= 3 场，严格等待快照内全部真实占坑场次均已结算（免疫堵车前已死旧未领取干扰）；
+            # 若本地快照 < 3 场，退回按 raidId 去重满 3 场即提前结束等待回河道。
             if (
                 stage == "result"
                 and self._traffic_jam_since is not None
@@ -813,7 +1004,16 @@ class AutoJoinModule:
                 and not self._is_yielded()
                 and "#quest/supporter_raid" in (self.session.current_hash or "")
             ):
-                if raid_id not in self._traffic_jam_settled_ids:
+                if self._jam_watch_tracked_count >= 3:
+                    if raid_id in self._jam_watch_snapshot:
+                        jam_goal = self._jam_watch_tracked_count
+                        jam_count = len(self._jam_watch_nonhost_settled_ids)
+                        if jam_count >= jam_goal:
+                            self._traffic_jam_since = None
+                            self._traffic_jam_url = ""
+                            self._traffic_jam_settled_ids.clear()
+                            jam_early_return = True
+                elif raid_id not in self._traffic_jam_settled_ids:
                     self._traffic_jam_settled_ids.add(raid_id)
                     jam_count = len(self._traffic_jam_settled_ids)
                     if jam_count >= self.TRAFFIC_JAM_SETTLE_GOAL:
@@ -828,14 +1028,14 @@ class AutoJoinModule:
             self.stats["returned"] += 1
             self.log.info(
                 "AutoJoin",
-                f"堵车等待期间后台收菜已累计结算 {jam_count}/{self.TRAFFIC_JAM_SETTLE_GOAL} 场 → 提前结束堵车等待，返回河道继续刷",
+                f"堵车等待期间后台收菜已累计结算 {jam_count}/{jam_goal} 场 → 提前结束堵车等待，返回河道继续刷",
             )
             self.navigator.jump_now(self.assist_url, reason="AutoJoin:堵车期间收菜满3场提前回河道")
             return
         if jam_count > 0:
             self.log.info(
                 "AutoJoin",
-                f"堵车等待期间后台收菜已结算 {jam_count}/{self.TRAFFIC_JAM_SETTLE_GOAL} 场（raid={raid_id}）",
+                f"堵车等待期间后台收菜已结算 {jam_count}/{jam_goal} 场（raid={raid_id}）",
             )
 
         if not self.enabled or not self.auto_return_enabled:
@@ -863,6 +1063,14 @@ class AutoJoinModule:
         data = ev.response_data
         redir = str(data.get("redirect") or "")
         if "result" in redir:
+            cur_hash = self.session.current_hash or ""
+            cur_rid = (
+                self.extract_raid_id(cur_hash)
+                or self.extract_result_raid_id(redir)
+                or self.extract_result_raid_id(cur_hash)
+            )
+            if cur_rid:
+                self._mark_assist_raid_finished(cur_rid, stage="main_redirect")
             self.log.debug("AutoJoin", f"多人本响应含结算重定向 redirect={redir} ({ev.path})")
             self._handle_battle_win(source=f"redirect:{ev.path}")
             return
@@ -875,6 +1083,9 @@ class AutoJoinModule:
         msg_text = str(data.get("message") or "")
         combined = f"{popup_text} {msg_text}"
         if combined.strip() and any(kw in combined for kw in _RAID_ENDED_KEYWORDS):
+            cur_rid = self.extract_raid_id(self.session.current_hash or "")
+            if cur_rid:
+                self._mark_assist_raid_finished(cur_rid, stage="main_ended")
             self.log.info("AutoJoin", f"多人本响应提示战斗已结束 ({ev.path}) → 触发回河道")
             self._handle_battle_win(source=f"api_ended:{ev.path}")
 
@@ -1207,6 +1418,9 @@ class AutoJoinModule:
 
     def _handle_result_page(self, cur_hash: str) -> None:
         """严格按 raidId 归属处理河道结算页：仅归属 AutoJoin 的 raidId（含刚退回残余弹回与后台已收空页）才回河道，绝不干扰翻看历史战绩。"""
+        res_num_id = self.extract_result_raid_id(cur_hash)
+        if res_num_id:
+            self._mark_assist_raid_finished(res_num_id, stage="main_result")
         if not self.auto_return_enabled or self._result_return_pending or self.navigator.is_navigating:
             return
         m = _RESULT_ID_RE.search(cur_hash)
@@ -1489,7 +1703,8 @@ class AutoJoinModule:
                 else:
                     jam_elapsed = now - self._traffic_jam_since
             if is_new_jam:
-                # 滑动时间窗内堵车达到阈值且开启了「河道堵车触发自动自发」：立即插播 1 场自发（保留堵车计数不清空）
+                snap_cnt, need_clear = self.begin_jam_slot_watch()
+                # 滑动时间窗内堵车达到阈值且开启了「河道堵车触发自动自发」：立即插播自发（保留堵车计数不清空）
                 if (
                     bool(self.config.get("autohost_jam_trigger_enabled", False))
                     and jam_win_cnt >= jam_threshold
@@ -1504,10 +1719,11 @@ class AutoJoinModule:
                         self._clear_cycle()
                         self.auto_return_pending = False
                         return
+                snap_hint = f"（当前追踪活跃 {snap_cnt} 场，需清 {need_clear} 场释放空位）" if snap_cnt >= 3 else ""
                 self.log.warn(
                     "AutoJoin",
-                    f"检测到同时参战上限弹窗（堵车，{window_min}分内第 {jam_win_cnt} 次），启动 {jam_timeout}s 回归倒计时"
-                    f"（期间后台收菜累计结算 {self.TRAFFIC_JAM_SETTLE_GOAL} 场将提前回河道）",
+                    f"检测到同时参战上限弹窗（堵车，{window_min}分内第 {jam_win_cnt} 次）{snap_hint}，启动 {jam_timeout}s 回归倒计时"
+                    f"（期间后台收菜累计结算 {snap_cnt if snap_cnt >= 3 else self.TRAFFIC_JAM_SETTLE_GOAL} 场将提前回河道）",
                 )
             elif jam_elapsed >= jam_timeout:
                 with self._lock:
@@ -1571,6 +1787,8 @@ class AutoJoinModule:
 
         # ① 战斗页明确提示「副本已结束」弹窗（不限于 エラー，兼容 確認 等标题）
         if (popup or body) and any(kw in body or kw in popup for kw in _RAID_ENDED_KEYWORDS):
+            if cur_id:
+                self._mark_assist_raid_finished(cur_id, stage="main_popup_ended")
             if now - self._last_popup_act_at >= 1.5:
                 self._last_popup_act_at = now
                 if self.auto_return_enabled:

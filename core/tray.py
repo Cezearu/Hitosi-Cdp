@@ -12,9 +12,9 @@ import ctypes
 import os
 import queue
 import struct
+import sys
 import threading
 import zlib
-from ctypes import wintypes
 from pathlib import Path
 
 from core.version import APP_NAME, APP_SUBTITLE
@@ -59,40 +59,96 @@ CMD_TOGGLE_FLOAT = 1002
 CMD_SK_ATTACK = 1003
 CMD_SK_FULL = 1004
 CMD_SK_STOP = 1005
+CMD_RESTART = 1098
 CMD_QUIT = 1099
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
-kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-kernel32.GetModuleHandleW.restype = wintypes.HMODULE
-shell32 = ctypes.windll.shell32
+if sys.platform == "win32":
+    from ctypes import wintypes
 
-LRESULT = ctypes.c_ssize_t
-WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    shell32 = ctypes.windll.shell32
 
-user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-user32.DefWindowProcW.restype = LRESULT
-user32.LoadImageW.argtypes = [
-    wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
-    ctypes.c_int, ctypes.c_int, wintypes.UINT,
-]
-user32.LoadImageW.restype = wintypes.HANDLE
-user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
-user32.LoadIconW.restype = wintypes.HICON
-user32.CreateWindowExW.argtypes = [
-    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
-    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
-]
-user32.CreateWindowExW.restype = wintypes.HWND
-user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-user32.FindWindowW.restype = wintypes.HWND
-user32.GetSystemMetrics.argtypes = [ctypes.c_int]
-user32.GetSystemMetrics.restype = ctypes.c_int
+    LRESULT = ctypes.c_ssize_t
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = LRESULT
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+    user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+    user32.LoadIconW.restype = wintypes.HICON
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HANDLE),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+        ]
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("hWnd", wintypes.HWND),
+            ("uID", wintypes.UINT),
+            ("uFlags", wintypes.UINT),
+            ("uCallbackMessage", wintypes.UINT),
+            ("hIcon", wintypes.HICON),
+            ("szTip", wintypes.WCHAR * 128),
+            ("dwState", wintypes.DWORD),
+            ("dwStateMask", wintypes.DWORD),
+            ("szInfo", wintypes.WCHAR * 256),
+            ("uVersion", wintypes.UINT),
+            ("szInfoTitle", wintypes.WCHAR * 64),
+            ("dwInfoFlags", wintypes.DWORD),
+            ("guidItem", GUID),
+            ("hBalloonIcon", wintypes.HICON),
+        ]
+else:
+    wintypes = None  # type: ignore[assignment]
+    user32 = None
+    kernel32 = None
+    shell32 = None
+    WNDPROC = None
+    WNDCLASSW = None  # type: ignore[assignment,misc]
+    GUID = None  # type: ignore[assignment,misc]
+    NOTIFYICONDATAW = None  # type: ignore[assignment,misc]
 
 
 def wake_existing_instance() -> bool:
     """若已有实例驻留托盘，向其隐藏消息窗投递唤起指令并返回 True。"""
+    if sys.platform != "win32" or user32 is None:
+        return False
     try:
         hwnd = user32.FindWindowW(None, TRAY_WINDOW_TITLE)
         if hwnd:
@@ -101,50 +157,6 @@ def wake_existing_instance() -> bool:
     except Exception:  # noqa: BLE001
         pass
     return False
-
-
-class WNDCLASSW(ctypes.Structure):
-    _fields_ = [
-        ("style", wintypes.UINT),
-        ("lpfnWndProc", WNDPROC),
-        ("cbClsExtra", ctypes.c_int),
-        ("cbWndExtra", ctypes.c_int),
-        ("hInstance", wintypes.HINSTANCE),
-        ("hIcon", wintypes.HICON),
-        ("hCursor", wintypes.HANDLE),
-        ("hbrBackground", wintypes.HBRUSH),
-        ("lpszMenuName", wintypes.LPCWSTR),
-        ("lpszClassName", wintypes.LPCWSTR),
-    ]
-
-
-class GUID(ctypes.Structure):
-    _fields_ = [
-        ("Data1", wintypes.DWORD),
-        ("Data2", wintypes.WORD),
-        ("Data3", wintypes.WORD),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
-
-
-class NOTIFYICONDATAW(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("hWnd", wintypes.HWND),
-        ("uID", wintypes.UINT),
-        ("uFlags", wintypes.UINT),
-        ("uCallbackMessage", wintypes.UINT),
-        ("hIcon", wintypes.HICON),
-        ("szTip", wintypes.WCHAR * 128),
-        ("dwState", wintypes.DWORD),
-        ("dwStateMask", wintypes.DWORD),
-        ("szInfo", wintypes.WCHAR * 256),
-        ("uVersion", wintypes.UINT),
-        ("szInfoTitle", wintypes.WCHAR * 64),
-        ("dwInfoFlags", wintypes.DWORD),
-        ("guidItem", GUID),
-        ("hBalloonIcon", wintypes.HICON),
-    ]
 
 
 def _make_png_32x32() -> bytes:
@@ -255,6 +267,7 @@ class TrayIcon(threading.Thread):
             user32.AppendMenuW(hmenu, MF_STRING, CMD_SK_FULL, "启动超级按键 (F9 · FullAuto)")
             user32.AppendMenuW(hmenu, MF_STRING, CMD_SK_STOP, "停止超级按键 (F8)")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(hmenu, MF_STRING, CMD_RESTART, "重启程序")
             user32.AppendMenuW(hmenu, MF_STRING, CMD_QUIT, "退出程序")
 
             pt = wintypes.POINT()
@@ -274,6 +287,9 @@ class TrayIcon(threading.Thread):
             user32.DestroyMenu(hmenu)
 
     def run(self) -> None:
+        if sys.platform != "win32" or user32 is None or kernel32 is None or shell32 is None:
+            self._ready.set()
+            return
         hinst = kernel32.GetModuleHandleW(None)
         class_name = f"HitosiCdpTrayClass_{os.getpid()}_{id(self)}"
 
@@ -293,6 +309,7 @@ class TrayIcon(threading.Thread):
                     CMD_SK_ATTACK: "start",
                     CMD_SK_FULL: "full",
                     CMD_SK_STOP: "stop",
+                    CMD_RESTART: "tray_restart",
                     CMD_QUIT: "tray_quit",
                 }
                 if cmd in mapping:

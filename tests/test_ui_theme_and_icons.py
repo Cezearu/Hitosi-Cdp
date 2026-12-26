@@ -271,8 +271,9 @@ class TestUiThemeAndIcons(unittest.TestCase):
                     self.assertEqual(ic_w.icon_name, icon_key)
                     self.assertFalse(ic_w._used_fallback, f"图标 {icon_key} 退化到了兜底圆圈")  # noqa: SLF001
                     self.assertGreaterEqual(len(ic_w.find_all()), 1)
-                self.assertEqual(len(HubApp.TABS), 11)
+                self.assertEqual(len(HubApp.TABS), 12)
                 self.assertIn("autohost", [k for k, _, _ in HubApp.TABS])
+                self.assertIn("battle_record", [k for k, _, _ in HubApp.TABS])
                 self.assertIn("artifact", [k for k, _, _ in HubApp.TABS])
                 self.assertIn("special_drops", [k for k, _, _ in HubApp.TABS])
                 self.assertIn("raid_catalog", [k for k, _, _ in HubApp.TABS])
@@ -285,8 +286,8 @@ class TestUiThemeAndIcons(unittest.TestCase):
                 engine.superkey.resume_timer("测试恢复")
                 engine.superkey.clear_timer()
 
-                # 验证邮件/警告/搜索/书本/宝石/旗帜矢量图标也不触发兜底圆圈
-                for extra_icon in ("mail", "alert", "search", "book", "gem", "flag"):
+                # 验证邮件/警告/搜索/书本/宝石/旗帜/录像矢量图标也不触发兜底圆圈
+                for extra_icon in ("mail", "alert", "search", "book", "gem", "flag", "disc"):
                     vi = VectorIcon(app.root, extra_icon, size=16)
                     self.assertEqual(vi.icon_name, extra_icon)
                     self.assertFalse(vi._used_fallback, f"图标 {extra_icon} 退化到了兜底圆圈")  # noqa: SLF001
@@ -367,9 +368,13 @@ class TestUiThemeAndIcons(unittest.TestCase):
                 app.root.destroy()
 
     def test_launcher_files_present(self) -> None:
-        """验证零黑框启动入口与快捷方式生成脚本已就位。"""
+        """验证零黑框启动入口（Windows/macOS）与快捷方式生成脚本已就位。"""
         self.assertTrue((APP_ROOT / "HitosiCDP.pyw").exists())
-        self.assertTrue((APP_ROOT / "create_shortcut.cmd").exists())
+        self.assertTrue((APP_ROOT / "HitosiCDP.command").exists())
+        self.assertTrue((APP_ROOT / "tools" / "launcher_win.cs").exists())
+        self.assertTrue((APP_ROOT / "tools" / "build_win_launcher.cmd").exists())
+        self.assertTrue((APP_ROOT / "tools" / "build_macos_app.sh").exists())
+        self.assertTrue((APP_ROOT / "tools" / "create_shortcut.cmd").exists())
         self.assertTrue((APP_ROOT / "tools" / "create_shortcut.ps1").exists())
         lnk = APP_ROOT / "Hitosi CDP.lnk"
         if lnk.exists():

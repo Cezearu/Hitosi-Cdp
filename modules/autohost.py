@@ -4,8 +4,8 @@
   1. 每日进度按 GBF 游戏日（北京时间 04:00 / JST 05:00）自动重置并持久化至 data/autohost_state.json；
   2. 自发链接严格准入：仅允许 `host_url_verified == True` 的实测/手动验证链接进入自动执行队列，
      gbf.wiki 预填链接标为 `wiki_unverified`，需经「试跳验证」无报错加载选召页后自动转正；
-  3. 按每个副本设定的每日目标次数（默认 1 次，或副本库记录的每日上限，范围 1~20）控制进度，
-     达标后自动标为已完成并顺延下一本；若直跳选召页弹出游戏通用エラー（如无剩余次数），立即暂停提醒；
+  3. 按每个副本设定的每日目标次数（默认 1 次，或副本库记录的每日上限，不设上限）或「无限」周回控制进度，
+     达标后自动标为已完成并顺延下一本；开启无限的副本不限制周回次数且默认排在队列最后；若直跳选召页弹出游戏通用エラー（如无剩余次数），立即暂停提醒；
   4. 按副本配置 SuperKey 模式（默认 F9 FullAuto，可选 F10 仅Auto）与自动放野（第 X 回合或贡献 ≥ Y 触发，
      交由 SuperKey 纯键鼠两步点击）；
   5. 结算与完成确认（按 raid_id 去重）：
@@ -44,6 +44,7 @@ from core.network_bus import ApiJsonEvent, BattleActionEvent, BattleStartEvent, 
 from core.raid_db import RaidCatalog
 from core.session import GbfSession
 from core.wiki_host_lookup import lookup_host_url_from_gbf_wiki, normalize_host_hash
+from modules.loop import LoopModule
 from modules.superkey import SuperKeyModule
 
 __all__ = [
@@ -136,9 +137,11 @@ class AutoHostModule:
     WIPE_CHAR0_CONFIRM_S = 4.0
     VERIFY_TIMEOUT_S = 15.0
     VERIFY_CLEAN_STABLE_S = 0.55
-    REVISIT_SETTLE_DELAY_S = 1.4
+    REVISIT_SETTLE_DELAY_S = 2.0
     REVISIT_REDIRECT_CONFIRM_S = 1.5
     REVISIT_TIMEOUT_S = 18.0
+    JAM_UNLIMITED_MAX_RUNS = 15
+    JAM_UNLIMITED_MAX_SEC = 180.0
 
     def __init__(
         self,
@@ -155,6 +158,7 @@ class AutoHostModule:
         *,
         is_loop_locked: Callable[[], bool] | None = None,
         now_utc_fn: Callable[[], datetime] | None = None,
+        loop: LoopModule | None = None,
     ) -> None:
         self.state_path = Path(state_path)
         self.session = session
@@ -168,6 +172,7 @@ class AutoHostModule:
         self.raid_db = raid_db
         self._is_loop_locked = is_loop_locked or (lambda: False)
         self._now_utc_fn = now_utc_fn or (lambda: datetime.now(timezone.utc))
+        self._loop = loop
 
         self._lock = threading.RLock()
         self._state_day: str = current_gbf_day(self._now_utc_fn())
@@ -194,6 +199,8 @@ class AutoHostModule:
         self._settle_wait_ev = threading.Event()
         self._settle_gen: int = 0
         self._run_gen: int = 0
+        self._battle_seq: int = 0
+        self._completed_battle_seq: int = -1
 
         # 自动放野状态
         self._backup_sent_raids: set[str] = set()
@@ -207,6 +214,12 @@ class AutoHostModule:
         self._revisit_backup_attempted: bool = False
         self._revisit_assist_disallowed: bool = False
         self._revisit_raid_seen_at: float = 0.0
+
+        # 河道堵车无限自发插播联动（精准等待至少释放 1 个真实参战坑位后再回河道）
+        self._check_river_slot_freed: Callable[[], tuple[bool, str]] | None = None
+        self._wake_autocollect: Callable[[str], None] | None = None
+        self._jam_session_runs: int = 0
+        self._jam_session_started_at: float = 0.0
 
         # 保存进入自动自发前的 SuperKey 状态（含定时倒计时暂停标记）
         self._saved_sk_state: dict[str, Any] | None = None
@@ -274,6 +287,29 @@ class AutoHostModule:
     def is_verifying(self) -> bool:
         with self._lock:
             return bool(self._verifying_qid)
+
+    @property
+    def is_waiting_river_slot(self) -> bool:
+        """无限自发正在河道堵车插播中（供后台收菜自动切入 ~5s 加速查菜频率）。"""
+        with self._lock:
+            if not (self.run_mode == "jam" and self.phase not in ("idle", "paused")):
+                return False
+            qid = self.active_quest_id
+        if not qid:
+            return False
+        item = self.get_item(qid)
+        return bool(item and item.get("unlimited", False))
+
+    def set_river_slot_hooks(
+        self,
+        *,
+        check_river_slot_freed: Callable[[], tuple[bool, str]] | None = None,
+        wake_autocollect: Callable[[str], None] | None = None,
+    ) -> None:
+        if check_river_slot_freed is not None:
+            self._check_river_slot_freed = check_river_slot_freed
+        if wake_autocollect is not None:
+            self._wake_autocollect = wake_autocollect
 
     @property
     def assist_url(self) -> str:
@@ -375,7 +411,32 @@ class AutoHostModule:
     def is_in_list(self, quest_id: str) -> bool:
         return self.get_item(quest_id) is not None
 
-    def add_item(self, quest_id: str, *, name: str = "") -> bool:
+    @staticmethod
+    def _reorder_unlimited_to_tail(
+        items: list[dict[str, Any]],
+        *,
+        moved_qid: str = "",
+    ) -> list[dict[str, Any]]:
+        """将开启无限的副本默认排到队列末尾（保持有限与无限组各自的相对顺序；刚变更的项置于目标组末尾）。"""
+        limited: list[dict[str, Any]] = []
+        unlimited: list[dict[str, Any]] = []
+        moved_item: dict[str, Any] | None = None
+        for it in items:
+            if moved_qid and str(it.get("questId") or "") == moved_qid:
+                moved_item = it
+                continue
+            if bool(it.get("unlimited", False)):
+                unlimited.append(it)
+            else:
+                limited.append(it)
+        if moved_item is not None:
+            if bool(moved_item.get("unlimited", False)):
+                unlimited.append(moved_item)
+            else:
+                limited.append(moved_item)
+        return limited + unlimited
+
+    def add_item(self, quest_id: str, *, name: str = "", unlimited: bool = False) -> bool:
         qid = str(quest_id or "").strip()
         if not qid:
             return False
@@ -386,23 +447,93 @@ class AutoHostModule:
         title = str(name or "").strip() or (entry.display_title if entry else f"副本 #{qid}")
         default_target = 1
         if entry is not None and int(getattr(entry, "daily_host_limit", 0) or 0) > 0:
-            default_target = max(1, min(20, int(entry.daily_host_limit)))
+            default_target = max(1, int(entry.daily_host_limit))
         items.append({
             "questId": qid,
             "name": title,
             "enabled": True,
             "targetCount": default_target,
+            "unlimited": bool(unlimited),
             "skMode": "full",
             "autoBackup": False,
             "backupTurn": 0,
             "backupHonor": 0,
             "hostUrl": "",
         })
+        items = self._reorder_unlimited_to_tail(items, moved_qid=qid)
         self.config.set("autohost_items", items)
         with self._lock:
             self._bump_version_unlocked()
         self.log.info("AutoHost", f"已添加至自发清单：{title} (#{qid})")
         return True
+
+    def add_item_by_url(
+        self,
+        raw_url: str,
+        *,
+        name: str = "",
+        target_count: int = 1,
+        unlimited: bool = False,
+        sk_mode: str = "full",
+    ) -> tuple[bool, str, str]:
+        """直接粘贴完整选召页 URL 或 #quest/supporter/... 添加/更新自发副本（不依赖副本库事先收录）。"""
+        norm = normalize_host_hash(raw_url)
+        if not norm:
+            return (
+                False,
+                "链接格式无效，请粘贴完整选召页链接（如 https://game.granbluefantasy.jp/#quest/supporter/800011/22）。",
+                "",
+            )
+        qid = _extract_supporter_qid(norm)
+        if not qid:
+            return False, "无法从链接中解析出 questId，请检查选召页链接格式。", ""
+
+        mode = sk_mode if sk_mode in ("full", "attack") else "full"
+        t_cnt = max(1, int(target_count or 1))
+        custom_name = str(name or "").strip()
+
+        # 写入/补建副本库记录并标为已验证（/5 与 /22 特殊本由 set_host_url 自动归入「Extra / 特殊本」）
+        entry = self.raid_db.set_host_url(qid, norm, source="manual", verified=True, lock_field=True)
+        if entry is not None and custom_name and not entry.note and not entry.chapter_name:
+            self.raid_db.update_user_fields(qid, note=custom_name)
+            entry = self.raid_db.get(qid)
+
+        entry_real_title = (entry.chapter_name or entry.primary_boss_name) if entry is not None else ""
+        title = custom_name or entry_real_title or f"副本 #{qid}"
+
+        existing = self.get_item(qid)
+        if existing is not None:
+            patch: dict[str, Any] = {
+                "hostUrl": norm,
+                "skMode": mode,
+                "targetCount": t_cnt,
+                "unlimited": bool(unlimited),
+            }
+            if custom_name:
+                patch["name"] = custom_name
+            self.update_item(qid, patch)
+            self.log.info("AutoHost", f"通过链接更新自发副本：{title} (#{qid}) → {norm}")
+            return True, f"副本 #{qid} 已在清单中，已同步更新自发链接与配置。", qid
+
+        items = self.get_items()
+        items.append({
+            "questId": qid,
+            "name": title,
+            "enabled": True,
+            "targetCount": t_cnt,
+            "unlimited": bool(unlimited),
+            "skMode": mode,
+            "autoBackup": False,
+            "backupTurn": 0,
+            "backupHonor": 0,
+            "hostUrl": norm,
+        })
+        items = self._reorder_unlimited_to_tail(items, moved_qid=qid)
+        self.config.set("autohost_items", items)
+        with self._lock:
+            self._bump_version_unlocked()
+        self.log.info("AutoHost", f"已通过链接添加至自发清单：{title} (#{qid}) → {norm}")
+        return True, f"已添加至自发清单：{title} (#{qid})", qid
 
     def remove_item(self, quest_id: str) -> bool:
         qid = str(quest_id or "").strip()
@@ -421,32 +552,51 @@ class AutoHostModule:
         items = self.get_items()
         changed = False
         new_target: int | None = None
+        unlimited_changed = False
+        target_item: dict[str, Any] | None = None
         for it in items:
             if str(it.get("questId") or "") == qid:
-                for k in ("name", "enabled", "targetCount", "skMode", "autoBackup", "backupTurn", "backupHonor", "hostUrl"):
+                target_item = it
+                prev_unlimited = bool(it.get("unlimited", False))
+                for k in ("name", "enabled", "targetCount", "unlimited", "skMode", "autoBackup", "backupTurn", "backupHonor", "hostUrl"):
                     if k in patch:
                         val = patch[k]
                         if k == "targetCount":
                             try:
-                                val = max(1, min(20, int(float(val or 1))))
+                                val = max(1, int(float(val or 1)))
                             except (TypeError, ValueError):
                                 val = 1
                             new_target = val
+                        elif k == "unlimited":
+                            val = bool(val)
+                            if val != prev_unlimited:
+                                unlimited_changed = True
                         it[k] = val
                         changed = True
                 break
         if not changed:
             return False
+        if unlimited_changed:
+            items = self._reorder_unlimited_to_tail(items, moved_qid=qid)
         self.config.set("autohost_items", items)
         with self._lock:
-            if new_target is not None:
+            if (new_target is not None or unlimited_changed) and target_item is not None:
                 self._ensure_day_unlocked()
                 rec = self._progress.get(qid)
                 if rec is not None:
+                    is_unlim = bool(target_item.get("unlimited", False))
+                    eff_target = max(1, int(target_item.get("targetCount", 1) or 1))
                     done_now = int(rec.get("done", 0))
-                    if done_now >= new_target:
+                    if is_unlim:
+                        if rec.get("status") == "done" and (
+                            "目标次数" in str(rec.get("reason") or "") or not str(rec.get("reason") or "")
+                        ):
+                            rec["status"] = "pending"
+                            rec["reason"] = ""
+                            self._save_state_unlocked()
+                    elif done_now >= eff_target:
                         rec["status"] = "done"
-                        rec["reason"] = f"已达目标次数 {done_now}/{new_target}"
+                        rec["reason"] = f"已达目标次数 {done_now}/{eff_target}"
                         self._save_state_unlocked()
                     elif rec.get("status") == "done" and (
                         "目标次数" in str(rec.get("reason") or "") or not str(rec.get("reason") or "")
@@ -504,6 +654,8 @@ class AutoHostModule:
         prog = self.get_item_progress(qid)
         if prog["status"] == "done":
             return True
+        if bool(item.get("unlimited", False)):
+            return False
         target = max(1, int(item.get("targetCount", 1) or 1))
         if prog["done"] >= target:
             return True
@@ -521,9 +673,10 @@ class AutoHostModule:
         prog = self.get_item_progress(qid)
         if prog["status"] in ("done", "skipped"):
             return False
-        target = max(1, int(item.get("targetCount", 1) or 1))
-        if prog["done"] >= target:
-            return False
+        if not bool(item.get("unlimited", False)):
+            target = max(1, int(item.get("targetCount", 1) or 1))
+            if prog["done"] >= target:
+                return False
         return True
 
     def next_eligible_item(
@@ -548,12 +701,13 @@ class AutoHostModule:
     def adjust_done_count(self, quest_id: str, delta: int) -> dict[str, Any]:
         qid = str(quest_id or "").strip()
         item = self.get_item(qid)
+        is_unlim = bool(item.get("unlimited", False)) if item else False
         target = max(1, int(item.get("targetCount", 1) or 1)) if item else 0
         with self._lock:
             rec = self._get_prog_unlocked(qid)
             new_done = max(0, int(rec.get("done", 0)) + int(delta))
             rec["done"] = new_done
-            if target > 0 and new_done >= target:
+            if not is_unlim and target > 0 and new_done >= target:
                 rec["status"] = "done"
                 rec["reason"] = "已达目标次数"
             elif rec["status"] in ("done", "skipped") and delta < 0:
@@ -893,10 +1047,16 @@ class AutoHostModule:
             now = time.monotonic()
             with self._lock:
                 self._run_gen += 1
+                my_run_gen = self._run_gen
+                self._battle_seq += 1
+                my_seq = self._battle_seq
                 self.run_mode = pmode
                 self.single_target_qid = pqid if pmode == "single" else prev_single
                 self.active_quest_id = pqid
                 self.active_raid_id = cur_rid
+                host_hash, _ver, _src = self.get_effective_host_info(pqid)
+                if host_hash:
+                    self.active_host_url = f"{self.session.origin}/{host_hash}"
                 self.phase = "battle"
                 self._phase_entered_at = now
                 self._battle_entered_at = now
@@ -912,6 +1072,8 @@ class AutoHostModule:
                 self._manual_hosted_raids.pop(cur_rid, None)
                 self.status_text = f"战斗中：{label}"
                 self._bump_version_unlocked()
+            if self.active_host_url:
+                self._attach_loop_delegate(self.active_host_url, run_gen=my_run_gen, battle_seq=my_seq)
             self._save_and_prepare_superkey(
                 sk_mode,
                 reason="恢复河道插播自发" if pmode == "jam" else "恢复自动自发",
@@ -959,11 +1121,18 @@ class AutoHostModule:
         return True, f"已恢复自发：{item.get('name') or item.get('questId')}{tail}"
 
     def abort_paused_to_river(self) -> tuple[bool, str]:
-        """放弃暂停中的河道插播自发，直接恢复 SuperKey（含暂停中的倒计时）并跳回河道。"""
+        """放弃暂停中的河道插播自发，直接恢复 SuperKey（含暂停中的倒计时）并跳回河道；
+        若该场已经进入战斗（存在 raid_id），同步转入待回访/待结算追踪，防止下次插播撞单活自发限制。
+        """
+        keep_wiped = False
         with self._lock:
             is_jam_paused = (self.phase == "paused" and self._paused_run_mode == "jam")
+            if is_jam_paused and self._paused_quest_id and self._paused_raid_id:
+                self._wiped_jam_quest_id = self._paused_quest_id
+                self._wiped_jam_raid_id = self._paused_raid_id
+                keep_wiped = True
         if is_jam_paused:
-            self._return_to_river_after_jam(reason="用户放弃插播返回河道")
+            self._return_to_river_after_jam(reason="用户放弃插播返回河道", keep_wiped_jam=keep_wiped)
             return True, "已放弃本次自发插播，返回河道并恢复倒计时。"
         self.stop("用户取消暂停", restore_superkey=True)
         return True, "已取消暂停并恢复待机。"
@@ -998,9 +1167,14 @@ class AutoHostModule:
             return False
 
         self.stats["jam_triggers"] += 1
+        with self._lock:
+            self._jam_session_runs = 0
+            self._jam_session_started_at = time.monotonic()
+        is_unlim = bool(item.get("unlimited", False))
+        tag = "无限兜底自发" if is_unlim else "1 场自发"
         self.log.info(
             "AutoHost",
-            f"河道 {window_min} 分钟内累计堵车 {jam_count} 次 → 自动插播 1 场自发：{item.get('name') or item.get('questId')}",
+            f"河道 {window_min} 分钟内累计堵车 {jam_count} 次 → 自动插播{tag}：{item.get('name') or item.get('questId')}",
         )
         self._begin_run(mode="jam", item=item, only_quest_id="")
         return True
@@ -1050,6 +1224,7 @@ class AutoHostModule:
             self.status_text = f"插播回访中：{lbl}（检查状态/补发救援…）"
             self._bump_version_unlocked()
 
+        self._detach_loop_delegate()
         self._save_superkey_for_revisit(reason="河道堵车回访团灭自发")
         self.navigator.cancel_pending()
         self.log.info(
@@ -1086,22 +1261,38 @@ class AutoHostModule:
             self._bump_version_unlocked()
         self._launch_item(item, is_first=True)
 
-    def _launch_item(self, item: dict[str, Any], *, is_first: bool = False) -> None:
-        qid = str(item.get("questId") or "").strip()
-        host_hash, verified, _src = self.get_effective_host_info(qid)
-        if not host_hash or not verified:
-            self._advance_or_finish(reason="链接未验证")
-            return
+    def _is_loop_delegated(self) -> bool:
+        return self._loop is not None and self._loop.is_delegated and self._loop.delegate_owner == "AutoHost"
 
-        target_url = f"{self.session.origin}/{host_hash}"
-        sk_mode = str(item.get("skMode") or "full")
+    def _attach_loop_delegate(self, target_url: str, *, run_gen: int, battle_seq: int) -> None:
+        if self._loop is None or not target_url:
+            return
+        self._loop.activate_delegate(
+            "AutoHost",
+            target_url,
+            resolve_next_url=lambda rid, src, rg=run_gen, bs=battle_seq: self._complete_delegated_battle(
+                run_gen=rg,
+                battle_seq=bs,
+                raid_id=rid,
+                source=src,
+            ),
+            is_busy=lambda: self._backup_running,
+        )
+
+    def _detach_loop_delegate(self) -> None:
+        if self._loop is not None:
+            self._loop.deactivate_delegate("AutoHost")
+
+    def _prepare_same_quest_continuation(self, item: dict[str, Any], target_url: str, *, run_gen: int) -> str:
+        qid = str(item.get("questId") or "").strip()
         label = str(item.get("name") or f"#{qid}")
         now = time.monotonic()
-
         with self._lock:
-            self.active_quest_id = qid
+            if not self.is_active or self._run_gen != run_gen:
+                return ""
+            self._battle_seq += 1
+            next_seq = self._battle_seq
             self.active_raid_id = ""
-            self.active_host_url = target_url
             self.phase = "navigating"
             self._phase_entered_at = now
             self._battle_entered_at = 0.0
@@ -1111,165 +1302,13 @@ class AutoHostModule:
             self._settling_raid_id = ""
             self._backup_running = False
             self._backup_last_try_at = 0.0
-            self.status_text = f"自发中：{label}（跳转选召页…）"
+            self.status_text = f"自发中（周回接管）：{label}"
             self._bump_version_unlocked()
+        self._attach_loop_delegate(target_url, run_gen=run_gen, battle_seq=next_seq)
+        return target_url
 
-        self._save_and_prepare_superkey(
-            sk_mode,
-            reason="河道堵车插播自动自发" if self.run_mode == "jam" else "自动自发接管",
-        )
-        self.navigator.cancel_pending()
-        self.log.info(
-            "AutoHost",
-            f"发起自发 [{label}] (#{qid}, 模式={'FullAuto' if sk_mode == 'full' else '仅Auto'}) → {host_hash}",
-        )
-        self.navigator.jump_now(target_url, reason=f"AutoHost:跳转自发:{qid}")
-
-    def stop(self, reason: str = "手动停止", *, restore_superkey: bool = True) -> None:
-        with self._lock:
-            was_running = bool(self.run_mode or self.phase not in ("idle",))
-            prev_mode = self.run_mode
-            self._run_gen += 1
-            self._settle_gen += 1
-            self._settle_wait_ev.set()
-            self.run_mode = ""
-            self.phase = "idle"
-            self.active_quest_id = ""
-            self.active_raid_id = ""
-            self.active_host_url = ""
-            self.single_target_qid = ""
-            self._wiped_since = None
-            self._settling_raid_id = ""
-            self._backup_running = False
-            self._revisiting_wiped_jam = False
-            self._revisit_backup_attempted = False
-            self._revisit_assist_disallowed = False
-            self._revisit_raid_seen_at = 0.0
-            self.last_pause_reason = ""
-            self._paused_run_mode = ""
-            self._paused_quest_id = ""
-            self._paused_raid_id = ""
-            self.status_text = "待机中"
-            self._bump_version_unlocked()
-
-        self.navigator.cancel_pending()
-        if restore_superkey:
-            self._restore_superkey_after_run(
-                stop_only=(prev_mode != "jam"),
-                reason=reason,
-            )
-        if was_running:
-            self.log.info("AutoHost", f"自动自发已停止（{reason}）")
-
-    def _pause_and_notify(self, reason: str, *, notify_msg: str = "") -> None:
-        with self._lock:
-            prev_mode = self.run_mode
-            prev_qid = self.active_quest_id
-            prev_rid = self.active_raid_id
-            self._run_gen += 1
-            self._settle_gen += 1
-            self._settle_wait_ev.set()
-            self.run_mode = ""
-            self.phase = "paused"
-            self._paused_run_mode = prev_mode
-            self._paused_quest_id = prev_qid
-            self._paused_raid_id = prev_rid
-            self.last_pause_reason = reason
-            self.status_text = f"已暂停：{reason}"
-            self._wiped_since = None
-            self._backup_running = False
-            self.stats["pauses"] += 1
-            self._bump_version_unlocked()
-
-        self.navigator.cancel_pending()
-        # 暂停期间保留 _saved_sk_state（含暂停中的定时倒计时），仅停掉 SuperKey 避免误操作；
-        # 若该场随后由路人/收菜结算结束，堵车插播模式仍可完整恢复 SuperKey 与倒计时。
-        if self.superkey.enabled:
-            self.superkey.stop(reason or "自动自发暂停")
-        self.log.warn("AutoHost", f"自动自发已暂停：{reason}")
-        if notify_msg:
-            try:
-                self.captcha.push_async(notify_msg, force=True)
-            except Exception:  # noqa: BLE001
-                pass
-
-    # ---------------- completion & advancement ----------------
-
-    def _record_completed_raid(self, quest_id: str, raid_id: str, *, source: str) -> bool:
-        """按 raid_id 严格去重登记今日自发完成次数；返回是否为首次入账。"""
-        qid = str(quest_id or "").strip()
-        rid = str(raid_id or "").strip()
-        if not qid:
-            return False
-        item = self.get_item(qid)
-        target = max(1, int(item.get("targetCount", 1) or 1)) if item else 0
-        with self._lock:
-            self._ensure_day_unlocked()
-            if rid and rid in self._settled_raids_today:
-                return False
-            rec = self._get_prog_unlocked(qid)
-            if rid:
-                self._settled_raids_today.add(rid)
-                rec["settled_raid_ids"].append(rid)
-                if len(rec["settled_raid_ids"]) > 20:
-                    rec["settled_raid_ids"] = rec["settled_raid_ids"][-20:]
-            rec["done"] = int(rec.get("done", 0)) + 1
-            if target > 0 and rec["done"] >= target:
-                rec["status"] = "done"
-                rec["reason"] = f"已达目标次数 {rec['done']}/{target}"
-            if (rid and rid == self._wiped_jam_raid_id) or (not rid and qid == self._wiped_jam_quest_id):
-                self._wiped_jam_quest_id = ""
-                self._wiped_jam_raid_id = ""
-            self.stats["completed"] += 1
-            done_now = rec["done"]
-            self._bump_version_unlocked()
-            self._save_state_unlocked()
-
-        label = (item.get("name") if item else "") or f"#{qid}"
-        self.log.info("AutoHost", f"确认自发完成 [{label}]（今日第 {done_now} 次，raid={rid or '-'}，来源={source}）")
-        return True
-
-    def _advance_or_finish(self, *, reason: str) -> None:
-        with self._lock:
-            mode = self.run_mode
-            only_qid = self.single_target_qid
-            run_gen = self._run_gen
-        if not mode:
-            return
-
-        # 河道堵车插播模式：打完 1 场就立即回河道，恢复 SuperKey 模式与倒计时（且不清空河道堵车计数）
-        if mode == "jam":
-            self._return_to_river_after_jam(reason=reason)
-            return
-
-        nxt = self.next_eligible_item(only_quest_id=only_qid if mode == "single" else "")
-        if nxt is None:
-            self.log.info("AutoHost", f"本轮自发任务已全部完成（{reason}）")
-            self.stop("全部自发任务已完成", restore_superkey=True)
-            return
-
-        d_min = int(self.config.get("ah_between_delay_min", 800))
-        d_max = max(d_min, int(self.config.get("ah_between_delay_max", 1600)))
-        delay_ms = random.randint(max(100, d_min), max(100, d_max))
-        with self._lock:
-            # 使用独立 between 阶段并重置时间戳，避免等待期间被 _tick_supporter 用旧时间戳误判 35s 超时
-            self.phase = "between"
-            self._phase_entered_at = time.monotonic()
-            self.status_text = f"准备下一场：{nxt.get('name') or nxt.get('questId')}…"
-            self._bump_version_unlocked()
-
-        def worker() -> None:
-            time.sleep(delay_ms / 1000.0)
-            with self._lock:
-                if self._run_gen != run_gen or not self.is_active:
-                    return
-            if self.captcha.is_active:
-                return
-            self._launch_item(nxt, is_first=False)
-
-        threading.Thread(target=worker, name="ah-next", daemon=True).start()
-
-    def _return_to_river_after_jam(self, *, reason: str, keep_wiped_jam: bool = False) -> None:
+    def _prepare_return_to_river_after_jam(self, *, reason: str, keep_wiped_jam: bool = False) -> str:
+        """退出河道堵车插播态并恢复 SuperKey/定时倒计时，返回河道 URL 交由调用方单次跳转。"""
         with self._lock:
             self._run_gen += 1
             self._settle_gen += 1
@@ -1299,13 +1338,325 @@ class AutoHostModule:
                 self.status_text = f"已回河道（待补援/结算：{lbl}）" if lbl else "已回河道（待补援/结算）"
             self._bump_version_unlocked()
 
-        self.navigator.cancel_pending()
+        self._detach_loop_delegate()
         self._restore_superkey_after_run(stop_only=False, reason=f"堵车插播回河道:{reason}")
         if keep_wiped_jam:
             self.log.info("AutoHost", f"堵车插播暂返河道（{reason}）→ 恢复河道抢本与倒计时")
         else:
             self.log.info("AutoHost", f"堵车插播自发 1 场已完成（{reason}）→ 返回河道继续抢本")
-        self.navigator.jump_now(self.assist_url, reason=f"AutoHost:插播回河道:{reason}")
+        return self.assist_url
+
+    def _complete_delegated_battle(
+        self,
+        *,
+        run_gen: int,
+        battle_seq: int,
+        raid_id: str,
+        source: str,
+    ) -> str:
+        """周回执行器在结算 200 后（Step#2 前）回调：记账并决策继续下一场自发还是回河道。"""
+        with self._lock:
+            if not self.is_active or self._run_gen != run_gen:
+                return ""
+            if self._completed_battle_seq == battle_seq:
+                return ""
+            self._completed_battle_seq = battle_seq
+            qid = self.active_quest_id
+            eff_rid = str(raid_id or self.active_raid_id or "").strip()
+            mode = self.run_mode
+            only_qid = self.single_target_qid
+            cur_host_url = self.active_host_url
+
+        self._record_completed_raid(qid, eff_rid, source=f"周回接管:{source}")
+
+        if mode == "jam":
+            cur_item = self.get_item(qid) if qid else None
+            if (
+                cur_item is not None
+                and bool(cur_item.get("unlimited", False))
+                and self.is_item_eligible(cur_item)
+                and self._check_river_slot_freed is not None
+            ):
+                with self._lock:
+                    self._jam_session_runs += 1
+                    runs = self._jam_session_runs
+                    started = self._jam_session_started_at or time.monotonic()
+                elapsed = max(0.0, time.monotonic() - started)
+                try:
+                    freed, slot_note = self._check_river_slot_freed()
+                except Exception:  # noqa: BLE001
+                    freed, slot_note = True, "坑位检查异常，安全回河道"
+                hit_cap = runs >= self.JAM_UNLIMITED_MAX_RUNS or elapsed >= self.JAM_UNLIMITED_MAX_SEC
+                if not freed and not hit_cap:
+                    lbl = str(cur_item.get("name") or f"#{qid}")
+                    self.log.info(
+                        "AutoHost",
+                        f"无限插播 [{lbl}] 第 {runs} 场完成，河道尚无真实空位（{slot_note}）→ 由周回助手继续下一场",
+                    )
+                    if self._wake_autocollect is not None:
+                        try:
+                            self._wake_autocollect("无限插播换场查空位")
+                        except Exception:  # noqa: BLE001
+                            pass
+                    return self._prepare_same_quest_continuation(cur_item, cur_host_url, run_gen=run_gen)
+                ret_reason = (
+                    f"{source} · {slot_note}"
+                    if freed
+                    else f"{source} · 无限插播保底回探({runs}场/{elapsed:.0f}s)"
+                )
+                return self._prepare_return_to_river_after_jam(reason=ret_reason)
+            return self._prepare_return_to_river_after_jam(reason=source)
+
+        nxt = self.next_eligible_item(only_quest_id=only_qid if mode == "single" else "")
+        if nxt is None:
+            self.log.info("AutoHost", f"本轮自发任务已全部完成（{source}）")
+            self.stop("全部自发任务已完成", restore_superkey=True, cancel_nav=False)
+            return ""
+        if str(nxt.get("questId") or "") == qid and cur_host_url:
+            return self._prepare_same_quest_continuation(nxt, cur_host_url, run_gen=run_gen)
+        self._schedule_next_launch(nxt, run_gen=run_gen)
+        return ""
+
+    def _launch_item(self, item: dict[str, Any], *, is_first: bool = False) -> None:
+        qid = str(item.get("questId") or "").strip()
+        host_hash, verified, _src = self.get_effective_host_info(qid)
+        if not host_hash or not verified:
+            self._advance_or_finish(reason="链接未验证")
+            return
+
+        target_url = f"{self.session.origin}/{host_hash}"
+        sk_mode = str(item.get("skMode") or "full")
+        label = str(item.get("name") or f"#{qid}")
+        now = time.monotonic()
+
+        with self._lock:
+            self._battle_seq += 1
+            my_seq = self._battle_seq
+            my_run_gen = self._run_gen
+            self.active_quest_id = qid
+            self.active_raid_id = ""
+            self.active_host_url = target_url
+            self.phase = "navigating"
+            self._phase_entered_at = now
+            self._battle_entered_at = 0.0
+            self._wait_retries = 0
+            self._nav_bounce_retries = 0
+            self._wiped_since = None
+            self._settling_raid_id = ""
+            self._backup_running = False
+            self._backup_last_try_at = 0.0
+            self.status_text = (
+                f"自发中（周回接管）：{label}" if self._loop is not None else f"自发中：{label}（跳转选召页…）"
+            )
+            self._bump_version_unlocked()
+
+        self._attach_loop_delegate(target_url, run_gen=my_run_gen, battle_seq=my_seq)
+        self._save_and_prepare_superkey(
+            sk_mode,
+            reason="河道堵车插播自动自发" if self.run_mode == "jam" else "自动自发接管",
+        )
+        self.navigator.cancel_pending()
+        self.log.info(
+            "AutoHost",
+            f"发起自发 [{label}] (#{qid}, 模式={'FullAuto' if sk_mode == 'full' else '仅Auto'}) → {host_hash}",
+        )
+        self.navigator.jump_now(target_url, reason=f"AutoHost:跳转自发:{qid}")
+
+    def stop(self, reason: str = "手动停止", *, restore_superkey: bool = True, cancel_nav: bool = True) -> None:
+        with self._lock:
+            was_running = bool(self.run_mode or self.phase not in ("idle",))
+            prev_mode = self.run_mode
+            self._run_gen += 1
+            self._settle_gen += 1
+            self._settle_wait_ev.set()
+            self.run_mode = ""
+            self.phase = "idle"
+            self.active_quest_id = ""
+            self.active_raid_id = ""
+            self.active_host_url = ""
+            self.single_target_qid = ""
+            self._wiped_since = None
+            self._settling_raid_id = ""
+            self._backup_running = False
+            self._revisiting_wiped_jam = False
+            self._revisit_backup_attempted = False
+            self._revisit_assist_disallowed = False
+            self._revisit_raid_seen_at = 0.0
+            self.last_pause_reason = ""
+            self._paused_run_mode = ""
+            self._paused_quest_id = ""
+            self._paused_raid_id = ""
+            self.status_text = "待机中"
+            self._bump_version_unlocked()
+
+        self._detach_loop_delegate()
+        if cancel_nav:
+            self.navigator.cancel_pending()
+        if restore_superkey:
+            self._restore_superkey_after_run(
+                stop_only=(prev_mode != "jam"),
+                reason=reason,
+            )
+        if was_running:
+            self.log.info("AutoHost", f"自动自发已停止（{reason}）")
+
+    def _pause_and_notify(self, reason: str, *, notify_msg: str = "") -> None:
+        with self._lock:
+            prev_mode = self.run_mode
+            prev_qid = self.active_quest_id
+            prev_rid = self.active_raid_id
+            self._run_gen += 1
+            self._settle_gen += 1
+            self._settle_wait_ev.set()
+            self.run_mode = ""
+            self.phase = "paused"
+            self._paused_run_mode = prev_mode
+            self._paused_quest_id = prev_qid
+            self._paused_raid_id = prev_rid
+            self.last_pause_reason = reason
+            self.status_text = f"已暂停：{reason}"
+            self._wiped_since = None
+            self._backup_running = False
+            self.stats["pauses"] += 1
+            self._bump_version_unlocked()
+
+        self._detach_loop_delegate()
+        self.navigator.cancel_pending()
+        # 暂停期间保留 _saved_sk_state（含暂停中的定时倒计时），仅停掉 SuperKey 避免误操作；
+        # 若该场随后由路人/收菜结算结束，堵车插播模式仍可完整恢复 SuperKey 与倒计时。
+        if self.superkey.enabled:
+            self.superkey.stop(reason or "自动自发暂停")
+        self.log.warn("AutoHost", f"自动自发已暂停：{reason}")
+        if notify_msg:
+            try:
+                self.captcha.push_async(notify_msg, force=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---------------- completion & advancement ----------------
+
+    def _record_completed_raid(self, quest_id: str, raid_id: str, *, source: str) -> bool:
+        """按 raid_id 严格去重登记今日自发完成次数；返回是否为首次入账。"""
+        qid = str(quest_id or "").strip()
+        rid = str(raid_id or "").strip()
+        if not qid:
+            return False
+        item = self.get_item(qid)
+        is_unlim = bool(item.get("unlimited", False)) if item else False
+        target = max(1, int(item.get("targetCount", 1) or 1)) if item else 0
+        with self._lock:
+            self._ensure_day_unlocked()
+            if rid and rid in self._settled_raids_today:
+                return False
+            rec = self._get_prog_unlocked(qid)
+            if rid:
+                self._settled_raids_today.add(rid)
+                rec["settled_raid_ids"].append(rid)
+                if len(rec["settled_raid_ids"]) > 20:
+                    rec["settled_raid_ids"] = rec["settled_raid_ids"][-20:]
+            rec["done"] = int(rec.get("done", 0)) + 1
+            if not is_unlim and target > 0 and rec["done"] >= target:
+                rec["status"] = "done"
+                rec["reason"] = f"已达目标次数 {rec['done']}/{target}"
+            if (rid and rid == self._wiped_jam_raid_id) or (not rid and qid == self._wiped_jam_quest_id):
+                self._wiped_jam_quest_id = ""
+                self._wiped_jam_raid_id = ""
+            self.stats["completed"] += 1
+            done_now = rec["done"]
+            self._bump_version_unlocked()
+            self._save_state_unlocked()
+
+        label = (item.get("name") if item else "") or f"#{qid}"
+        self.log.info("AutoHost", f"确认自发完成 [{label}]（今日第 {done_now} 次，raid={rid or '-'}，来源={source}）")
+        return True
+
+    def _schedule_next_launch(self, nxt: dict[str, Any], *, run_gen: int) -> None:
+        d_min = int(self.config.get("ah_between_delay_min", 800))
+        d_max = max(d_min, int(self.config.get("ah_between_delay_max", 1600)))
+        delay_ms = random.randint(max(100, d_min), max(100, d_max))
+        with self._lock:
+            # 使用独立 between 阶段并重置时间戳，避免等待期间被 _tick_supporter 用旧时间戳误判 35s 超时
+            self.phase = "between"
+            self._phase_entered_at = time.monotonic()
+            self.status_text = f"准备下一场：{nxt.get('name') or nxt.get('questId')}…"
+            self._bump_version_unlocked()
+
+        def worker() -> None:
+            time.sleep(delay_ms / 1000.0)
+            with self._lock:
+                if self._run_gen != run_gen or not self.is_active:
+                    return
+            if self.captcha.is_active:
+                return
+            self._launch_item(nxt, is_first=False)
+
+        threading.Thread(target=worker, name="ah-next", daemon=True).start()
+
+    def _advance_or_finish(self, *, reason: str) -> None:
+        with self._lock:
+            mode = self.run_mode
+            only_qid = self.single_target_qid
+            active_qid = self.active_quest_id
+            run_gen = self._run_gen
+        if not mode:
+            return
+
+        # 河道堵车插播模式：
+        # - 有限自发：打完 1 场立即回河道，恢复 SuperKey 模式与倒计时（且不清空河道堵车计数）；
+        # - 无限自发：借助河道活跃参战集合精确判定，持续原地连打直到至少释放 1 个真实坑位（且未领取 < 5）或触发保底上限后再回河道。
+        if mode == "jam":
+            cur_item = self.get_item(active_qid) if active_qid else None
+            if (
+                cur_item is not None
+                and bool(cur_item.get("unlimited", False))
+                and self.is_item_eligible(cur_item)
+                and self._check_river_slot_freed is not None
+            ):
+                with self._lock:
+                    self._jam_session_runs += 1
+                    runs = self._jam_session_runs
+                    started = self._jam_session_started_at or time.monotonic()
+                elapsed = max(0.0, time.monotonic() - started)
+                try:
+                    freed, slot_note = self._check_river_slot_freed()
+                except Exception:  # noqa: BLE001
+                    freed, slot_note = True, "坑位检查异常，安全回河道"
+                hit_cap = runs >= self.JAM_UNLIMITED_MAX_RUNS or elapsed >= self.JAM_UNLIMITED_MAX_SEC
+                if not freed and not hit_cap:
+                    lbl = str(cur_item.get("name") or f"#{active_qid}")
+                    self.log.info(
+                        "AutoHost",
+                        f"无限插播 [{lbl}] 第 {runs} 场完成，河道尚无真实空位（{slot_note}）→ 原地连打下一场",
+                    )
+                    if self._wake_autocollect is not None:
+                        try:
+                            self._wake_autocollect("无限插播换场查空位")
+                        except Exception:  # noqa: BLE001
+                            pass
+                    self._schedule_next_launch(cur_item, run_gen=run_gen)
+                    return
+                ret_reason = (
+                    f"{reason} · {slot_note}"
+                    if freed
+                    else f"{reason} · 无限插播保底回探({runs}场/{elapsed:.0f}s)"
+                )
+                self._return_to_river_after_jam(reason=ret_reason)
+                return
+            self._return_to_river_after_jam(reason=reason)
+            return
+
+        nxt = self.next_eligible_item(only_quest_id=only_qid if mode == "single" else "")
+        if nxt is None:
+            self.log.info("AutoHost", f"本轮自发任务已全部完成（{reason}）")
+            self.stop("全部自发任务已完成", restore_superkey=True)
+            return
+
+        self._schedule_next_launch(nxt, run_gen=run_gen)
+
+    def _return_to_river_after_jam(self, *, reason: str, keep_wiped_jam: bool = False) -> None:
+        assist_url = self._prepare_return_to_river_after_jam(reason=reason, keep_wiped_jam=keep_wiped_jam)
+        self.navigator.cancel_pending()
+        self.navigator.jump_now(assist_url, reason=f"AutoHost:插播回河道:{reason}")
 
     # ---------------- settlement workflow (主窗自带结算 + 收菜兜底) ----------------
 
@@ -1378,8 +1729,13 @@ class AutoHostModule:
         if not nh:
             return
 
-        # 1. 被动追踪用户手动自发：从 #quest/supporter/{qid} 进入 #raid_multi/{rid}
+        # 1. 被动追踪用户手动自发：从 #quest/supporter/{qid} 进入 #raid_multi/{rid}（严格排除共斗/试炼房）
         if not self.is_active:
+            if nh.startswith("#lobby/") or nh.startswith("#coopraid") or "supporter_lobby" in nh:
+                with self._lock:
+                    self._pending_manual_qid = ""
+                    self._pending_manual_at = 0.0
+                return
             sup_qid = _extract_supporter_qid(nh)
             if sup_qid and self.is_in_list(sup_qid):
                 with self._lock:
@@ -1387,6 +1743,10 @@ class AutoHostModule:
                     self._pending_manual_at = time.monotonic()
             elif "#raid" in nh and "#result" not in nh:
                 rid = _extract_raid_id(nh)
+                if rid and (oh.startswith("#lobby/room/") or self.network.is_trial_raid(rid)):
+                    with self._lock:
+                        self._pending_manual_qid = ""
+                    return
                 with self._lock:
                     if rid and self._pending_manual_qid and (time.monotonic() - self._pending_manual_at) <= 60.0:
                         if self.phase == "paused" and self._paused_quest_id == self._pending_manual_qid and not self._paused_raid_id:
@@ -1428,24 +1788,37 @@ class AutoHostModule:
                     self.status_text = f"战斗中（FA）：#{active_qid}"
                     self._bump_version_unlocked()
         elif "#result" in nh and cur_phase in ("battle", "revisit"):
+            if cur_phase == "battle" and self._is_loop_delegated():
+                return
             rid = _extract_raid_id(nh) or self.active_raid_id
             src = "回访进入结算页" if cur_phase == "revisit" else "路由进入结算页"
             self._start_main_settlement(raid_id=rid, source=src, already_on_result=True)
-        elif cur_phase == "settling" and (nh.startswith("#quest/index") or nh.startswith("#quest/assist")):
-            # 后台收菜抢先结算完成后，主窗刷新战斗页会被 GBF 重定向至 #quest/index；立即唤醒结算推进，防止停留在主页
-            self.log.debug("AutoHost", f"结算期间页面被游戏重定向至 {nh}（通常已由后台收菜抢先结算）→ 立即确认推进")
-            self._settle_wait_ev.set()
+        elif nh.startswith("#quest/index") or nh.startswith("#quest/assist"):
+            if cur_phase == "settling":
+                # 后台收菜抢先结算完成后，主窗刷新战斗页会被 GBF 重定向至 #quest/index；立即唤醒结算推进，防止停留在主页
+                self.log.debug("AutoHost", f"结算期间页面被游戏重定向至 {nh}（通常已由后台收菜抢先结算）→ 立即确认推进")
+                self._settle_wait_ev.set()
+            elif cur_phase == "battle" and self._is_loop_delegated() and self.navigator.is_navigating:
+                self.navigator.notify_result_ready()
 
     def _on_battle_start(self, ev: BattleStartEvent) -> None:
         qid = str(ev.quest_id or "").strip()
         rid = str(ev.raid_id or "").strip()
         if not self.is_active:
+            if rid and self.network.is_trial_raid(rid):
+                return
             with self._lock:
                 if self.phase == "paused" and rid and qid and self._paused_quest_id == qid and not self._paused_raid_id:
                     self._paused_raid_id = rid
                     self._pending_manual_qid = ""
                     return
-                if rid and qid and self.is_in_list(qid) and self._pending_manual_qid == qid:
+                if (
+                    rid
+                    and qid
+                    and self.is_in_list(qid)
+                    and self._pending_manual_qid == qid
+                    and (time.monotonic() - self._pending_manual_at) <= 60.0
+                ):
                     self._manual_hosted_raids[rid] = qid
                     self._pending_manual_qid = ""
             return
@@ -1473,6 +1846,10 @@ class AutoHostModule:
             m = re.search(r"/content/index/(\d+)", path or "")
             cur_rid = m.group(1) if m else ""
         if cur_rid:
+            if self.network.is_trial_raid(cur_rid):
+                with self._lock:
+                    self._manual_hosted_raids.pop(cur_rid, None)
+                return
             with self._lock:
                 manual_qid = self._manual_hosted_raids.pop(cur_rid, "")
                 wiped_qid = self._wiped_jam_quest_id if (self._wiped_jam_raid_id and cur_rid == self._wiped_jam_raid_id) else ""
@@ -1495,6 +1872,12 @@ class AutoHostModule:
         if ev.has_win or has_finished:
             ev.claimed = True
             tag = f"WIN:{ev.kind}" if ev.has_win else f"finished:{ev.kind}"
+            if self._is_loop_delegated():
+                # 已委托给周回助手执行：WIN 事件已由 LoopModule 统一走 jump_after_win + Step#2 回调；
+                # 仅对无 has_win 的 finished 信号显式并入周回结算跳，杜绝双结算撞车。
+                if not ev.has_win and self._loop is not None:
+                    self._loop.trigger_delegate_win(raid_id=str(ev.raid_id or active_rid), source=tag)
+                return
             self._start_main_settlement(raid_id=str(ev.raid_id or active_rid), source=tag)
             return
         if ev.has_lose:
@@ -1562,6 +1945,9 @@ class AutoHostModule:
             return
         redir = str(data.get("redirect") or "")
         if "result" in redir:
+            if self.phase == "battle" and self._is_loop_delegated() and self._loop is not None:
+                self._loop.trigger_delegate_win(raid_id=self.active_raid_id, source=f"redirect:{path}")
+                return
             self._start_main_settlement(raid_id=self.active_raid_id, source=f"redirect:{path}")
             return
         popup_obj = data.get("popup")
@@ -1572,6 +1958,9 @@ class AutoHostModule:
         )
         combined = f"{popup_txt} {data.get('message', '')}"
         if combined.strip() and any(kw in combined for kw in _RAID_ENDED_KEYWORDS):
+            if self.phase == "battle" and self._is_loop_delegated() and self._loop is not None:
+                self._loop.trigger_delegate_win(raid_id=self.active_raid_id, source=f"api_ended:{path}")
+                return
             self._start_main_settlement(raid_id=self.active_raid_id, source=f"api_ended:{path}")
 
     def on_external_raid_finished(self, raid_id: str, stage: str = "unclaimed") -> None:
@@ -1580,7 +1969,11 @@ class AutoHostModule:
         if not rid or stage != "result":
             return
 
-        # 1. 手动自发场次被后台收菜结算
+        # 1. 手动自发场次被后台收菜结算（跳过试炼模式）
+        if self.network.is_trial_raid(rid):
+            with self._lock:
+                self._manual_hosted_raids.pop(rid, None)
+            return
         with self._lock:
             manual_qid = self._manual_hosted_raids.pop(rid, "")
         if manual_qid:
@@ -1611,6 +2004,7 @@ class AutoHostModule:
 
         # 3. 当前自动自发（或因团灭暂停中的自发场次）被后台收菜兜底结算
         paused_jam_recover = False
+        delegated_bg_finish: tuple[int, int] | None = None
         with self._lock:
             if self.phase == "paused" and self._paused_raid_id and rid == self._paused_raid_id:
                 pqid = self._paused_quest_id
@@ -1628,13 +2022,23 @@ class AutoHostModule:
                 active_rid = self.active_raid_id
                 active_qid = self.active_quest_id
                 cur_phase = self.phase
+                cur_run_gen = self._run_gen
+                cur_seq = self._battle_seq
                 if not active_rid or rid != active_rid:
                     return
                 if cur_phase == "settling":
                     # 唤醒主窗结算等待，避免双推进
                     self._settle_wait_ev.set()
                     return
-                self._settle_gen += 1
+                if self._is_loop_delegated():
+                    if self.navigator.is_navigating:
+                        self.navigator.notify_result_ready()
+                        return
+                    self._settle_gen += 1
+                    delegated_bg_finish = (cur_run_gen, cur_seq)
+                else:
+                    self._settle_gen += 1
+                    delegated_bg_finish = None
             else:
                 return
 
@@ -1645,6 +2049,18 @@ class AutoHostModule:
         if not self.is_active:
             if pqid:
                 self._record_completed_raid(pqid, rid, source="暂停场次后台收菜结算")
+            return
+
+        if delegated_bg_finish is not None:
+            rg, bs = delegated_bg_finish
+            next_url = self._complete_delegated_battle(
+                run_gen=rg,
+                battle_seq=bs,
+                raid_id=rid,
+                source="后台收菜兜底结算",
+            )
+            if next_url:
+                self.navigator.jump_now(next_url, reason="AutoHost:收菜兜底推进")
             return
 
         self._record_completed_raid(active_qid, rid, source="后台收菜兜底结算")
@@ -1862,6 +2278,8 @@ class AutoHostModule:
         combined = f"{popup} {body}"
 
         if "#result" in cur_hash:
+            if self._is_loop_delegated():
+                return
             rid = _extract_raid_id(cur_hash) or self.active_raid_id
             self._start_main_settlement(raid_id=rid, source="战斗转入结算页", already_on_result=True)
             return
@@ -1892,7 +2310,18 @@ class AutoHostModule:
 
         # 2. 战斗页提示已结束（含路人击杀 / 自然超时结束）
         if (popup or body) and any(kw in combined for kw in _RAID_ENDED_KEYWORDS):
+            if self._is_loop_delegated() and self._loop is not None:
+                self._loop.trigger_delegate_win(raid_id=rid, source=f"战斗页结束弹窗:{popup or 'ended'}")
+                return
             self._start_main_settlement(raid_id=rid, source=f"战斗页结束弹窗:{popup or 'ended'}")
+            return
+
+        # 2.5 独立运行兜底（未挂载 LoopModule 时）：战斗中出现「ターン処理待機 / 処理待機中」自动 F5 刷新恢复
+        if not self._is_loop_delegated() and popup and any(kw in popup for kw in _WAIT_POPUP_KEYWORDS):
+            if (now - self._last_popup_act_at) >= 2.5:
+                self._last_popup_act_at = now
+                self.log.warn("AutoHost", f"自发战斗页「{popup}」→ F5 刷新恢复")
+                self.navigator.reload(expected_hash=cur_hash, reason=f"AutoHost战斗待机:{popup}")
             return
 
         # 注：不再把 1号位(主角) HP=0 判作全队团灭（大巴等副本主角阵亡后队友仍可继续 FA 打完），

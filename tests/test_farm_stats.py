@@ -450,6 +450,111 @@ class FarmStatsTests(unittest.TestCase):
         finally:
             cache.stop()
 
+    def test_trial_mode_room_and_payload_excluded_from_farm_stats(self) -> None:
+        """试炼房间（建房弹窗 / 房间DOM / 协议标志）产生的战斗不计入 AP、BP 与击杀；普通共斗与自发不受影响。"""
+        from core.network_bus import NetworkBus
+        from core.session import GbfSession
+
+        sess = GbfSession(self.cfg, self.log, role="main")
+        net = NetworkBus(sess, self.log)
+        self.farm.attach_network(net)
+
+        # 1. 建房弹窗识别试炼房 63125438 → 路由切入房间 → 发起 create_quest + start.json 均跳过
+        sess.update_location(hash_str="#lobby/room/entry")
+        net.notify_popup("#lobby/room/entry", "トライアルモード", "トライアルモードでルームを作成します。 よろしいですか？")
+        sess.update_location(hash_str="#lobby/room/63125438")
+        self.assertTrue(net.is_trial_room("63125438"))
+
+        self.farm.on_api_json(ApiJsonEvent(
+            url="https://game.granbluefantasy.jp/quest/quest_data",
+            path="/quest/quest_data",
+            request_data=json.dumps({"quest_id": 303281}),
+            response_data={"action_point": 50},
+        ))
+        net._inspect_trial_api(  # noqa: SLF001
+            "/quest/create_quest",
+            json.dumps({"quest_id": 303281}),
+            {"raid_id": 47637842999},
+        )
+        self.assertTrue(net.is_trial_raid("47637842999"))
+        self.farm.on_api_json(ApiJsonEvent(
+            url="https://game.granbluefantasy.jp/quest/create_quest",
+            path="/quest/create_quest",
+            request_data=json.dumps({"quest_id": 303281}),
+            response_data={"raid_id": 47637842999},
+        ))
+        self.farm.on_api_json(ApiJsonEvent(
+            url="https://game.granbluefantasy.jp/rest/multiraid/start.json",
+            path="/rest/multiraid/start.json",
+            request_data=None,
+            response_data={
+                "raid_id": 47637842999,
+                "quest_id": 303281,
+                "boss": {"param": [{"monster": "Lv250 ルシファー", "cjs": "enemy_9101323"}]},
+            },
+        ))
+
+        # 2. 房间 DOM 识别（中途加入或重启已在试炼房内）→ 路由直接切战斗页标记试炼战斗
+        sess.update_location(hash_str="#lobby/room/63125499")
+        net.notify_trial_lobby_dom("#lobby/room/63125499")
+        sess.update_location(hash_str="#raid_multi/47637849506")
+        self.assertTrue(net.is_trial_raid("47637849506"))
+        self.farm.on_api_json(ApiJsonEvent(
+            url="https://game.granbluefantasy.jp/rest/multiraid/start.json",
+            path="/rest/multiraid/start.json",
+            request_data=None,
+            response_data={
+                "raid_id": 47637849506,
+                "quest_id": 303281,
+                "boss": {"param": [{"monster": "Lv250 ルシファー", "cjs": "enemy_9101323"}]},
+            },
+        ))
+
+        # 3. 协议层标志位（start.json 带 is_trial=1）→ 直接跳过
+        self.farm.on_api_json(ApiJsonEvent(
+            url="https://game.granbluefantasy.jp/rest/multiraid/start.json",
+            path="/rest/multiraid/start.json",
+            request_data=None,
+            response_data={
+                "raid_id": 47637849999,
+                "quest_id": 303281,
+                "is_trial": 1,
+                "boss": {"param": [{"monster": "Lv250 ルシファー", "cjs": "enemy_9101323"}]},
+            },
+        ))
+
+        agg_trial = self.farm.aggregate("today")
+        self.assertEqual(agg_trial["ap"], 0)
+        self.assertEqual(agg_trial["total_kills"], 0)
+
+        # 4. 正常自发（#quest/supporter/303281/1/0/537）与普通共斗房（非试炼）仍正常计入
+        sess.update_location(hash_str="#quest/supporter/303281/1/0/537")
+        net._inspect_trial_api(  # noqa: SLF001
+            "/quest/create_quest",
+            json.dumps({"quest_id": 303281}),
+            {"raid_id": 47637850001},
+        )
+        self.assertFalse(net.is_trial_raid("47637850001"))
+        self.farm.on_api_json(ApiJsonEvent(
+            url="https://game.granbluefantasy.jp/quest/create_quest",
+            path="/quest/create_quest",
+            request_data=json.dumps({"quest_id": 303281}),
+            response_data={"raid_id": 47637850001},
+        ))
+        self.farm.on_api_json(ApiJsonEvent(
+            url="https://game.granbluefantasy.jp/rest/multiraid/start.json",
+            path="/rest/multiraid/start.json",
+            request_data=None,
+            response_data={
+                "raid_id": 47637850001,
+                "quest_id": 303281,
+                "boss": {"param": [{"monster": "Lv250 ルシファー", "cjs": "enemy_9101323"}]},
+            },
+        ))
+        agg_real = self.farm.aggregate("today")
+        self.assertEqual(agg_real["ap"], 50)
+        self.assertEqual(agg_real["total_kills"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

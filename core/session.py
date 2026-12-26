@@ -167,16 +167,28 @@ class GbfSession:
         if not pinned and self._target_selector is None:
             return discover_target(endpoint, url_match, timeout=3.0)
         targets = list_targets(endpoint, url_match, timeout=3.0)
-        if not targets:
-            raise CdpError(f"没有匹配 '{url_match}' 的 Chrome 页面（端点: {endpoint}）")
         if pinned:
             for t in targets:
                 if str(t.get("id", "")) == pinned:
                     return t
-            # 被钉住的标签页已关闭，清除钉住标记回退自动匹配
+            # 刚通过 Target.createTarget 新建的标签页在初始跳转前 URL 可能短暂为 about:blank，
+            # 此时保持绑定不清除 pin，避免与后台线程竞态解绑。
+            try:
+                all_targets = list_targets(endpoint, "", timeout=3.0)
+            except (CdpError, OSError):
+                all_targets = []
+            for t in all_targets:
+                if str(t.get("id", "")) == pinned:
+                    t_url = str(t.get("url", "") or "").strip()
+                    if not t_url or t_url == "about:blank":
+                        return t
+                    break
+            # 被钉住的标签页已关闭或离开目标站点，清除钉住标记回退自动匹配
             with self._state_lock:
                 if self._pinned_target_id == pinned:
                     self._pinned_target_id = ""
+        if not targets:
+            raise CdpError(f"没有匹配 '{url_match}' 的 Chrome 页面（端点: {endpoint}）")
         if self._target_selector is not None:
             chosen = self._target_selector(targets)
             if chosen is not None:

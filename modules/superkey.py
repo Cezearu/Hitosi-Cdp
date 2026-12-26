@@ -134,9 +134,12 @@ DETECT_PAGE_JS = r"""
 
   if (!raidRe.test(hash)) {
     const pop = findVisiblePopup();
+    const isTrialLobby = /^#lobby\/room\/\d+/.test(hash) &&
+      !!(document.body && (document.body.innerText || '').indexOf('トライアルモード') !== -1);
     return JSON.stringify({
       page: 'other', hash, href,
       popupHeader: pop.header, popupBody: pop.body, popupBtns: pop.btns,
+      isTrialLobby,
     });
   }
 
@@ -1567,8 +1570,9 @@ class SuperKeyModule:
                 popup = data.get("popup")
                 vw, vh = data.get("vw"), data.get("vh")
 
-            # 第一步：若救援弹窗尚未打开，点击 .btn-assist 打开弹窗
-            if not popup:
+            # 第一步：若救援弹窗尚未打开，点击 .btn-assist 打开弹窗（支持应援弹窗迟到时自动关窗重试 1 次）
+            cheer_retried = False
+            while not popup:
                 entry_btn = data.get("entryBtn")
                 if not entry_btn:
                     self.log.warn("SuperKey", "自动放野跳过：当前战斗页未找到可见的救援依頼按钮 (.btn-assist)")
@@ -1589,16 +1593,45 @@ class SuperKeyModule:
                 self.click(px, py, hold_ms=35.0)
                 self.log.info("SuperKey", f"自动放野①：已点击救援入口 ({entry_btn.get('cls', '')}) @ ({px:.0f},{py:.0f})")
 
+                late_cheer_box = None
                 deadline = time.monotonic() + 4.0
                 while time.monotonic() < deadline:
                     if self.captcha.is_active or self.navigator.is_navigating:
                         return False
                     time.sleep(0.18)
                     data = self.session.eval_json(DETECT_BACKUP_JS, timeout=4.0)
+                    if data.get("continuePopup"):
+                        self.log.info("SuperKey", "自动放野中止：等待期间出现大红续关弹窗（严禁碰弹窗）")
+                        return False
                     popup = data.get("popup")
                     vw, vh = data.get("vw"), data.get("vh")
                     if popup:
                         break
+                    if dismiss_cheer_popup and not cheer_retried and data.get("cheerDismissBtn"):
+                        late_cheer_box = data["cheerDismissBtn"]
+                        break
+
+                if popup:
+                    break
+                if late_cheer_box is not None and not cheer_retried:
+                    cheer_retried = True
+                    dx, dy = self.pick_point(late_cheer_box, inset=0.18, vw=vw, vh=vh)
+                    self.move_smooth(dx, dy, random.uniform(100.0, 180.0))
+                    if self.captcha.is_active or self.navigator.is_navigating:
+                        return False
+                    self.click(dx, dy, hold_ms=30.0)
+                    self.log.info("SuperKey", f"自动放野重试：关闭迟到的应援弹窗 ({late_cheer_box.get('cls', '')}) @ ({dx:.0f},{dy:.0f})")
+                    time.sleep(0.35)
+                    data = self.session.eval_json(DETECT_BACKUP_JS, timeout=4.0)
+                    cur_hash = str(data.get("hash") or "")
+                    if expected_raid_id and expected_raid_id not in cur_hash:
+                        return False
+                    if data.get("continuePopup"):
+                        return False
+                    popup = data.get("popup")
+                    vw, vh = data.get("vw"), data.get("vh")
+                    continue
+                break
 
             if not popup:
                 self.log.warn("SuperKey", "自动放野未确认：点击救援按钮后 4s 内未出现救援弹窗")

@@ -66,7 +66,7 @@ def _make_result_ev(raid_id: str, reward_list: dict, *, path_prefix: str = "/res
 
 class TestSpecialDropsModule(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.tmp_dir = Path(self._tmp.name)
         self.log = LogBus(max_entries=200, console=False)
         self.data_path = self.tmp_dir / "special_drops.json"

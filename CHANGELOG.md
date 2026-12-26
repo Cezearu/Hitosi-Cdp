@@ -2,6 +2,38 @@
 
 本项目采用 [Semantic Versioning](https://semver.org/lang/zh-CN/)（`vMAJOR.MINOR.PATCH`）。
 
+## [1.3.0] - 2026-12-26
+
+### Added
+- **启动自动拉起 Chrome 调试实例与双标签页初始化**（`core/chrome_launcher.py`、`core/config.py`、`core/engine.py`、`core/session.py`）：
+  - 启动时若未检测到已绑定的主战页，自动按配置拉起远程调试 Chrome（默认沿用 `--remote-debugging-port=9222`、`--user-data-dir=%USERPROFILE%\GBFAgent`、`--profile-directory=Default` 打开 `https://game.granbluefantasy.jp/`），待主战页就绪后自动锁定绑定，并顺带在后台新建/绑定收菜标签页（`#quest/assist/unclaimed`）；
+  - 在「连接与调试」中新增自动启动开关、自动新建收菜页开关、Chrome 路径、用户数据目录、配置文件名与启动首页等可配项；同时加固 `GbfSession._pick_target` 对新建 `about:blank` 标签页的保活，避免重连竞态清掉已绑定目标。
+- **高难战斗全量录制与独立「战斗录制」导航页**（`modules/battle_recorder.py`、`core/battle_telemetry.py`、`ui/battle_record_panel.py`、`tools/analyze_battle_record.py`、`core/network_bus.py`）：
+  - 默认针对天元 / 极法自动全量录制 REST 与 WebSocket 战斗数据包（支持按需勾选或开启调试全录），同一 `raid_id` 多次 F5 无缝续录；全天候被动运行 `DeckCache` 沉淀武器盘、召唤与角色技能；
+  - 支持「拿完数据后自动 F5」（确保响应体拉取与落盘 flush 后再刷新，WIN/LOSE/验证码绝不误刷），战斗结束或手动一键生成 `battle_report.json` 与 `battle_summary.md` 并支持联动编辑 `strategy_notes.md`。
+- **自动自发无限周回模式与粘贴链接快速添加**（`modules/autohost.py`、`ui/autohost_panel.py`）：
+  - 取消自发每日 20 次上限并新增「无限」开关（不限次数、默认排到队列末尾，专为河道堵车期间连续插播星本等速刷本设计）；
+  - 新增 `AutoHostAddUrlDialog`，支持直接粘贴选召页完整 URL 或 `#quest/supporter/...` 片段添加自发副本，不再强依赖副本库已有记录。
+- **跨平台（macOS）适配、原生 Windows 启动器与托盘一键重启**（`docs/MACOS_MIGRATION.md`、`HitosiCDP.command`、`tools/build_macos_app.sh`、`tools/launcher_win.cs`、`tools/build_win_launcher.cmd`、`core/hotkeys.py`、`core/tray.py`、`core/image_cache.py`、`main.py`）：
+  - 为非 Windows 平台补齐热键/托盘安全降级、macOS `sips` 本地图片缩放与 `open` 打开目录，新增 `HitosiCDP.command` 与 `Hitosi CDP.app` 打包脚本；
+  - 新增 Windows 原生零黑框 `.exe` 启动器（保留热改源码能力）及托盘「重启程序」菜单（通过 `--wait-restart` 平滑交接单实例互斥锁），并将根目录启动脚本统一收纳至 `tools/`。
+- **日志按天自动切分与过期清理**（`core/logger.py`）：跨午夜自动轮转至新日期日志文件，启动及切日时默认保留最近 7 天日志并自动清理旧文件。
+- **副本目录新增「Extra / 特殊本」扁平合集**（`core/raid_db.py`）：自动识别 `#quest/extra` 上下文及 `/22` 特殊本并修正历史误归入活动期的条目。
+
+### Changed
+- **自动自发执行层重构为「调度发射器 + 周回助手委托内核」**（`modules/autohost.py`、`modules/loop.py`、`core/navigator.py`、`core/engine.py`）：
+  - 自动自发专注于队列调度、选召校验、团灭保护、自动放野与每日记账，进战后以运行时委托方式复用 `LoopModule` 执行内核（不修改用户保存的手动周回锁定目标与开关状态）；
+  - 进本后自动具备 `ターン処理待機 / 処理待機中` 直前弹窗 F5 重试、A 出去未胜单次刷新、多 Wave 切场、事件驱动结算跳与三阶段滞留兜底；Step#2 支持动态目标解析，河道堵车插播期间一旦腾出空位，本场结算直接跳回 `#quest/assist`。
+- **「河道加入」副本清单改用副本缩略图**（`ui/hub_window.py`）：清单统一使用 `quest_thumb` 副本图（48×34 比例），不再拉取实际 Boss 头像，并从展示签名移除 `boss_img_id` 避免多阶段 Boss 切换触发行重绘。
+
+### Fixed
+- **修复河道堵车幽灵占坑与高速插播打断后台收菜渲染**（`modules/autojoin.py`、`modules/autocollect.py`、`core/engine.py`）：
+  - 修复主战斗页直达 `#result_multi/<id>` 时因正则未匹配结算页 ID 导致该场滞留活跃参战池（90 分钟幽灵占坑、误判 4/3 已满而迟迟不回河道）的问题；
+  - 新增后台收菜空列表校准回调 `reconcile_empty_unclaimed()`：确认 `#quest/assist/unclaimed` 稳定为空时自动收紧超限幽灵记录；
+  - 为 `AutoCollect` 增加 4 秒最小 `Page.reload` 间距保护与 3 秒空列表稳定窗口，防止 6~7 秒一把的高速自发反复唤醒打断后台收菜页 SPA 渲染。
+- **修复试炼模式（Trial）误计入肝度与特殊掉落统计**（`modules/farm_stats.py`、`modules/special_drops.py`、`core/network_bus.py`）：通过 `payload_has_trial_flag` 识别试炼战并跳过 AP、击杀与掉落记账。
+- **加固自动放野应援遮挡弹窗重试**（`modules/superkey.py`）：等待救援弹窗期间若出现迟到应援弹窗，自动关闭并重试 1 次，同时持续严守大红续关禁点保护。
+
 ## [1.2.0] - 2026-12-24
 
 ### Added

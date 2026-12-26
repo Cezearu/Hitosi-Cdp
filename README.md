@@ -31,12 +31,11 @@
    chrome.exe --remote-debugging-port=9222
    ```
 2. 启动助手：
-   - **日常推荐（带专属图标、零黑框闪烁）**：双击 `Hitosi CDP.lnk`（可复制到桌面或右键固定到任务栏/开始菜单；搬移目录后运行 `create_shortcut.cmd` 可重新生成，`create_shortcut.cmd desktop` 可同步生成到桌面）
-   - 无黑框源码直跑：双击 `HitosiCDP.pyw` 或 `run.cmd`
-   - 调试启动（启动时默认开启 Debug 日志）：双击 `debug.cmd` 或运行 `python main.py --debug`（也可在程序内「运行日志」页随时热切换 Debug）
-   - 阶段 0 只读战斗网络探针（纯观察，不操作页面）：`probe.cmd`
+   - **Windows 推荐（原生 `.exe`，带专属图标、零黑框、支持热改源码）**：直接双击根目录 `HitosiCDP.exe`（可右键固定到任务栏/开始菜单，或运行 `tools\create_shortcut.cmd desktop` 生成桌面快捷方式；重编启动器运行 `tools\build_win_launcher.cmd`）
+   - **调试参数启动**：命令行运行 `HitosiCDP.exe --debug` 或 `tools\debug.cmd`（也可在程序内「运行日志」页随时热切换 Debug；日常配置中的 `debug_mode` 会被持久化）
+   - **macOS 启动**：执行 `chmod +x HitosiCDP.command tools/build_macos_app.sh` 后双击 `HitosiCDP.command`，或运行 `./tools/build_macos_app.sh` 生成可拖进 Dock 的 `Hitosi CDP.app`（详看 [docs/MACOS_MIGRATION.md](docs/MACOS_MIGRATION.md)）
 
-> 所有本地配置、日志、统计和图片缓存均保存在 `data/` 目录（已在 `.gitignore` 中排除）。
+> 所有本地配置、日志（默认自动按天切分并保留最近 7 天）、统计和图片缓存均保存在 `data/` 目录（已在 `.gitignore` 中排除）。
 
 ## 运行测试
 
@@ -46,5 +45,6 @@ python -m unittest discover -s tests -v
 
 ## 文档
 
+- macOS 迁移与跨平台说明：[docs/MACOS_MIGRATION.md](docs/MACOS_MIGRATION.md)
 - 开发交接与架构备忘：[HANDOFF.md](HANDOFF.md)
 - 已实测 GBF 弹窗汇总：[docs/POPUPS.md](docs/POPUPS.md)

@@ -15,15 +15,20 @@ import hashlib
 import os
 import queue
 import re
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
-from ctypes import wintypes
 from pathlib import Path
 from typing import Callable
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:
+    wintypes = None  # type: ignore[assignment]
 
 from core.logger import LogBus
 
@@ -112,29 +117,32 @@ _GDI_LOCK = threading.Lock()
 _GDI_TOKEN: ctypes.c_void_p | None = None
 _GDIP = None
 
+if sys.platform == "win32" and wintypes is not None:
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
 
-class _GUID(ctypes.Structure):
-    _fields_ = [
-        ("Data1", wintypes.DWORD),
-        ("Data2", wintypes.WORD),
-        ("Data3", wintypes.WORD),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
+    class _GdiplusStartupInput(ctypes.Structure):
+        _fields_ = [
+            ("GdiplusVersion", wintypes.UINT),
+            ("DebugEventCallback", ctypes.c_void_p),
+            ("SuppressBackgroundThread", wintypes.BOOL),
+            ("SuppressExternalCodecs", wintypes.BOOL),
+        ]
 
+    # Windows GDI+ 内置 PNG Encoder CLSID: {557CF406-1A04-11D3-9A73-0000F81EF32E}
+    _PNG_ENCODER_CLSID = _GUID(
+        0x557CF406, 0x1A04, 0x11D3, (ctypes.c_ubyte * 8)(0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E)
+    )
+else:
+    _GUID = None  # type: ignore[assignment,misc]
+    _GdiplusStartupInput = None  # type: ignore[assignment,misc]
+    _PNG_ENCODER_CLSID = None
 
-class _GdiplusStartupInput(ctypes.Structure):
-    _fields_ = [
-        ("GdiplusVersion", wintypes.UINT),
-        ("DebugEventCallback", ctypes.c_void_p),
-        ("SuppressBackgroundThread", wintypes.BOOL),
-        ("SuppressExternalCodecs", wintypes.BOOL),
-    ]
-
-
-# Windows GDI+ 内置 PNG Encoder CLSID: {557CF406-1A04-11D3-9A73-0000F81EF32E}
-_PNG_ENCODER_CLSID = _GUID(
-    0x557CF406, 0x1A04, 0x11D3, (ctypes.c_ubyte * 8)(0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E)
-)
 _PIXEL_FORMAT_32BPP_ARGB = 0x0026200A
 _INTERP_HIGH_QUALITY_BICUBIC = 7
 
@@ -199,10 +207,55 @@ def _ensure_gdiplus():
             return None
 
 
+def _convert_to_png_macos_sips(raw_bytes: bytes, dst_png: Path, *, max_w: int = 48, max_h: int = 48) -> bool:
+    """macOS 零依赖图片转码与缩放（使用系统内置 /usr/bin/sips）。"""
+    sips = "/usr/bin/sips"
+    if not os.path.exists(sips):
+        return False
+    dst_png.parent.mkdir(parents=True, exist_ok=True)
+    tmp_src = None
+    tmp_dst = dst_png.with_suffix(".tmp.png")
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix="hitosi_img_", suffix=".bin")
+        tmp_src = Path(tmp_name)
+        try:
+            os.write(fd, raw_bytes)
+        finally:
+            os.close(fd)
+        max_dim = max(1, min(max_w, max_h) if max_w == max_h else max(max_w, max_h))
+        res = subprocess.run(
+            [sips, "-s", "format", "png", "-Z", str(max_dim), str(tmp_src), "--out", str(tmp_dst)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if res.returncode == 0 and tmp_dst.exists() and tmp_dst.stat().st_size > 0:
+            os.replace(tmp_dst, dst_png)
+            return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if tmp_src is not None:
+            try:
+                tmp_src.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            if tmp_dst.exists():
+                tmp_dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def convert_to_png_gdiplus(raw_bytes: bytes, dst_png: Path, *, max_w: int = 48, max_h: int = 48) -> bool:
-    """将任意 JPG/PNG/GIF/BMP 字节流等比缩放并转码为标准 PNG 文件。"""
+    """将任意 JPG/PNG/GIF/BMP 字节流等比缩放并转码为标准 PNG 文件（Windows GDI+ / macOS sips）。"""
     gdip = _ensure_gdiplus()
     if gdip is None:
+        if sys.platform == "darwin":
+            if _convert_to_png_macos_sips(raw_bytes, dst_png, max_w=max_w, max_h=max_h):
+                return True
         # 非 Windows 兜底：若本身已是 PNG 则直接落盘
         if raw_bytes[:8] == b"\x89PNG\r\n\x1a\n":
             dst_png.parent.mkdir(parents=True, exist_ok=True)

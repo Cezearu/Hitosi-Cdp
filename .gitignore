@@ -17,6 +17,8 @@ prototype/
 *.log
 *.tmp
 *.lnk
+HitosiCDP.exe
+*.app/
 image_*.png
 .DS_Store
 Thumbs.db

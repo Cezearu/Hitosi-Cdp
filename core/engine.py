@@ -14,7 +14,15 @@ from typing import Any
 
 from core.battle_tracker import BattleTracker
 from core.captcha import CaptchaGuard
-from core.cdp import CdpClient, CdpError, list_targets
+from core.cdp import CdpClient, CdpError, create_target, list_targets
+from core.chrome_launcher import (
+    DEFAULT_CHROME_START_URL,
+    build_chrome_launch_command,
+    extract_cdp_port,
+    is_local_cdp_endpoint,
+    launch_chrome_process,
+    resolve_chrome_executable,
+)
 from core.config import ConfigStore
 from core.image_cache import ImageCache
 from core.logger import LogBus
@@ -26,6 +34,7 @@ from modules.artifact import ArtifactEnhanceModule
 from modules.autocollect import AutoCollectModule
 from modules.autohost import AutoHostModule
 from modules.autojoin import AutoJoinModule
+from modules.battle_recorder import BattleRecorderModule
 from modules.boss_refresh import BossRefreshModule
 from modules.farm_stats import FarmStatsModule
 from modules.loop import LoopModule
@@ -231,8 +240,11 @@ class UnifiedEngine:
             self.battle_tracker,
             self.raid_db,
             is_loop_locked=lambda: self.loop.is_locked_active,
+            loop=self.loop,
         )
-        self.superkey.set_autohost_active_checker(lambda: self.autohost.is_active)
+        self.superkey.set_autohost_active_checker(
+            lambda: self.autohost.is_holding_battle(self.session.current_hash)
+        )
         self.autojoin.set_autohost_hooks(
             is_autohost_active=lambda: self.autohost.is_holding_battle(self.session.current_hash),
             on_jam_trigger=self.autohost.trigger_from_river_jam,
@@ -251,6 +263,18 @@ class UnifiedEngine:
             is_autohost_active=lambda: self.autohost.is_active,
             is_event_claimed=self.autojoin.was_event_claimed,
         )
+        self.battle_recorder = BattleRecorderModule(
+            data_dir / "battle_records",
+            data_dir / "deck_cache.json",
+            self.session,
+            self.network,
+            self.navigator,
+            config,
+            logger,
+            self.captcha,
+            self.battle_tracker,
+            is_event_claimed=self.autojoin.was_event_claimed,
+        )
         def _on_external_raid_finished(raid_id: str, stage: str = "unclaimed") -> None:
             self.autohost.on_external_raid_finished(raid_id, stage)
             self.autojoin.on_external_raid_finished(raid_id, stage)
@@ -262,6 +286,20 @@ class UnifiedEngine:
             logger,
             self.captcha,
             on_raid_finished=_on_external_raid_finished,
+        )
+        # 堵车精准坑位联动：堵车瞬间唤醒收菜、堵车/无限插播期间加速查菜、无限自发直到空出 ≥1 个真坑位再回河道
+        self.autojoin.set_autocollect_wake_hook(self.autocollect.request_immediate_refresh)
+        self.autocollect.set_fast_poll_checker(
+            lambda: self.autojoin.is_in_traffic_jam or self.autohost.is_waiting_river_slot
+        )
+        self.autocollect.set_unclaimed_empty_callback(self.autojoin.reconcile_empty_unclaimed)
+        self.autohost.set_river_slot_hooks(
+            check_river_slot_freed=lambda: (
+                (True, "后台收菜未运行，单场即回河道")
+                if not self.autocollect.is_monitoring_active
+                else self.autojoin.is_jam_slot_freed(unclaimed_count=self.autocollect.unclaimed_count)
+            ),
+            wake_autocollect=self.autocollect.request_immediate_refresh,
         )
         self.artifact = ArtifactEnhanceModule(
             self.session,
@@ -315,6 +353,7 @@ class UnifiedEngine:
         self.last_url: str = ""
         self._running = False
         self._thread: threading.Thread | None = None
+        self._startup_chrome_checked = False
         self._rebind_lock = threading.Lock()
         self._rebinding = False
         self._fails = 0
@@ -609,6 +648,7 @@ class UnifiedEngine:
         if self._running:
             return
         self._running = True
+        self._startup_chrome_checked = False
         self.network.start()
         self.autocollect.start()
         self.artifact.start()
@@ -616,8 +656,130 @@ class UnifiedEngine:
         self._thread.start()
         self.log.info("Core", "一体化 CDP 引擎已启动，等待连接 Chrome GBF 页面…")
 
+    def _find_main_battle_target(self, targets: list[dict]) -> dict | None:
+        """筛选真正可用的 GBF 主战页（严格排除收菜页与圣遗物专页）。"""
+        collect_tid = self.autocollect.target_id if hasattr(self, "autocollect") else ""
+        artifact_tid = self.artifact.target_id if hasattr(self, "artifact") and self.artifact.bound else ""
+        reserved = {tid for tid in (collect_tid, artifact_tid) if tid}
+        for t in targets:
+            tid = str(t.get("id", ""))
+            t_url = str(t.get("url", ""))
+            if not tid or tid in reserved:
+                continue
+            if "#quest/assist/unclaimed" in t_url or "#artifact/detail/" in t_url:
+                continue
+            return t
+        return None
+
+    def _auto_open_startup_collect_tab(self) -> None:
+        if not bool(self.config.get("auto_open_collect_tab", True)):
+            return
+        ok, msg = self.autocollect.open_or_bind_collect_tab()
+        if ok:
+            self.log.info("Core", f"启动顺带处理收菜页：{msg}")
+            try:
+                self.autocollect.session.ensure_connected()
+            except (CdpError, OSError, http.client.HTTPException):
+                pass
+        else:
+            self.log.warn("Core", f"启动新建收菜页失败：{msg}")
+
+    def ensure_startup_chrome(self, *, wait_timeout_s: float = 20.0, poll_interval_s: float = 0.4) -> bool:
+        """启动时检测是否存在已绑定的 GBF 主战页；若无则自动拉起 Chrome、绑定主战页并新建收菜页。"""
+        if not bool(self.config.get("auto_launch_chrome", True)):
+            return False
+
+        endpoint = str(self.config.get("cdp_endpoint", "http://127.0.0.1:9222") or "http://127.0.0.1:9222").strip()
+        url_match = str(self.config.get("url_match", "granbluefantasy") or "granbluefantasy").strip()
+        start_url = str(self.config.get("chrome_start_url", DEFAULT_CHROME_START_URL) or DEFAULT_CHROME_START_URL).strip()
+
+        cdp_reachable = False
+        try:
+            targets = list_targets(endpoint, url_match, timeout=2.0)
+            cdp_reachable = True
+            existing_main = self._find_main_battle_target(targets)
+            if existing_main is not None:
+                self.log.debug("Core", "启动检测：已存在 GBF 主战页，直接复用现有 Chrome 实例")
+                return False
+        except (CdpError, OSError, http.client.HTTPException):
+            cdp_reachable = False
+
+        # 情况 1：Chrome 调试端口已开启，但尚未打开 GBF 主战页 -> 直接在当前调试 Chrome 新建主战页
+        if cdp_reachable:
+            self.log.info("Core", f"调试 Chrome 已运行但无主战页，正在自动打开主战页：{start_url}")
+            try:
+                created = create_target(endpoint, start_url, timeout=4.0)
+                new_tid = str(created.get("id") or "")
+                if new_tid:
+                    self.session.pin_target(new_tid)
+                    self.session.ensure_connected()
+                    self.log.info("Core", f"已自动打开并绑定主战页 {new_tid[:12]}…")
+                    self._auto_open_startup_collect_tab()
+                    return True
+            except (CdpError, OSError, http.client.HTTPException) as exc:
+                self.log.warn("Core", f"通过现有调试 Chrome 打开主战页失败（{exc}），尝试拉起 Chrome 实例…")
+
+        # 情况 2：本机调试端口未监听 -> 按快捷方式参数自动拉起 Chrome 实例
+        if not is_local_cdp_endpoint(endpoint):
+            self.log.debug("Core", f"CDP 端点 {endpoint} 非本机地址，跳过自动启动 Chrome")
+            return False
+
+        configured_exe = str(self.config.get("chrome_exe_path", "") or "").strip()
+        chrome_exe = resolve_chrome_executable(configured_exe)
+        if not chrome_exe:
+            hint = f"（已配置路径不存在：{configured_exe}）" if configured_exe else "（未在默认安装目录找到 chrome.exe）"
+            self.log.warn("Core", f"启动时未检测到 GBF 主战页，但未找到 Chrome 可执行文件{hint}，跳过自动启动")
+            return False
+
+        port = extract_cdp_port(endpoint, default=9222)
+        user_data_dir = str(self.config.get("chrome_user_data_dir", "") or "").strip()
+        profile_dir = str(self.config.get("chrome_profile_dir", "Default") or "Default").strip()
+        cmd = build_chrome_launch_command(
+            chrome_exe,
+            port=port,
+            user_data_dir=user_data_dir,
+            profile_dir=profile_dir,
+            start_url=start_url,
+        )
+        self.log.info(
+            "Core",
+            f"启动时未检测到 GBF 主战页，正在自动拉起 Chrome (port={port}, profile={profile_dir})…",
+        )
+        try:
+            launch_chrome_process(cmd)
+        except OSError as exc:
+            self.log.warn("Core", f"自动拉起 Chrome 失败：{exc}")
+            return False
+
+        respect_running = self._running
+        deadline = time.monotonic() + max(0.5, float(wait_timeout_s))
+        step_sleep = max(0.05, float(poll_interval_s))
+        while (self._running if respect_running else True) and time.monotonic() < deadline:
+            try:
+                targets = list_targets(endpoint, url_match, timeout=2.0)
+                main_target = self._find_main_battle_target(targets)
+                if main_target is not None:
+                    main_tid = str(main_target.get("id", ""))
+                    self.session.pin_target(main_tid)
+                    self.session.ensure_connected()
+                    self.log.info("Core", f"Chrome 自动启动完成，已绑定主战页 {main_tid[:12]}…")
+                    self._auto_open_startup_collect_tab()
+                    return True
+            except (CdpError, OSError, http.client.HTTPException):
+                pass
+            time.sleep(step_sleep)
+
+        if (not respect_running) or self._running:
+            self.log.warn(
+                "Core",
+                f"已拉起 Chrome，但在 {wait_timeout_s:.0f}s 内未检测到端口 {port} 上的 GBF 主战页"
+                "（请确认该用户数据目录未被非调试模式 Chrome 占用），将继续后台等待连接…",
+            )
+        return False
+
     def stop(self) -> None:
         self._running = False
+        self.battle_recorder.stop()
         self.autohost.stop("程序退出", restore_superkey=False)
         self.superkey.stop("程序退出")
         self.autojoin.reset_all_state()
@@ -943,6 +1105,8 @@ class UnifiedEngine:
 
         # 全页面弹窗收集（测试阶段自动落盘记录所有弹窗标题、按钮与正文，方便后续按类型定制策略）
         self._record_popup(page, h, info)
+        if info.get("isTrialLobby"):
+            self.network.notify_trial_lobby_dom(h)
 
         # 最高优先级：画像認証检测（任意页面出现可见「画像認証」弹窗均冻结一切自动化动作含 SuperKey）
         captcha_vis = bool(info.get("captcha", False)) or ("画像認証" in str(info.get("popupHeader", "") or ""))
@@ -970,6 +1134,7 @@ class UnifiedEngine:
         if not hdr and not body:
             self._last_popup_sig = None
             return
+        self.network.notify_popup(cur_hash, hdr, body)
         btns = info.get("popupBtns") or []
         sig = (page, cur_hash, hdr, body[:160])
         now = time.monotonic()
@@ -983,6 +1148,12 @@ class UnifiedEngine:
         )
 
     def _loop(self) -> None:
+        if not self._startup_chrome_checked:
+            self._startup_chrome_checked = True
+            try:
+                self.ensure_startup_chrome()
+            except Exception as exc:  # noqa: BLE001
+                self.log.warn("Core", f"启动自动检测/拉起 Chrome 异常（已忽略并继续等待连接）: {exc}")
         while self._running:
             try:
                 self._step()

@@ -1,12 +1,12 @@
-"""Windows 全局热键管理（RegisterHotKey 优先，失败自动退化为 10ms 轮询）。"""
+"""全局热键管理（Windows: RegisterHotKey / 轮询；非 Windows 平台安全降级）。"""
 
 from __future__ import annotations
 
 import ctypes
 import queue
+import sys
 import threading
 import time
-from ctypes import wintypes
 from typing import Callable
 
 __all__ = ["HotkeyManager", "VK_F8", "VK_F9", "VK_F10"]
@@ -21,8 +21,15 @@ VK_F8 = 0x77
 VK_F9 = 0x78
 VK_F10 = 0x79
 
-_user32 = ctypes.windll.user32
-_kernel32 = ctypes.windll.kernel32
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    _user32 = ctypes.windll.user32
+    _kernel32 = ctypes.windll.kernel32
+else:
+    wintypes = None  # type: ignore[assignment]
+    _user32 = None
+    _kernel32 = None
 
 
 class HotkeyManager(threading.Thread):
@@ -36,10 +43,13 @@ class HotkeyManager(threading.Thread):
 
     def stop(self) -> None:
         self._running = False
-        if self._thread_id:
+        if _user32 is not None and self._thread_id:
             _user32.PostThreadMessageW(self._thread_id, 0x0012, 0, 0)  # WM_QUIT
 
     def run(self) -> None:
+        if sys.platform != "win32" or _user32 is None or _kernel32 is None or wintypes is None:
+            self._log("当前平台非 Windows，已跳过 Win32 全局热键（可在主控台或悬浮条直接操作）")
+            return
         self._thread_id = _kernel32.GetCurrentThreadId()
         ok_start = _user32.RegisterHotKey(None, ID_START, MOD_NOREPEAT, VK_F10)
         ok_stop = _user32.RegisterHotKey(None, ID_STOP, MOD_NOREPEAT, VK_F8)

@@ -79,6 +79,26 @@ class Phase1Tests(unittest.TestCase):
         entry = q.get_nowait()
         self.assertIn("visible", entry.format())
 
+    def test_logger_retention_and_cleanup(self) -> None:
+        import datetime
+        log_dir = Path(self._tmp.name) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        old1 = log_dir / "hitosi_20261201.log"
+        old2 = log_dir / "hitosi_20261201.log.1"
+        recent = log_dir / "hitosi_20261222.log"
+        unrelated = log_dir / "other.log"
+        for f in (old1, old2, recent, unrelated):
+            f.write_text("x\n", encoding="utf-8")
+        today_file = log_dir / "hitosi_20261224.log"
+        bus = LogBus(log_file=today_file, retention_days=7)
+        removed = bus.cleanup_old_logs(today=datetime.date(2026, 12, 24))
+        # old1 & old2 may already have been pruned at __init__ when system date >= 2026-12-09
+        self.assertFalse(old1.exists())
+        self.assertFalse(old2.exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue(unrelated.exists())
+        self.assertGreaterEqual(removed, 0)
+
     def test_network_bus_parses_start_and_win(self) -> None:
         sess = GbfSession(self.cfg, self.log)
         fake = FakeClient(

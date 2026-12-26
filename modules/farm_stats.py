@@ -28,7 +28,7 @@ from urllib.parse import unquote
 from core.captcha import CaptchaGuard
 from core.config import ConfigStore, backup_corrupt_file
 from core.logger import LogBus
-from core.network_bus import ApiJsonEvent, NetworkBus
+from core.network_bus import ApiJsonEvent, NetworkBus, payload_has_trial_flag
 
 __all__ = [
     "FarmStatsModule",
@@ -195,6 +195,8 @@ class FarmStatsModule:
         self._replicard_quests: set[str] = set()
         self._pending_raid_bp: dict[str, int] = {}
         self._self_hosted_raids: set[str] = set()
+        self._trial_raid_ids: list[str] = []
+        self._trial_raid_set: set[str] = set()
         self._unclaimed_raid_meta: dict[str, dict[str, str]] = {}
         self._watched_networks: list[NetworkBus] = []
 
@@ -202,6 +204,33 @@ class FarmStatsModule:
         self._ensure_today()
 
     # ---------------- external wiring ----------------
+
+    def mark_trial_raid(self, raid_id: str) -> None:
+        rid = str(raid_id or "").strip()
+        if not rid:
+            return
+        with self._lock:
+            if rid in self._trial_raid_set:
+                return
+            self._trial_raid_ids.append(rid)
+            self._trial_raid_set.add(rid)
+            if len(self._trial_raid_ids) > 500:
+                old = self._trial_raid_ids.pop(0)
+                if old not in self._trial_raid_ids:
+                    self._trial_raid_set.discard(old)
+
+    def _is_trial_raid_unlocked(self, raid_id: str, *, payload: Any = None, req: Any = None) -> bool:
+        rid = str(raid_id or "").strip()
+        if rid and rid in self._trial_raid_set:
+            return True
+        if rid and any(net.is_trial_raid(rid) for net in self._watched_networks):
+            self.mark_trial_raid(rid)
+            return True
+        if payload_has_trial_flag(payload) or payload_has_trial_flag(req):
+            if rid:
+                self.mark_trial_raid(rid)
+            return True
+        return False
 
     def set_win_notifier(self, fn: Callable[[str, str], None] | None) -> None:
         self._on_win_notify = fn
@@ -683,20 +712,23 @@ class FarmStatsModule:
                     q_str = str(qid_raw)
                     rid_num = int(rid_raw)
                     rid_s = str(rid_num)
-                    self._self_hosted_raids.add(rid_s)
-                    if len(self._self_hosted_raids) > 500:
-                        self._self_hosted_raids.clear()
+                    if self._is_trial_raid_unlocked(rid_s, payload=res, req=req):
+                        self.log.debug("Farm", f"跳过试炼模式建房 AP 统计 (raid={rid_s} quest={q_str})")
+                    else:
                         self._self_hosted_raids.add(rid_s)
-                    if rid_num not in self._farm_today["raidIds"]:
-                        self._farm_today["raidIds"].append(rid_num)
-                        if len(self._farm_today["raidIds"]) > MAX_DEDUP_IDS:
-                            self._farm_today["raidIds"].pop(0)
-                        cost = self._quest_costs.get(q_str, 0)
-                        if q_str in self._replicard_quests:
-                            self._farm_today["aap"] += cost
-                        else:
-                            self._farm_today["ap"] += cost
-                        dirty = True
+                        if len(self._self_hosted_raids) > 500:
+                            self._self_hosted_raids.clear()
+                            self._self_hosted_raids.add(rid_s)
+                        if rid_num not in self._farm_today["raidIds"]:
+                            self._farm_today["raidIds"].append(rid_num)
+                            if len(self._farm_today["raidIds"]) > MAX_DEDUP_IDS:
+                                self._farm_today["raidIds"].pop(0)
+                            cost = self._quest_costs.get(q_str, 0)
+                            if q_str in self._replicard_quests:
+                                self._farm_today["aap"] += cost
+                            else:
+                                self._farm_today["ap"] += cost
+                            dirty = True
 
             # 4. 参战多人本预登记 BP (/quest/raid_deck_data_create)
             #    注意：此处仅登记 raid_id -> select_bp，不直接入账，防止堵车/满员/已结束等未进战失败被误计 BP；
@@ -712,7 +744,10 @@ class FarmStatsModule:
                 rid_raw = res.get("raid_id")
                 qid_raw = res.get("quest_id")
                 rid_str = str(rid_raw or "").strip()
-                if rid_str and qid_raw is not None and rid_str not in self._counted_start_set:
+                if rid_str and self._is_trial_raid_unlocked(rid_str, payload=res):
+                    self._pending_raid_bp.pop(rid_str, None)
+                    self.log.debug("Farm", f"跳过试炼模式战斗统计 (raid={rid_str} quest={qid_raw})")
+                elif rid_str and qid_raw is not None and rid_str not in self._counted_start_set:
                     self._record_counted_start_id(rid_str)
                     if rid_str.isdigit():
                         rid_num = int(rid_str)
@@ -756,7 +791,9 @@ class FarmStatsModule:
                             if m
                             else str(res.get("raid_id") or rd.get("raid_id") or "").strip()
                         )
-                        if rid_str and rid_str in self._settled_set:
+                        if rid_str and self._is_trial_raid_unlocked(rid_str):
+                            self.log.debug("Farm", f"跳过试炼模式结算入账 raid_id={rid_str}")
+                        elif rid_str and rid_str in self._settled_set:
                             self.log.debug("Farm", f"跳过已入账结算 raid_id={rid_str}（防止重复计数）")
                         else:
                             if rid_str:
