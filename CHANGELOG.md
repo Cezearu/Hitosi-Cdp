@@ -2,6 +2,29 @@
 
 本项目采用 [Semantic Versioning](https://semver.org/lang/zh-CN/)（`vMAJOR.MINOR.PATCH`）。
 
+## [1.3.1] - 2026-12-27
+
+### Added
+- **主窗口自由缩放与一键紧凑模式**（`ui/hub_window.py`、`core/config.py`、`ui/autohost_panel.py`、`ui/farm_panel.py`、`ui/special_drops_panel.py`、`ui/battle_record_panel.py`）：
+  - 主窗口最小尺寸放宽至 `480×460`，顶栏新增一键「紧凑 / 展开」切换（默认紧凑宽 `580dp`，贴近 Chrome 游戏窗宽度并持久化常规宽窗尺寸）；
+  - 窗口缩窄至 `680dp` 以下时左侧导航自动收起为 `54dp` 图标轨（悬停气泡展示页签名称，底部按钮竖排保活）；全应用各 Tab 与列表行完成防裁剪响应式重排（紧凑态 KPI 2×2、特殊掉落单列、自动自发两行卡片与工具栏自动折行）。
+- **肝度统计 AP / AAP 追加小红换算展示**（`ui/farm_panel.py`）：新增 `format_ap_with_elixirs()`，在 `AP 消耗` 与 `AAP 消耗` 数值后追加按 75 AP/瓶向上取整的 `（XX瓶小红）`（如 `23,765（317瓶小红）`）。
+- **全局多屏弹窗居中定位工具**（`ui/theme.py`）：新增零依赖 `place_window_near_parent()`，通过 Win32 `MonitorFromWindow` / `GetMonitorInfoW` 将弹窗居中定位在主窗口附近并钳制于对应显示器工作区。
+
+### Changed
+- **全程序副本/Boss 图片统一优先使用 Quest 图**（`core/image_cache.py`、`ui/hub_window.py`、`ui/farm_panel.py`、`ui/autohost_panel.py`、`ui/raid_catalog_panel.py`、`ui/raid_picker.py`）：
+  - `ImageCache.get_quest_png()` 新增 `on_fail` 回退回调；
+  - 全面统一周回「进场 Boss 识别刷新」、河道加入、肝度统计击杀格、自动自发、副本库与副本选择器：一律优先展示 `quest_thumb` 副本图，仅在无 quest banner 或拉取失败时自动回退 Boss 头像。
+- **自动自发清单极简化与副本名称直跳**（`modules/autohost.py`、`ui/autohost_panel.py`）：
+  - 移除清单行多余的小字注释（`#questId` / 放野描述 / 选召 URL），仅保留高价值的 `F9` / `F10` 标签与进度状态；
+  - 移除「单发」按钮，新增 `AutoHostModule.jump_to_host_url()` 并将直跳链接直接做到副本名称上（悬停高亮下划线，点击名称即直跳对应选召页）；
+  - 「查Wiki」「试跳验证」与低存在感的「已验证」文案共用同一槽位，验证完成后自动隐藏「查Wiki」按钮。
+- **界面文案去冗余优化**（全 UI 面板）：遵循「避免不必要的二级标签与说明文字，让布局本身说明意图」原则，精简超级按键、自动自发、肝度统计、河道加入、自动收菜、副本库与高难录像的冗余副标题与大段提示文案。
+
+### Fixed
+- **修复各类编辑弹窗固定出现在屏幕左上角的问题**（`ui/raid_catalog_panel.py`、`ui/raid_picker.py`、`ui/autohost_panel.py`、`ui/special_drops_panel.py`、`ui/farm_panel.py`、`ui/hub_window.py`）：统一为分区备注、副本编辑、合集/期次/归档弹窗、副本选择器、自发配置弹窗、重绑确认窗及全部 `messagebox`/`filedialog` 绑定主窗口居中定位并避免首帧闪现左上角。
+- **修复窄窗缩放时右侧操作按钮消失的问题**（`ui/autohost_panel.py`、`ui/hub_window.py`、`ui/raid_catalog_panel.py`）：调整 Tkinter `pack` 顺序优先保留 `side="right"` 操作区，确保窗口缩窄时开关、配置与删除按钮绝不截断消失。
+
 ## [1.3.0] - 2026-12-26
 
 ### Added

@@ -37,6 +37,7 @@ from ui.theme import (
     _rounded_rect_points,
     apply_dark_titlebar,
     make_card,
+    place_window_near_parent,
     style_entry,
 )
 
@@ -232,9 +233,9 @@ class GroupNoteDialog(tk.Toplevel):
         self._scale = max(1.0, scale)
         self._on_saved = on_saved
 
+        self.withdraw()
         self.title(f"编辑分区备注 #{group.group_id}")
         self.configure(bg=COLORS["bg"])
-        self.geometry(f"{self._s(420)}x{self._s(190)}")
         self.resizable(False, False)
         self.transient(parent.winfo_toplevel())
         apply_dark_titlebar(self)
@@ -246,22 +247,10 @@ class GroupNoteDialog(tk.Toplevel):
         card = make_card(outer, padx=self._s(12), pady=self._s(10))
         card.pack(fill="both", expand=True, pady=(0, self._s(10)))
 
-        tk.Label(
-            card,
-            text=f"分区 #{group.group_id}（备注按分区 ID 绑定，游戏新增分区顺移不会串位）",
-            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w",
-        ).pack(fill="x", pady=(0, self._s(8)))
-
         ent = tk.Entry(card, textvariable=self._var, font=(FONT_UI, 9))
         style_entry(ent)
         ent.pack(fill="x", ipady=self._s(4))
         ent.bind("<Return>", lambda _e: self._save())
-
-        tk.Label(
-            card,
-            text="例如：六龙 / 机神 / 大巴·超巴·阿卡夏 / 6人禁祸 HARD（留空则显示占位）",
-            bg=COLORS["card"], fg=COLORS["muted_dim"], font=(FONT_UI, 7), anchor="w",
-        ).pack(fill="x", pady=(self._s(4), 0))
 
         bot = tk.Frame(outer, bg=COLORS["bg"])
         bot.pack(fill="x")
@@ -274,6 +263,8 @@ class GroupNoteDialog(tk.Toplevel):
             font=(FONT_UI, 8, "bold"), padx=self._s(12), pady=self._s(4), radius=self._s(6),
         ).pack(side="right")
 
+        place_window_near_parent(self, parent, width=self._s(380), height=self._s(132))
+        self.deiconify()
         self.grab_set()
         ent.focus_set()
 
@@ -306,10 +297,10 @@ class RaidEditDialog(tk.Toplevel):
         self._scale = max(1.0, scale)
         self._on_saved = on_saved
 
+        self.withdraw()
         self.title(f"编辑副本 #{entry.quest_id}")
         self.configure(bg=COLORS["bg"])
-        self.geometry(f"{self._s(520)}x{self._s(450)}")
-        self.minsize(self._s(450), self._s(400))
+        self.minsize(self._s(440), self._s(340))
         self.transient(parent.winfo_toplevel())
         apply_dark_titlebar(self)
 
@@ -321,6 +312,8 @@ class RaidEditDialog(tk.Toplevel):
         self._hidden_var = tk.BooleanVar(value=entry.hidden)
 
         self._build_ui()
+        place_window_near_parent(self, parent, width=self._s(500), height=self._s(420))
+        self.deiconify()
         self.grab_set()
 
     def _s(self, px: int) -> int:
@@ -418,10 +411,10 @@ class CollectionEditDialog(tk.Toplevel):
         self._on_changed = on_changed
 
         is_edit = collection is not None
+        self.withdraw()
         self.title(f"编辑「{collection.name}」" if collection else "新建活动 / 自建合集")
         self.configure(bg=COLORS["bg"])
-        self.geometry(f"{self._s(500)}x{self._s(420 if is_edit else 360)}")
-        self.minsize(self._s(440), self._s(340))
+        self.minsize(self._s(440), self._s(320))
         self.transient(parent.winfo_toplevel())
         apply_dark_titlebar(self)
 
@@ -433,6 +426,8 @@ class CollectionEditDialog(tk.Toplevel):
         self._merge_map: dict[str, str] = {}
 
         self._build_ui()
+        place_window_near_parent(self, parent, width=self._s(500), height=self._s(420 if is_edit else 360))
+        self.deiconify()
         self.grab_set()
 
     def _s(self, px: int) -> int:
@@ -613,9 +608,9 @@ class EditionCreateDialog(tk.Toplevel):
         self._scale = max(1.0, scale)
         self._on_saved = on_saved
 
+        self.withdraw()
         self.title(f"新建期次 · {collection.name}")
         self.configure(bg=COLORS["bg"])
-        self.geometry(f"{self._s(450)}x{self._s(290)}")
         self.resizable(False, False)
         self.transient(parent.winfo_toplevel())
         apply_dark_titlebar(self)
@@ -658,6 +653,8 @@ class EditionCreateDialog(tk.Toplevel):
             bot, text="创建期次", command=self._save, variant="primary",
             font=(FONT_UI, 8, "bold"), padx=self._s(12), pady=self._s(4), radius=self._s(6),
         ).pack(side="right")
+        place_window_near_parent(self, parent, width=self._s(450), height=self._s(270))
+        self.deiconify()
         self.grab_set()
 
     def _s(self, px: int) -> int:
@@ -703,9 +700,9 @@ class ArchiveQuestDialog(tk.Toplevel):
         self._on_saved = on_saved
         self._preset_qid = quest_id.strip()
 
+        self.withdraw()
         self.title(f"归档副本 #{quest_id}" if quest_id else "向合集 / 活动添加副本")
         self.configure(bg=COLORS["bg"])
-        self.geometry(f"{self._s(460)}x{self._s(280)}")
         self.resizable(False, False)
         self.transient(parent.winfo_toplevel())
         apply_dark_titlebar(self)
@@ -788,6 +785,8 @@ class ArchiveQuestDialog(tk.Toplevel):
             bot, text="确认归档", command=self._save, variant="primary",
             font=(FONT_UI, 8, "bold"), padx=self._s(12), pady=self._s(4), radius=self._s(6),
         ).pack(side="right")
+        place_window_near_parent(self, parent, width=self._s(460), height=self._s(265))
+        self.deiconify()
         self.grab_set()
 
     def _s(self, px: int) -> int:
@@ -923,15 +922,11 @@ class RaidCatalogPanel(tk.Frame):
         top_card.pack(fill="x", pady=(0, self._s(8)))
 
         hdr = tk.Frame(top_card, bg=COLORS["card"])
-        hdr.pack(fill="x", pady=(0, self._s(4)))
+        hdr.pack(fill="x", pady=(0, self._s(6)))
         tk.Label(
             hdr, text="副本目录", bg=COLORS["card"], fg=COLORS["fg"],
             font=(FONT_UI, 11, "bold"),
         ).pack(side="left")
-        tk.Label(
-            hdr, text="纯被动捕获", bg=COLORS["accent_soft"], fg=COLORS["accent_text"],
-            font=(FONT_UI, 7, "bold"), padx=self._s(6), pady=1,
-        ).pack(side="left", padx=(self._s(8), 0))
 
         self.stats_lbl = tk.Label(
             hdr, text="", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="e",
@@ -940,12 +935,11 @@ class RaidCatalogPanel(tk.Frame):
 
         self.hint_lbl = tk.Label(
             top_card,
-            text="日常打开游戏多人自发页或进入 #event/* 活动页自动收录；主标题固定日文原名，别名与备注由个人按需维护。",
+            text="",
             bg=COLORS["card"], fg=COLORS["muted_dim"], font=(FONT_UI, 7), anchor="w",
         )
-        self.hint_lbl.pack(fill="x", pady=(0, self._s(6)))
-
-        srow = tk.Frame(top_card, bg=COLORS["card"])
+        self._search_row = tk.Frame(top_card, bg=COLORS["card"])
+        srow = self._search_row
         srow.pack(fill="x")
         VectorIcon(srow, "search", size=self._s(13), fg=COLORS["muted"], bg=COLORS["card"]).pack(
             side="left", padx=(0, self._s(6))
@@ -977,10 +971,6 @@ class RaidCatalogPanel(tk.Frame):
             m_hdr, text="多人自发", bg=COLORS["card"], fg=COLORS["fg"],
             font=(FONT_UI, 10, "bold"),
         ).pack(side="left")
-        tk.Label(
-            m_hdr, text="贴合游戏 #quest/multi/0 排布 · 3 图标宽 · 点击分区向下展开副本",
-            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8),
-        ).pack(side="left", padx=(self._s(8), 0))
 
         self._multi_spine_w = self._s(406)
         tab_holder = tk.Frame(self._multi_card, bg=COLORS["card"])
@@ -1033,14 +1023,9 @@ class RaidCatalogPanel(tk.Frame):
             font=(FONT_UI, 9, "bold"), cursor="hand2",
         )
         self._unclass_title_lbl.pack(side="left")
-        u_sub = tk.Label(
-            u_hdr, text="复刻 / Extra / Free Quest / 木人（可归档或隐藏）",
-            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), cursor="hand2",
-        )
-        u_sub.pack(side="left", padx=(self._s(8), 0))
         self._unclass_hid_box = tk.Frame(u_hdr, bg=COLORS["card"])
         self._unclass_hid_box.pack(side="right")
-        for w in (u_hdr, self._unclass_arrow, self._unclass_title_lbl, u_sub):
+        for w in (u_hdr, self._unclass_arrow, self._unclass_title_lbl):
             w.bind("<Button-1>", self._toggle_unclassified_open)
 
         self._unclass_body = tk.Frame(self._unclass_card, bg=COLORS["card"])
@@ -1115,13 +1100,21 @@ class RaidCatalogPanel(tk.Frame):
     def _is_in_autohost(self, entry: RaidEntry) -> bool:
         return entry.quest_id in self._autohost_qid_set()
 
+    def _show_hint(self, text: str, fg: str) -> None:
+        self.hint_lbl.configure(text=text, fg=fg)
+        if text and not self.hint_lbl.winfo_ismapped():
+            try:
+                self.hint_lbl.pack(fill="x", pady=(0, self._s(5)), before=self._search_row)
+            except tk.TclError:
+                self.hint_lbl.pack(fill="x", pady=(0, self._s(5)))
+
     def _toggle_autohost_item(self, entry: RaidEntry) -> None:
         items = list(self.config.get("autohost_items", []) or [])
         exists = any(str(x.get("questId") or "") == entry.quest_id for x in items if isinstance(x, dict))
         if exists:
             items = [x for x in items if not (isinstance(x, dict) and str(x.get("questId") or "") == entry.quest_id)]
             self.config.set("autohost_items", items)
-            self.hint_lbl.configure(text=f"已从自动自发清单移出：{entry.display_title} (#{entry.quest_id})", fg=COLORS["muted"])
+            self._show_hint(f"已从自动自发清单移出：{entry.display_title} (#{entry.quest_id})", COLORS["muted"])
             now_in = False
         else:
             items.append({
@@ -1136,7 +1129,7 @@ class RaidCatalogPanel(tk.Frame):
                 "hostUrl": "",
             })
             self.config.set("autohost_items", items)
-            self.hint_lbl.configure(text=f"已加入自动自发清单：{entry.display_title} (#{entry.quest_id})", fg=COLORS["green_fg"])
+            self._show_hint(f"已加入自动自发清单：{entry.display_title} (#{entry.quest_id})", COLORS["green_fg"])
             now_in = True
         self._sync_autohost_card_inplace(entry.quest_id, now_in)
         boss_list, aj_list = self._build_membership_sets()
@@ -1244,7 +1237,20 @@ class RaidCatalogPanel(tk.Frame):
             pass
 
     def _bind_entry_photo(self, entry: RaidEntry, target_lbl: tk.Label) -> tuple[int, int]:
-        """严格优先使用游戏副本图 quest_thumb（1.43:1），仅在无副本图时回退 boss_img_id；异步原地回填。"""
+        """严格优先使用游戏副本图 quest_thumb（1.43:1），仅在无副本图或拉取失败时回退 boss_img_id；异步原地回填。"""
+        def _load_boss_fallback() -> None:
+            if not entry.boss_img_id or self._destroyed:
+                return
+            sz = self._s(37)
+            bk = f"b:{entry.quest_id}"
+            bp = self.image_cache.get_boss_png(
+                entry.boss_img_id,
+                size=(sz, sz),
+                on_ready=lambda path, lbl=target_lbl, pk=bk: self._apply_async_photo(lbl, pk, path),
+            )
+            if bp is not None:
+                self._apply_async_photo(target_lbl, bk, bp)
+
         if entry.quest_thumb:
             w, h = self._s(52), self._s(37)
             k = f"q:{entry.quest_id}"
@@ -1252,6 +1258,7 @@ class RaidCatalogPanel(tk.Frame):
                 entry.quest_thumb,
                 size=(w, h),
                 on_ready=lambda path, lbl=target_lbl, pk=k: self._apply_async_photo(lbl, pk, path),
+                on_fail=_load_boss_fallback if entry.boss_img_id else None,
             )
             photo = self._load_photo_from_path(k, p)
             if photo is not None:
@@ -2269,6 +2276,40 @@ class RaidCatalogPanel(tk.Frame):
         ico_lbl.place(relx=0.5, rely=0.5, anchor="center")
         self._bind_entry_photo(e, ico_lbl)
 
+        # 右侧动作区先 pack，保证窄窗缩放时按钮不被左侧文字挤出视野
+        in_ah = self._is_in_autohost(e)
+        acts = tk.Frame(row, bg=bg)
+        acts.pack(side="right", padx=(self._s(6), 0))
+        ah_btn: ModernButton | None = None
+        if not e.hidden:
+            ah_btn = self._mk_btn(
+                acts,
+                "移出自发" if in_ah else "+自发",
+                "danger_soft" if in_ah else "primary",
+                lambda entry=e: self._toggle_autohost_item(entry),
+                padx=7, pady=2,
+            )
+            ah_btn.pack(side="left", padx=(0, self._s(3)))
+        if allow_archive and not e.hidden:
+            self._mk_btn(
+                acts, "归档", "teal",
+                lambda qid=e.quest_id: self._open_archive_dialog(quest_id=qid),
+                padx=7, pady=2,
+            ).pack(side="left", padx=(0, self._s(3)))
+        self._mk_btn(
+            acts, "编辑", "ghost",
+            lambda entry=e: self._open_edit_dialog(entry),
+            padx=7, pady=2,
+        ).pack(side="left", padx=(0, self._s(3) if allow_hide else 0))
+        if allow_hide:
+            self._mk_btn(
+                acts,
+                "恢复" if e.hidden else "隐藏",
+                "teal" if e.hidden else "danger_soft",
+                lambda qid=e.quest_id, cur=e.hidden: self._toggle_quest_hidden(qid, not cur),
+                padx=7, pady=2,
+            ).pack(side="left")
+
         body = tk.Frame(row, bg=bg)
         body.pack(side="left", fill="x", expand=True)
 
@@ -2311,7 +2352,6 @@ class RaidCatalogPanel(tk.Frame):
                 font=(FONT_UI, 7, "bold"), padx=self._s(4), pady=0,
             ).pack(side="left", padx=(self._s(4), 0))
 
-        in_ah = self._is_in_autohost(e)
         ah_badge = tk.Label(
             row1, text="自发", bg=COLORS["accent_soft"], fg=COLORS["accent_text"],
             font=(FONT_UI, 7, "bold"), padx=self._s(4), pady=0,
@@ -2352,39 +2392,6 @@ class RaidCatalogPanel(tk.Frame):
                 bg=bg, fg=COLORS["accent_text"], font=(FONT_UI, 7), anchor="w",
             ).pack(fill="x", pady=(1, 0))
 
-        # 右侧动作区
-        acts = tk.Frame(row, bg=bg)
-        acts.pack(side="right", padx=(self._s(6), 0))
-        ah_btn: ModernButton | None = None
-        if not e.hidden:
-            ah_btn = self._mk_btn(
-                acts,
-                "移出自发" if in_ah else "+自发",
-                "danger_soft" if in_ah else "primary",
-                lambda entry=e: self._toggle_autohost_item(entry),
-                padx=7, pady=2,
-            )
-            ah_btn.pack(side="left", padx=(0, self._s(3)))
-        if allow_archive and not e.hidden:
-            self._mk_btn(
-                acts, "归档", "teal",
-                lambda qid=e.quest_id: self._open_archive_dialog(quest_id=qid),
-                padx=7, pady=2,
-            ).pack(side="left", padx=(0, self._s(3)))
-        self._mk_btn(
-            acts, "编辑", "ghost",
-            lambda entry=e: self._open_edit_dialog(entry),
-            padx=7, pady=2,
-        ).pack(side="left", padx=(0, self._s(3) if allow_hide else 0))
-        if allow_hide:
-            self._mk_btn(
-                acts,
-                "恢复" if e.hidden else "隐藏",
-                "teal" if e.hidden else "danger_soft",
-                lambda qid=e.quest_id, cur=e.hidden: self._toggle_quest_hidden(qid, not cur),
-                padx=7, pady=2,
-            ).pack(side="left")
-
         if bucket in self._entry_card_refs:
             self._entry_card_refs[bucket][e.quest_id] = {
                 "ah_btn": ah_btn,
@@ -2396,9 +2403,9 @@ class RaidCatalogPanel(tk.Frame):
 
     def _toggle_quest_hidden(self, quest_id: str, hidden: bool) -> None:
         self.raid_db.set_quest_hidden(quest_id, hidden)
-        self.hint_lbl.configure(
-            text=f"已{'隐藏' if hidden else '恢复'}副本 #{quest_id}" + ("（可点「已隐藏」随时恢复）" if hidden else ""),
-            fg=COLORS["accent_text"],
+        self._show_hint(
+            f"已{'隐藏' if hidden else '恢复'}副本 #{quest_id}" + ("（可点「已隐藏」随时恢复）" if hidden else ""),
+            COLORS["accent_text"],
         )
         self.refresh(force=False)
 
@@ -2438,7 +2445,7 @@ class RaidCatalogPanel(tk.Frame):
         boss_list, aj_list = self._build_membership_sets()
         self._last_multi_sig = self._multi_section_sig(boss_list, aj_list, self._autohost_qid_set())
         self._sync_local_sig_and_stats()
-        self.hint_lbl.configure(text=f"已保存分区 #{g.group_id} 备注", fg=COLORS["green_fg"])
+        self._show_hint(f"已保存分区 #{g.group_id} 备注", COLORS["green_fg"])
 
     def _open_edit_dialog(self, entry: RaidEntry) -> None:
         RaidEditDialog(
@@ -2489,5 +2496,5 @@ class RaidCatalogPanel(tk.Frame):
             self._coll_level = 1
             self._selected_coll_id = None
             self._selected_edition_id = None
-        self.hint_lbl.configure(text=msg, fg=COLORS["green_fg"])
+        self._show_hint(msg, COLORS["green_fg"])
         self.refresh(force=False)

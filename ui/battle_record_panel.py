@@ -71,9 +71,30 @@ class BattleRecordPanel(tk.Frame):
         self._selected_dir: str = ""
         self._notes_dirty: bool = False
         self._row_frames: list[tuple[str, tk.Frame, tk.Label, tk.Label]] = []
+        self._compact_mode: bool = False
 
         self._build_ui()
         self.refresh(force=True)
+
+    def set_compact(self, compact: bool, content_w: int = 0) -> None:
+        self._compact_mode = bool(compact)
+        wrap = max(self._s(260), (content_w - self._s(64)) if content_w > 0 else self._s(440 if compact else 620))
+        try:
+            self.live_info_lbl.configure(wraplength=wrap)
+            self.deck_info_lbl.configure(wraplength=wrap)
+            self.selected_meta_lbl.configure(wraplength=wrap)
+            if self._compact_mode:
+                self._opt2_ws_wrap.pack_forget()
+                self._opt2_ws_wrap.pack(in_=self._opt2_row2, side="left", padx=(0, self._s(10)))
+                if not self._opt2_row2.winfo_ismapped():
+                    self._opt2_row2.pack(fill="x", pady=(0, self._s(8)), after=self._opt2_row1)
+            else:
+                self._opt2_ws_wrap.pack_forget()
+                self._opt2_ws_wrap.pack(in_=self._opt2_row1, side="left", padx=(0, self._s(12)))
+                if self._opt2_row2.winfo_ismapped():
+                    self._opt2_row2.pack_forget()
+        except tk.TclError:
+            pass
 
     def _s(self, v: int) -> int:
         return max(1, int(round(v * self._scale)))
@@ -142,19 +163,22 @@ class BattleRecordPanel(tk.Frame):
         )
 
         opt2 = tk.Frame(b1, bg=COLORS["card"])
-        opt2.pack(fill="x", pady=(0, self._s(8)))
+        opt2.pack(fill="x", pady=(0, self._s(6)))
+        self._opt2_row1 = opt2
+        self._opt2_row2 = tk.Frame(b1, bg=COLORS["card"])
         tk.Label(opt2, text="收包策略：", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(
             side="left", padx=(0, self._s(6))
         )
         self.reload_atk_toggle = self._make_labeled_toggle(
-            opt2, "A出去拿完数据自动 F5", "br_auto_reload_after_attack", True
+            opt2, "A出去自动 F5", "br_auto_reload_after_attack", True
         )
         self.reload_sk_toggle = self._make_labeled_toggle(
-            opt2, "技能/召唤后也自动 F5", "br_auto_reload_after_skill", False
+            opt2, "技能/召唤后 F5", "br_auto_reload_after_skill", False
         )
         self.ws_toggle = self._make_labeled_toggle(
-            opt2, "录发码后 WS 推送", "br_capture_ws", True
+            b1, "录 WS 推送", "br_capture_ws", True, pack_in=opt2
         )
+        self._opt2_ws_wrap = self.ws_toggle.master
 
         # 实时录制信息条
         live_box = tk.Frame(
@@ -209,17 +233,6 @@ class BattleRecordPanel(tk.Frame):
             command=lambda: self.refresh(force=True),
             variant="ghost",
         ).pack(side="left")
-
-        tk.Label(
-            b1,
-            text="提示：进本前顺手打开一次编成页/角色详情页，即可自动缓存完整武器盘、召唤与角色技能说明；战内也会自动抓齐出战技能描述。",
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
-            font=(FONT_UI, 8),
-            anchor="w",
-            justify="left",
-            wraplength=self._s(640),
-        ).pack(fill="x", pady=(self._s(6), 0))
 
         # ---- 卡片 2：已录制战报清单与轴原理补充 ----
         b2 = make_card(body, padx=self._s(12), pady=self._s(10))
@@ -340,9 +353,14 @@ class BattleRecordPanel(tk.Frame):
         label: str,
         cfg_key: str,
         default: bool,
+        *,
+        pack_in: tk.Misc | None = None,
     ) -> ToggleButton:
         wrap = tk.Frame(parent, bg=COLORS["card"])
-        wrap.pack(side="left", padx=(0, self._s(12)))
+        if pack_in is not None:
+            wrap.pack(in_=pack_in, side="left", padx=(0, self._s(12)))
+        else:
+            wrap.pack(side="left", padx=(0, self._s(12)))
         sw = ToggleButton(
             wrap,
             value=bool(self.config.get(cfg_key, default)),

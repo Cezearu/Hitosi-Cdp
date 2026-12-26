@@ -830,6 +830,31 @@ class AutoHostModule:
             self.log.warn("AutoHost", f"Wiki 查询 #{qid} 失败：{res.get('message', '')}")
         return res
 
+    def jump_to_host_url(self, quest_id: str) -> tuple[bool, str]:
+        """点击自发副本名称直接跳转至选召页（未验证候选链接同步走试跳验证流程）。"""
+        qid = str(quest_id or "").strip()
+        host_hash, verified, _src = self.get_effective_host_info(qid)
+        if not host_hash:
+            return False, "该副本尚未配置自发链接，请先点「查Wiki」或在游戏中打开一次选召页"
+        if not verified:
+            return self.start_verify_host_url(qid)
+        if self.captcha.is_active:
+            return False, "当前处于画像認証冻结状态"
+        if not self.session.connected:
+            return False, "未连接到 Chrome 主战标签页"
+
+        entry = self.raid_db.get(qid)
+        item = self.get_item(qid)
+        title = (
+            (entry.chapter_name or entry.primary_boss_name) if entry else ""
+        ) or (str(item.get("name") or "") if item else "") or f"#{qid}"
+        target_url = f"{self.session.origin}/{host_hash}"
+        self.log.info("AutoHost", f"直跳自发选召页 [{title}] → {target_url}")
+        ok = self.navigator.jump_now(target_url, reason=f"AutoHost:直跳:{qid}")
+        if not ok:
+            return False, f"跳转失败，请检查 Chrome 连接"
+        return True, f"已跳转：{title}"
+
     def start_verify_host_url(self, quest_id: str) -> tuple[bool, str]:
         """跳转游戏主标签页至候选自发链接，等待无报错选召页加载后自动转正为已验证。"""
         qid = str(quest_id or "").strip()

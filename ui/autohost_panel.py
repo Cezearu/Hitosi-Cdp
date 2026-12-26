@@ -24,6 +24,7 @@ from ui.theme import (
     ToggleButton,
     apply_dark_titlebar,
     make_card,
+    place_window_near_parent,
     style_entry,
 )
 
@@ -51,21 +52,17 @@ class AutoHostItemDialog(tk.Toplevel):
         self._scale = scale
         self._on_saved = on_saved
 
+        self.withdraw()
         self.title(f"配置自动自发 · {self.item.get('name') or self.qid}")
         self.configure(bg=COLORS["bg"])
         self.resizable(False, False)
         self.transient(master.winfo_toplevel())
-        self.grab_set()
         apply_dark_titlebar(self)
 
         self._build_ui()
-        self.update_idletasks()
-        try:
-            px = master.winfo_toplevel().winfo_rootx() + 90
-            py = master.winfo_toplevel().winfo_rooty() + 70
-            self.geometry(f"+{px}+{py}")
-        except tk.TclError:
-            pass
+        place_window_near_parent(self, master)
+        self.deiconify()
+        self.grab_set()
 
     def _s(self, v: int) -> int:
         return max(1, int(round(v * self._scale)))
@@ -342,21 +339,17 @@ class AutoHostAddUrlDialog(tk.Toplevel):
         self._scale = scale
         self._on_added = on_added
 
+        self.withdraw()
         self.title("粘贴链接直接添加自发副本")
         self.configure(bg=COLORS["bg"])
         self.resizable(False, False)
         self.transient(master.winfo_toplevel())
-        self.grab_set()
         apply_dark_titlebar(self)
 
         self._build_ui()
-        self.update_idletasks()
-        try:
-            px = master.winfo_toplevel().winfo_rootx() + 90
-            py = master.winfo_toplevel().winfo_rooty() + 70
-            self.geometry(f"+{px}+{py}")
-        except tk.TclError:
-            pass
+        place_window_near_parent(self, master)
+        self.deiconify()
+        self.grab_set()
 
     def _s(self, v: int) -> int:
         return max(1, int(round(v * self._scale)))
@@ -557,11 +550,44 @@ class AutoHostPanel(tk.Frame):
         self._wiki_busy_qids: set[str] = set()
         self._feedback_text: str = ""
         self._feedback_ok: bool = True
+        self._compact_mode: bool = False
         self._destroyed = False
 
         self._build_ui()
         self.bind("<Destroy>", self._on_destroy)
         self.refresh(force=True)
+
+    def set_compact(self, compact: bool, content_w: int = 0) -> None:
+        compact_b = bool(compact)
+        changed = compact_b != self._compact_mode
+        self._compact_mode = compact_b
+        wrap = max(self._s(260), (content_w - self._s(64)) if content_w > 0 else self._s(440 if compact_b else 640))
+        try:
+            self.summary_lbl.configure(wraplength=wrap)
+            self.feedback_lbl.configure(wraplength=wrap)
+            self.jam_live_lbl.configure(wraplength=wrap)
+        except tk.TclError:
+            pass
+        if not changed:
+            return
+        try:
+            if self._compact_mode:
+                self._add_by_url_btn.pack_forget()
+                self._reset_today_btn.pack_forget()
+                self._add_by_url_btn.pack(in_=self._btn_row2, side="left", padx=(0, self._s(6)))
+                self._reset_today_btn.pack(in_=self._btn_row2, side="left")
+                if not self._btn_row2.winfo_ismapped():
+                    self._btn_row2.pack(fill="x", pady=(self._s(6), self._s(8)), after=self._btn_row1)
+            else:
+                self._add_by_url_btn.pack_forget()
+                self._reset_today_btn.pack_forget()
+                self._add_by_url_btn.pack(in_=self._btn_row1, side="left", padx=(0, self._s(6)))
+                self._reset_today_btn.pack(in_=self._btn_row1, side="left")
+                if self._btn_row2.winfo_ismapped():
+                    self._btn_row2.pack_forget()
+        except tk.TclError:
+            pass
+        self._render_list(self.autohost.active_quest_id if self.autohost.is_active else "")
 
     def _on_destroy(self, event=None) -> None:
         if event is None or event.widget == self:
@@ -588,7 +614,7 @@ class AutoHostPanel(tk.Frame):
         top_row = tk.Frame(ctrl_card, bg=COLORS["card"])
         top_row.pack(fill="x", pady=(0, self._s(6)))
         tk.Label(
-            top_row, text="自动自发（每日自发队列）",
+            top_row, text="自动自发",
             bg=COLORS["card"], fg=COLORS["fg"], font=(FONT_UI, 10, "bold"),
         ).pack(side="left")
         self.status_badge = tk.Label(
@@ -599,12 +625,14 @@ class AutoHostPanel(tk.Frame):
 
         self.summary_lbl = tk.Label(
             ctrl_card, text="今日进度：--",
-            bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 9), anchor="w",
+            bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 9), anchor="w", justify="left",
         )
         self.summary_lbl.pack(fill="x", pady=(0, self._s(8)))
 
         btn_row = tk.Frame(ctrl_card, bg=COLORS["card"])
         btn_row.pack(fill="x", pady=(0, self._s(8)))
+        self._btn_row1 = btn_row
+        self._btn_row2 = tk.Frame(ctrl_card, bg=COLORS["card"])
         self.start_btn = ModernButton(
             btn_row, text="开始执行剩余自发", command=self._on_toggle_run, variant="primary",
             font=(FONT_UI, 9, "bold"), padx=self._s(14), pady=self._s(5), radius=self._s(7),
@@ -616,16 +644,13 @@ class AutoHostPanel(tk.Frame):
         )
         self._add_from_cat_btn = self._mk_btn(btn_row, "从副本库添加", "blue", self._on_pick_from_catalog, padx=11, pady=5)
         self._add_from_cat_btn.pack(side="left", padx=(0, self._s(6)))
-        self._add_by_url_btn = self._mk_btn(btn_row, "粘贴链接添加", "teal", self._on_add_by_url, padx=11, pady=5)
-        self._add_by_url_btn.pack(side="left", padx=(0, self._s(6)))
-        self._mk_btn(btn_row, "重置今日进度", "danger_soft", self._on_reset_today, padx=10, pady=5).pack(side="left")
+        self._add_by_url_btn = self._mk_btn(ctrl_card, "粘贴链接添加", "teal", self._on_add_by_url, padx=11, pady=5)
+        self._add_by_url_btn.pack(in_=btn_row, side="left", padx=(0, self._s(6)))
+        self._reset_today_btn = self._mk_btn(ctrl_card, "重置今日进度", "danger_soft", self._on_reset_today, padx=10, pady=5)
+        self._reset_today_btn.pack(in_=btn_row, side="left")
 
         sw_row = tk.Frame(ctrl_card, bg=COLORS["surface"], padx=self._s(9), pady=self._s(6), highlightthickness=1, highlightbackground=COLORS["border"])
-        sw_row.pack(fill="x", pady=(0, self._s(6)))
-        tk.Label(
-            sw_row, text="自发战斗期间启用「特定技能刷新」（全局进场 Boss 刷新默认照常生效）",
-            bg=COLORS["surface"], fg=COLORS["fg"], font=(FONT_UI, 8, "bold"),
-        ).pack(side="left")
+        sw_row.pack(fill="x")
         self.sr_toggle = ToggleButton(
             sw_row,
             value=bool(self.config.get("autohost_skill_refresh_enabled", False)),
@@ -633,12 +658,15 @@ class AutoHostPanel(tk.Frame):
             width=4,
         )
         self.sr_toggle.pack(side="right")
+        tk.Label(
+            sw_row, text="自发期间启用特定技能刷新",
+            bg=COLORS["surface"], fg=COLORS["fg"], font=(FONT_UI, 8, "bold"), anchor="w",
+        ).pack(side="left", fill="x", expand=True)
 
         self.feedback_lbl = tk.Label(
-            ctrl_card, text="提示：在游戏内点进任意选召页将自动捕获并验证对应副本的自发链接；Wiki 预填链接需先点「试跳验证」才参与队列。",
+            ctrl_card, text="",
             bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w", wraplength=self._s(640), justify="left",
         )
-        self.feedback_lbl.pack(fill="x")
 
         # ---- 2. 河道堵车联动卡片 ----
         jam_card = make_card(inner, padx=self._s(12), pady=self._s(10))
@@ -647,7 +675,7 @@ class AutoHostPanel(tk.Frame):
         jtop = tk.Frame(jam_card, bg=COLORS["card"])
         jtop.pack(fill="x", pady=(0, self._s(6)))
         tk.Label(
-            jtop, text="河道堵车联动（插播自动自发）",
+            jtop, text="河道堵车联动",
             bg=COLORS["card"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold"),
         ).pack(side="left")
         self.jam_toggle = ToggleButton(
@@ -663,16 +691,16 @@ class AutoHostPanel(tk.Frame):
         self._jam_win_var = tk.StringVar(value=str(self.config.get("ah_jam_window_min", 10)))
         self._jam_th_var = tk.StringVar(value=str(self.config.get("ah_jam_threshold", 3)))
 
-        tk.Label(jrow, text="统计时间窗", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
-        e_win = tk.Entry(jrow, textvariable=self._jam_win_var, width=5, justify="left", font=(FONT_MONO, 9))
+        tk.Label(jrow, text="时间窗", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
+        e_win = tk.Entry(jrow, textvariable=self._jam_win_var, width=4, justify="left", font=(FONT_MONO, 9))
         style_entry(e_win)
         e_win.pack(side="left", padx=(self._s(4), self._s(2)), ipady=self._s(2))
-        tk.Label(jrow, text="分钟内累计", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left", padx=(0, self._s(6)))
+        tk.Label(jrow, text="分内", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left", padx=(0, self._s(6)))
 
-        e_th = tk.Entry(jrow, textvariable=self._jam_th_var, width=5, justify="left", font=(FONT_MONO, 9))
+        e_th = tk.Entry(jrow, textvariable=self._jam_th_var, width=4, justify="left", font=(FONT_MONO, 9))
         style_entry(e_th)
         e_th.pack(side="left", padx=(self._s(2), self._s(2)), ipady=self._s(2))
-        tk.Label(jrow, text="次堵车 → 插播 1 场自发", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
+        tk.Label(jrow, text="次堵车 → 插播自发", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
 
         for ent, k, var in ((e_win, "ah_jam_window_min", self._jam_win_var), (e_th, "ah_jam_threshold", self._jam_th_var)):
             def _commit_p(event=None, key=k, sv=var) -> None:
@@ -686,20 +714,15 @@ class AutoHostPanel(tk.Frame):
 
         self.jam_live_lbl = tk.Label(
             jam_card, text="当前堵车窗口：0/3 次（10 分钟内）",
-            bg=COLORS["card"], fg=COLORS["accent_text"], font=(FONT_MONO, 8), anchor="w",
+            bg=COLORS["card"], fg=COLORS["accent_text"], font=(FONT_MONO, 8), anchor="w", justify="left",
         )
         self.jam_live_lbl.pack(fill="x", pady=(self._s(2), 0))
-        tk.Label(
-            jam_card,
-            text="达标时立即中断堵车等待并暂停 SuperKey 定时倒计时；有限本打完 1 场回河道，无限本原地连打直至精准确认空出 ≥1 个真实参战坑位（免疫收菜间歇旧未领取误判）后自动回河道并恢复倒计时。若插播团灭则先回河道，下次插播回访原房补援。",
-            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w", wraplength=self._s(640), justify="left",
-        ).pack(fill="x", pady=(self._s(2), 0))
 
         # ---- 3. 每日自发清单卡片 ----
         list_card = make_card(inner, padx=self._s(12), pady=self._s(10))
         list_card.pack(fill="x", pady=(0, self._s(8)))
         tk.Label(
-            list_card, text="每日自发清单（按设定次数逐个打完，或开启无限循环；开启无限默认排到最后）",
+            list_card, text="每日自发清单",
             bg=COLORS["card"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold"), anchor="w",
         ).pack(fill="x", pady=(0, self._s(6)))
 
@@ -722,6 +745,11 @@ class AutoHostPanel(tk.Frame):
 
     def _on_abort_paused_to_river(self) -> None:
         ok, msg = self.autohost.abort_paused_to_river()
+        self._set_feedback(msg, ok=ok)
+        self.refresh(force=False)
+
+    def _on_jump_to_quest(self, quest_id: str) -> None:
+        ok, msg = self.autohost.jump_to_host_url(quest_id)
         self._set_feedback(msg, ok=ok)
         self.refresh(force=False)
 
@@ -872,14 +900,27 @@ class AutoHostPanel(tk.Frame):
         entry = self.raid_db.get(quest_id)
         if entry is None:
             return
+
+        def _load_boss_fallback() -> None:
+            if not entry.boss_img_id or self._destroyed:
+                return
+            bp = self.image_cache.get_boss_png(
+                entry.boss_img_id,
+                size=(self._s(34), self._s(34)),
+                on_ready=lambda p, lbl=target_lbl: self._apply_thumb_async(lbl, p),
+            )
+            if bp is not None:
+                self._apply_thumb_async(target_lbl, bp)
+
         path: Path | None = None
         if entry.quest_thumb:
             path = self.image_cache.get_quest_png(
                 entry.quest_thumb,
                 size=(self._s(48), self._s(34)),
                 on_ready=lambda p, lbl=target_lbl: self._apply_thumb_async(lbl, p),
+                on_fail=_load_boss_fallback if entry.boss_img_id else None,
             )
-        if path is None and entry.boss_img_id:
+        elif entry.boss_img_id:
             path = self.image_cache.get_boss_png(
                 entry.boss_img_id,
                 size=(self._s(34), self._s(34)),
@@ -940,20 +981,10 @@ class AutoHostPanel(tk.Frame):
         else:
             p_txt, p_bg, p_fg = f"待执行 · {cnt_txt}", COLORS["surface"], COLORS["fg_sub"]
 
-        mode_txt = "F9 FullAuto" if it.get("skMode", "full") == "full" else "F10 仅Auto"
-        if it.get("autoBackup"):
-            bt = int(it.get("backupTurn", 0) or 0)
-            bh = int(it.get("backupHonor", 0) or 0)
-            parts = []
-            if bt > 0:
-                parts.append(f"T{bt}")
-            if bh > 0:
-                parts.append(f"≥{bh / 10000.0:.0f}万")
-            bk_txt = "自动放野(" + ("或".join(parts) if parts else "进本即放") + ")"
-        else:
-            bk_txt = "不放野"
-        url_txt = host_hash or "进一次游戏选召页自动捕获"
-        meta_txt = f"#{qid}  |  {mode_txt}  |  {bk_txt}  |  {url_txt}"
+        is_full = str(it.get("skMode") or "full") == "full"
+        mode_txt = "F9" if is_full else "F10"
+        mode_bg = COLORS["cyan_soft"] if is_full else COLORS["accent_soft"]
+        mode_fg = COLORS["cyan_fg"] if is_full else COLORS["accent_text"]
 
         return {
             "qid": qid,
@@ -967,13 +998,12 @@ class AutoHostPanel(tk.Frame):
             "verified": bool(verified),
             "src": src,
             "is_unlimited": is_unlimited,
-            "link_txt": link_txt,
-            "link_bg": link_bg,
-            "link_fg": link_fg,
             "p_txt": p_txt,
             "p_bg": p_bg,
             "p_fg": p_fg,
-            "meta_txt": meta_txt,
+            "mode_txt": mode_txt,
+            "mode_bg": mode_bg,
+            "mode_fg": mode_fg,
             "wiki_busy": qid in self._wiki_busy_qids,
             "row_sig": (
                 qid,
@@ -984,9 +1014,6 @@ class AutoHostPanel(tk.Frame):
                 target_cnt,
                 is_unlimited,
                 str(it.get("skMode") or "full"),
-                bool(it.get("autoBackup", False)),
-                int(it.get("backupTurn", 0) or 0),
-                int(it.get("backupHonor", 0) or 0),
                 host_hash,
                 bool(verified),
                 src,
@@ -1099,6 +1126,10 @@ class AutoHostPanel(tk.Frame):
             fb_ok = self.autohost.verify_feedback_ok if self.autohost.verify_feedback else self._feedback_ok
             if fb_txt:
                 self.feedback_lbl.configure(text=fb_txt, fg=COLORS["green_fg"] if fb_ok else COLORS["red_fg"])
+                if not self.feedback_lbl.winfo_ismapped():
+                    self.feedback_lbl.pack(fill="x", pady=(self._s(6), 0))
+            elif self.feedback_lbl.winfo_ismapped():
+                self.feedback_lbl.pack_forget()
 
         need_rebuild = (
             force
@@ -1156,26 +1187,25 @@ class AutoHostPanel(tk.Frame):
                 title_lbl.configure(
                     text=st["title"],
                     fg=COLORS["fg"] if st["enabled"] else COLORS["muted"],
+                    cursor="hand2" if st["host_hash"] else "",
                 )
+            ref["enabled"] = st["enabled"]
+            ref["host_hash"] = st["host_hash"]
 
-            link_badge = ref["link_badge"]
-            if link_badge.winfo_exists():
-                link_badge.configure(text=st["link_txt"], bg=st["link_bg"], fg=st["link_fg"])
+            mode_badge = ref["mode_badge"]
+            if mode_badge.winfo_exists():
+                mode_badge.configure(text=st["mode_txt"], bg=st["mode_bg"], fg=st["mode_fg"])
 
             prog_badge = ref["prog_badge"]
             if prog_badge.winfo_exists():
                 prog_badge.configure(text=st["p_txt"], bg=st["p_bg"], fg=st["p_fg"])
 
-            meta_lbl = ref["meta_lbl"]
-            if meta_lbl.winfo_exists():
-                meta_lbl.configure(text=st["meta_txt"])
-
             tb = ref["toggle_btn"]
             if tb.winfo_exists():
                 tb.set_value(st["enabled"])
 
-            w_btn = ref["wiki_btn"]
-            if w_btn.winfo_exists():
+            w_btn = ref.get("wiki_btn")
+            if w_btn is not None and w_btn.winfo_exists():
                 w_btn.configure(
                     text="查中…" if st["wiki_busy"] else "查Wiki",
                     state="disabled" if st["wiki_busy"] else "normal",
@@ -1194,12 +1224,13 @@ class AutoHostPanel(tk.Frame):
         if not row_states:
             tk.Label(
                 self.list_frame,
-                text="暂无自发副本。点击上方「从副本库添加」，或在「副本库」卡片点击「+自发」即可加入。",
+                text="暂无自发副本",
                 bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9), pady=self._s(14),
             ).pack(fill="x")
             return
 
         total = len(row_states)
+        compact = self._compact_mode
         for idx, st in enumerate(row_states):
             qid = st["qid"]
             bg = st["bg"]
@@ -1210,76 +1241,134 @@ class AutoHostPanel(tk.Frame):
             )
             row.pack(fill="x", pady=2)
 
+            bg_frames: list[tk.Frame] = []
+            bg_labels: list[tk.Label] = []
+            bg_buttons: list[ModernButton] = []
+
+            if compact:
+                top_line = tk.Frame(row, bg=bg)
+                top_line.pack(fill="x")
+                bot_line = tk.Frame(row, bg=bg)
+                bot_line.pack(fill="x", pady=(self._s(5), 0))
+                bg_frames.extend([top_line, bot_line])
+                thumb_host = top_line
+                title_host = top_line
+                badge_host = bot_line
+                acts = tk.Frame(bot_line, bg=bg)
+                acts.pack(side="right", padx=(self._s(4), 0))
+                bg_frames.append(acts)
+            else:
+                thumb_host = row
+                acts = tk.Frame(row, bg=bg)
+                acts.pack(side="right", padx=(self._s(6), 0))
+                bg_frames.append(acts)
+
             # 缩略图（单格原地异步回填，绝不触发整列表重绘）
-            ico = tk.Frame(row, bg=COLORS["surface"], width=self._s(48), height=self._s(34), highlightthickness=1, highlightbackground=COLORS["border_strong"])
+            ico = tk.Frame(
+                thumb_host, bg=COLORS["surface"], width=self._s(48), height=self._s(34),
+                highlightthickness=1, highlightbackground=COLORS["border_strong"],
+            )
             ico.pack(side="left", padx=(0, self._s(8)))
             ico.pack_propagate(False)
             ico_lbl = tk.Label(ico, text=f"#{qid[-3:]}", bg=COLORS["surface"], fg=COLORS["muted"], font=(FONT_MONO, 7))
             ico_lbl.place(relx=0.5, rely=0.5, anchor="center")
             self._bind_thumb_label(qid, ico_lbl)
 
-            body = tk.Frame(row, bg=bg)
-            body.pack(side="left", fill="x", expand=True)
+            if compact:
+                toggle_btn = ToggleButton(
+                    top_line, value=st["enabled"],
+                    on_toggle=lambda v, q=qid: self._on_toggle_item(q, v),
+                    width=4, font=(FONT_UI, 7, "bold"),
+                )
+                toggle_btn.pack(side="right", padx=(self._s(6), 0))
+                body = tk.Frame(top_line, bg=bg)
+                body.pack(side="left", fill="x", expand=True)
+                bg_frames.append(body)
+                r1 = body
+                r2 = tk.Frame(badge_host, bg=bg)
+                r2.pack(side="left", fill="x", expand=True)
+                bg_frames.append(r2)
+            else:
+                body = tk.Frame(row, bg=bg)
+                body.pack(side="left", fill="x", expand=True)
+                r1 = tk.Frame(body, bg=bg)
+                r1.pack(fill="x")
+                r2 = tk.Frame(body, bg=bg)
+                r2.pack(fill="x", pady=(self._s(2), 0))
+                bg_frames.extend([body, r1, r2])
+                toggle_btn = ToggleButton(
+                    acts, value=st["enabled"],
+                    on_toggle=lambda v, q=qid: self._on_toggle_item(q, v),
+                    width=4, font=(FONT_UI, 7, "bold"),
+                )
+                toggle_btn.pack(side="left", padx=(0, self._s(5)))
 
-            # 第一行：标题 + 链接状态 + 今日进度徽章
-            r1 = tk.Frame(body, bg=bg)
-            r1.pack(fill="x")
+            # 副本名本身即为直跳链接（无需额外「单发」按钮）
+            title_font_normal = (FONT_UI, 9, "bold")
+            title_font_hover = (FONT_UI, 9, "bold", "underline")
             title_lbl = tk.Label(
                 r1, text=st["title"], bg=bg,
                 fg=COLORS["fg"] if st["enabled"] else COLORS["muted"],
-                font=(FONT_UI, 9, "bold"), anchor="w",
+                font=title_font_normal, anchor="w",
+                cursor="hand2" if st["host_hash"] else "",
             )
-            title_lbl.pack(side="left")
+            title_lbl.pack(side="left", fill="x", expand=True)
+            bg_labels.append(title_lbl)
 
-            link_badge = tk.Label(
-                r1, text=st["link_txt"], bg=st["link_bg"], fg=st["link_fg"],
-                font=(FONT_UI, 7, "bold"), padx=self._s(5),
+            def _on_title_enter(_e, q=qid, lbl=title_lbl) -> None:
+                ref_cur = self._row_refs.get(q)
+                if ref_cur and ref_cur.get("host_hash"):
+                    lbl.configure(fg=COLORS["accent_text"], font=title_font_hover)
+
+            def _on_title_leave(_e, q=qid, lbl=title_lbl) -> None:
+                ref_cur = self._row_refs.get(q)
+                en = bool(ref_cur.get("enabled", True)) if ref_cur else True
+                lbl.configure(fg=COLORS["fg"] if en else COLORS["muted"], font=title_font_normal)
+
+            title_lbl.bind("<Button-1>", lambda _e, q=qid: self._on_jump_to_quest(q))
+            title_lbl.bind("<Enter>", _on_title_enter)
+            title_lbl.bind("<Leave>", _on_title_leave)
+
+            # 状态信息行：仅保留高价值的 F9 / F10 + 无限 + 今日进度
+            mode_badge = tk.Label(
+                r2, text=st["mode_txt"], bg=st["mode_bg"], fg=st["mode_fg"],
+                font=(FONT_MONO, 7, "bold"), padx=self._s(5),
             )
-            link_badge.pack(side="left", padx=(self._s(6), 0))
+            mode_badge.pack(side="left", padx=(0, self._s(4)))
 
             if st["is_unlimited"]:
-                tk.Label(r1, text="无限", bg=COLORS["cyan_soft"], fg=COLORS["cyan_fg"], font=(FONT_UI, 7, "bold"), padx=self._s(5)).pack(side="left", padx=(self._s(5), 0))
+                tk.Label(
+                    r2, text="∞", bg=COLORS["cyan_soft"], fg=COLORS["cyan_fg"],
+                    font=(FONT_MONO, 7, "bold"), padx=self._s(5),
+                ).pack(side="left", padx=(0, self._s(4)))
 
             prog_badge = tk.Label(
-                r1, text=st["p_txt"], bg=st["p_bg"], fg=st["p_fg"],
+                r2, text=st["p_txt"], bg=st["p_bg"], fg=st["p_fg"],
                 font=(FONT_UI, 7, "bold"), padx=self._s(5),
             )
-            prog_badge.pack(side="left", padx=(self._s(5), 0))
+            prog_badge.pack(side="left")
 
-            # 第二行：模式 / 放野 / URL 摘要
-            meta_lbl = tk.Label(
-                body, text=st["meta_txt"],
-                bg=bg, fg=COLORS["muted"], font=(FONT_MONO, 7), anchor="w",
-            )
-            meta_lbl.pack(fill="x", pady=(1, 0))
-
-            # 右侧操作区
-            acts = tk.Frame(row, bg=bg)
-            acts.pack(side="right", padx=(self._s(6), 0))
-
-            toggle_btn = ToggleButton(
-                acts, value=st["enabled"],
-                on_toggle=lambda v, q=qid: self._on_toggle_item(q, v),
-                width=4, font=(FONT_UI, 7, "bold"),
-            )
-            toggle_btn.pack(side="left", padx=(0, self._s(4)))
-
-            bg_buttons: list[ModernButton] = []
+            # 右侧操作区：查Wiki / 试跳验证 / 已验证 共用同一低视觉权重槽位
+            w_btn: ModernButton | None = None
+            verified_lbl: tk.Label | None = None
             if st["verified"]:
-                b_act = self._mk_btn(acts, "单发", "teal", lambda q=qid: self._on_run_single(q), padx=6, pady=2)
-                b_act.pack(side="left", padx=(0, self._s(3)))
-                bg_buttons.append(b_act)
+                verified_lbl = tk.Label(
+                    acts, text="已验证", bg=bg, fg=COLORS["muted_dim"],
+                    font=(FONT_UI, 7), padx=self._s(4),
+                )
+                verified_lbl.pack(side="left", padx=(0, self._s(3)))
+                bg_labels.append(verified_lbl)
             elif st["host_hash"]:
-                b_act = self._mk_btn(acts, "试跳验证", "primary", lambda q=qid: self._on_verify_url(q), padx=6, pady=2)
-                b_act.pack(side="left", padx=(0, self._s(3)))
-                bg_buttons.append(b_act)
-
-            wiki_lbl = "查中…" if st["wiki_busy"] else "查Wiki"
-            w_btn = self._mk_btn(acts, wiki_lbl, "ghost", lambda q=qid: self._on_lookup_wiki(q), padx=6, pady=2)
-            if st["wiki_busy"]:
-                w_btn.configure(state="disabled")
-            w_btn.pack(side="left", padx=(0, self._s(3)))
-            bg_buttons.append(w_btn)
+                b_ver = self._mk_btn(acts, "试跳验证", "primary", lambda q=qid: self._on_verify_url(q), padx=6, pady=2)
+                b_ver.pack(side="left", padx=(0, self._s(3)))
+                bg_buttons.append(b_ver)
+            else:
+                wiki_lbl = "查中…" if st["wiki_busy"] else "查Wiki"
+                w_btn = self._mk_btn(acts, wiki_lbl, "ghost", lambda q=qid: self._on_lookup_wiki(q), padx=6, pady=2)
+                if st["wiki_busy"]:
+                    w_btn.configure(state="disabled")
+                w_btn.pack(side="left", padx=(0, self._s(3)))
+                bg_buttons.append(w_btn)
 
             b_cfg = self._mk_btn(acts, "配置", "ghost", lambda q=qid: self._on_edit_item_by_qid(q), padx=6, pady=2)
             b_cfg.pack(side="left", padx=(0, self._s(3)))
@@ -1301,16 +1390,18 @@ class AutoHostPanel(tk.Frame):
                 "row": row,
                 "bg": bg,
                 "bd": bd,
-                "bg_frames": (body, r1, acts),
-                "bg_labels": (title_lbl, meta_lbl),
+                "enabled": st["enabled"],
+                "host_hash": st["host_hash"],
+                "bg_frames": tuple(bg_frames),
+                "bg_labels": tuple(bg_labels),
                 "bg_buttons": tuple(bg_buttons),
                 "ico_lbl": ico_lbl,
                 "thumb_key": st["thumb_key"],
                 "title_lbl": title_lbl,
-                "link_badge": link_badge,
+                "mode_badge": mode_badge,
                 "prog_badge": prog_badge,
-                "meta_lbl": meta_lbl,
                 "toggle_btn": toggle_btn,
                 "wiki_btn": w_btn,
+                "verified_lbl": verified_lbl,
                 "row_sig": st["row_sig"],
             }

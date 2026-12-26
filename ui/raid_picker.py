@@ -16,6 +16,7 @@ from ui.theme import (
     VectorIcon,
     apply_dark_titlebar,
     make_card,
+    place_window_near_parent,
     style_entry,
 )
 
@@ -61,11 +62,11 @@ class RaidPickerDialog(tk.Toplevel):
         self._tag_filter = ""
         self._search_var = tk.StringVar(value="")
 
+        self.withdraw()
         self.title(title)
         self.configure(bg=COLORS["bg"])
-        w, h = self._s(760), self._s(600)
-        self.geometry(f"{w}x{h}")
-        self.minsize(self._s(620), self._s(460))
+        w, h = self._s(700), self._s(580)
+        self.minsize(self._s(500), self._s(420))
         self.transient(parent.winfo_toplevel())
         apply_dark_titlebar(self)
 
@@ -74,6 +75,8 @@ class RaidPickerDialog(tk.Toplevel):
         self.result_entries: list[RaidEntry] = []
 
         self._build_ui()
+        place_window_near_parent(self, parent, width=w, height=h)
+        self.deiconify()
         self.bind("<Destroy>", self._on_destroy)
         self.protocol("WM_DELETE_WINDOW", self._cancel)
         self._search_var.trace_add("write", lambda *_: self._on_search_changed())
@@ -124,12 +127,6 @@ class RaidPickerDialog(tk.Toplevel):
         style_entry(self._search_entry)
         self._search_entry.pack(side="left", fill="x", expand=True, ipady=self._s(4), padx=(0, self._s(6)))
         self._mk_btn(srow, "清空", "ghost", lambda: self._search_var.set(""), padx=8, pady=3).pack(side="left")
-
-        tk.Label(
-            top_card,
-            text="支持中文别名/备注/标签/日文副本名/Boss名/全半角/questId 即时搜索",
-            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w",
-        ).pack(fill="x", pady=(0, self._s(6)))
 
         # 难度分区条
         crow = tk.Frame(top_card, bg=COLORS["card"])
@@ -236,11 +233,26 @@ class RaidPickerDialog(tk.Toplevel):
     def _load_entry_photo(self, entry: RaidEntry, px: int) -> tk.PhotoImage | None:
         png_path = None
         if entry.quest_thumb:
+            def _fallback_boss(e: RaidEntry = entry, sz: int = px) -> None:
+                if e.boss_img_id and not self._destroyed:
+                    self.image_cache.get_boss_png(
+                        e.boss_img_id,
+                        size=(sz, sz),
+                        on_ready=lambda _p: self._schedule_render(),
+                    )
             png_path = self.image_cache.get_quest_png(
                 entry.quest_thumb,
                 size=(int(round(px * 1.43)), px),
                 on_ready=lambda _p: self._schedule_render(),
+                on_fail=_fallback_boss,
             )
+            if png_path is None and entry.boss_img_id:
+                cand_boss = self.image_cache._cache_path("boss", entry.boss_img_id, px, px)  # noqa: SLF001
+                if cand_boss.exists() and cand_boss.stat().st_size > 0:
+                    # 仅当 quest_thumb 已确认拉取失败进入冷却时回退已缓存 Boss 图
+                    q_token = f"quest:{entry.quest_thumb}:{int(round(px * 1.43))}x{px}"
+                    if q_token in self.image_cache._failed_at:  # noqa: SLF001
+                        png_path = cand_boss
         elif entry.boss_img_id:
             png_path = self.image_cache.get_boss_png(
                 entry.boss_img_id,

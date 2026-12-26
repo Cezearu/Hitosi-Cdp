@@ -27,6 +27,7 @@ from ui.theme import (
     ScrollableFrame,
     apply_dark_titlebar,
     make_card,
+    place_window_near_parent,
     style_entry,
 )
 
@@ -89,6 +90,8 @@ class SpecialDropsPanel(tk.Frame):
         self._quest_img_labels: dict[str, list[tk.Label]] = {}
         self._card_refs: dict[str, list[Any]] = {}
 
+        self._card_cols: int = _CARD_COLS
+        self._compact_mode: bool = False
         self._bubble = HoverBubble(self.winfo_toplevel())
         self._destroyed = False
 
@@ -149,10 +152,42 @@ class SpecialDropsPanel(tk.Frame):
     # UI 静态骨架构建
     # ==========================================================================
 
+    def set_compact(self, compact: bool, content_w: int = 0) -> None:
+        new_cols = 1 if (compact or (content_w > 0 and content_w < self._s(600))) else _CARD_COLS
+        changed = (bool(compact) != self._compact_mode) or (new_cols != self._card_cols)
+        self._compact_mode = bool(compact)
+        self._card_cols = new_cols
+        if not changed:
+            return
+        try:
+            if self._compact_mode:
+                self._right_grp.pack_forget()
+                self._right_grp.pack(in_=self._top_row2, side="left")
+                if not self._top_row2.winfo_ismapped():
+                    self._top_row2.pack(fill="x", pady=(self._s(6), 0), after=self._top_row1)
+            else:
+                self._right_grp.pack_forget()
+                self._right_grp.pack(in_=self._top_row1, side="right")
+                if self._top_row2.winfo_ismapped():
+                    self._top_row2.pack_forget()
+            for c in range(_CARD_COLS):
+                self._cards_grid.columnconfigure(
+                    c,
+                    weight=1 if c < self._card_cols else 0,
+                    uniform="sp_card_col" if c < self._card_cols else "",
+                )
+            self._render_cards()
+        except tk.TclError:
+            pass
+
     def _build_ui(self) -> None:
         # ---- 顶部工具栏 ----
-        top = tk.Frame(self, bg=COLORS["bg"])
-        top.pack(fill="x", pady=(0, self._s(8)))
+        top_wrap = tk.Frame(self, bg=COLORS["bg"])
+        top_wrap.pack(fill="x", pady=(0, self._s(8)))
+        top = tk.Frame(top_wrap, bg=COLORS["bg"])
+        top.pack(fill="x")
+        self._top_row1 = top
+        self._top_row2 = tk.Frame(top_wrap, bg=COLORS["bg"])
 
         filter_grp = tk.Frame(top, bg=COLORS["bg"])
         filter_grp.pack(side="left")
@@ -198,9 +233,10 @@ class SpecialDropsPanel(tk.Frame):
         )
         self._summary_sand_lbl.pack(side="left", padx=(0, self._s(4)))
 
-        # 右侧操作按钮
-        right_grp = tk.Frame(top, bg=COLORS["bg"])
-        right_grp.pack(side="right")
+        # 右侧操作按钮（以 top_wrap 为共同祖先以支持窄窗折行）
+        right_grp = tk.Frame(top_wrap, bg=COLORS["bg"])
+        right_grp.pack(in_=top, side="right")
+        self._right_grp = right_grp
 
         self._mk_btn(right_grp, "管理副本", "teal", self._open_manage_dialog).pack(side="left", padx=(0, self._s(5)))
         self._mk_btn(right_grp, "补录出货", "primary", self._open_add_record_dialog).pack(side="left", padx=(0, self._s(5)))
@@ -431,11 +467,12 @@ class SpecialDropsPanel(tk.Frame):
             ).pack()
             return
 
+        cols = max(1, int(self._card_cols))
         for idx, card in enumerate(cards):
-            r = idx // _CARD_COLS
-            c = idx % _CARD_COLS
+            r = idx // cols
+            c = idx % cols
             w = self._build_quest_card(self._cards_grid, card)
-            pad_r = (0, self._s(8)) if c == 0 else (0, 0)
+            pad_r = (0, self._s(8)) if (cols > 1 and c == 0) else (0, 0)
             w.grid(row=r, column=c, sticky="nsew", padx=pad_r, pady=(0, self._s(8)))
 
     def _build_quest_card(self, parent: tk.Misc, data: dict[str, Any]) -> tk.Frame:
@@ -857,17 +894,16 @@ class SpecialDropsPanel(tk.Frame):
 
     def _make_dialog(self, title: str, width: int, height: int) -> tk.Toplevel:
         dlg = tk.Toplevel(self.winfo_toplevel())
+        dlg.withdraw()
         dlg.title(title)
         dlg.configure(bg=COLORS["bg"])
         dlg.transient(self.winfo_toplevel())
         dlg.grab_set()
         w, h = self._s(width), self._s(height)
-        top = self.winfo_toplevel()
-        px = top.winfo_rootx() + max(20, (top.winfo_width() - w) // 2)
-        py = top.winfo_rooty() + max(20, (top.winfo_height() - h) // 2)
-        dlg.geometry(f"{w}x{h}+{px}+{py}")
         dlg.minsize(self._s(min(width, 360)), self._s(min(height, 260)))
         apply_dark_titlebar(dlg)
+        place_window_near_parent(dlg, self, width=w, height=h)
+        dlg.deiconify()
         return dlg
 
     def _open_manage_dialog(self) -> None:
@@ -1244,7 +1280,11 @@ class SpecialDropsPanel(tk.Frame):
         self._mk_btn(foot, "确认添加", "primary", _do_add).pack(side="right")
 
     def _on_delete_record(self, record_id: str, summary: str) -> None:
-        if not messagebox.askyesno("确认删除", f"确定删除这条出货日期记录吗？\n{summary}\n（不会改动上方副本累计计数）"):
+        if not messagebox.askyesno(
+            "确认删除",
+            f"确定删除这条出货日期记录吗？\n{summary}\n（不会改动上方副本累计计数）",
+            parent=self.winfo_toplevel(),
+        ):
             return
         if self.module.delete_drop_record(record_id):
             self.refresh(force=True)
@@ -1256,31 +1296,33 @@ class SpecialDropsPanel(tk.Frame):
             defaultextension=".json",
             initialfile=default_name,
             filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
+            parent=self.winfo_toplevel(),
         )
         if not path:
             return
         try:
             payload = self.module.export_backup_json()
             Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            messagebox.showinfo("导出成功", f"已导出特殊掉落统计备份至：\n{path}")
+            messagebox.showinfo("导出成功", f"已导出特殊掉落统计备份至：\n{path}", parent=self.winfo_toplevel())
         except OSError as exc:
-            messagebox.showerror("导出失败", str(exc))
+            messagebox.showerror("导出失败", str(exc), parent=self.winfo_toplevel())
 
     def _on_import(self) -> None:
         path = filedialog.askopenfilename(
             title="导入特殊掉落备份 JSON",
             filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
+            parent=self.winfo_toplevel(),
         )
         if not path:
             return
         try:
             raw = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            messagebox.showerror("读取失败", f"无法解析 JSON 文件：{exc}")
+            messagebox.showerror("读取失败", f"无法解析 JSON 文件：{exc}", parent=self.winfo_toplevel())
             return
         ok, msg = self.module.import_backup_json(raw)
         if ok:
             self.refresh(force=True)
-            messagebox.showinfo("导入完成", msg)
+            messagebox.showinfo("导入完成", msg, parent=self.winfo_toplevel())
         else:
-            messagebox.showwarning("导入失败", msg)
+            messagebox.showwarning("导入失败", msg, parent=self.winfo_toplevel())

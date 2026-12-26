@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import math
 import tkinter as tk
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,12 +36,21 @@ from ui.theme import (
     style_entry,
 )
 
-__all__ = ["FarmPanel"]
+__all__ = ["FarmPanel", "format_ap_with_elixirs"]
 
 _BOSS_ICON_SIZE = (56, 56)
+_QUEST_THUMB_SIZE = (76, 54)
 _ITEM_ICON_SIZE = (66, 66)
-_QUEST_COLS = 7
+_QUEST_COLS = 6
 _REWARD_COLS = 6
+_HALF_ELIXIR_AP = 75
+
+
+def format_ap_with_elixirs(ap_val: int) -> str:
+    """格式化 AP / AAP 数值，追加向上取整的小红瓶数（1 瓶小红 = 75 AP）。"""
+    n = max(0, int(ap_val or 0))
+    pots = math.ceil(n / _HALF_ELIXIR_AP) if n > 0 else 0
+    return f"{n:,}（{pots:,}瓶小红）"
 
 
 class FarmPanel(tk.Frame):
@@ -102,11 +112,14 @@ class FarmPanel(tk.Frame):
         self._quest_order: list[str] = []
         self._quest_cells: dict[str, dict[str, Any]] = {}
         self._quest_empty_lbl: tk.Label | None = None
+        self._quest_cols: int = _QUEST_COLS
 
         self._all_rewards_cache: list[dict[str, Any]] = []
         self._reward_order: list[str] = []
         self._reward_cells: dict[str, dict[str, Any]] = {}
         self._reward_empty_lbl: tk.Label | None = None
+        self._reward_cols: int = _REWARD_COLS
+        self._compact_mode: bool = False
 
         self._bubble = HoverBubble(self.winfo_toplevel())
         self._destroyed = False
@@ -114,6 +127,78 @@ class FarmPanel(tk.Frame):
         self._build_ui()
         self.bind("<Destroy>", self._on_destroy)
         self.refresh(force=True)
+
+    def set_compact(self, compact: bool, content_w: int = 0) -> None:
+        compact_b = bool(compact)
+        avail = max(self._s(340), content_w - self._s(52)) if content_w > 0 else self._s(440 if compact_b else 680)
+        new_q_cols = max(3, min(_QUEST_COLS, avail // self._s(94)))
+        new_r_cols = max(3, min(_REWARD_COLS, avail // self._s(86)))
+        mode_changed = compact_b != self._compact_mode
+        q_changed = new_q_cols != self._quest_cols
+        r_changed = new_r_cols != self._reward_cols
+        self._compact_mode = compact_b
+        self._quest_cols = new_q_cols
+        self._reward_cols = new_r_cols
+        try:
+            if mode_changed:
+                self._layout_kpi_cards()
+                self._layout_top_bar()
+                self._layout_watch_inputs()
+            if q_changed and self._quest_order:
+                for idx, qid in enumerate(self._quest_order):
+                    rec = self._quest_cells.get(qid)
+                    if rec and rec["frame"].winfo_exists():
+                        r, c = divmod(idx, self._quest_cols)
+                        rec["frame"].grid_configure(row=r, column=c)
+            if r_changed and self._reward_order:
+                for idx, rk in enumerate(self._reward_order):
+                    rec = self._reward_cells.get(rk)
+                    if rec and rec["frame"].winfo_exists():
+                        r, c = divmod(idx, self._reward_cols)
+                        rec["frame"].grid_configure(row=r, column=c)
+        except tk.TclError:
+            pass
+
+    def _layout_top_bar(self) -> None:
+        if self._compact_mode:
+            self._io_btns.pack_forget()
+            self._io_btns.pack(in_=self._top_row2, side="left")
+            if not self._top_row2.winfo_ismapped():
+                self._top_row2.pack(fill="x", pady=(self._s(6), 0), after=self._top_row1)
+        else:
+            self._io_btns.pack_forget()
+            self._io_btns.pack(in_=self._top_row1, side="right")
+            if self._top_row2.winfo_ismapped():
+                self._top_row2.pack_forget()
+
+    def _layout_kpi_cards(self) -> None:
+        cols = 2 if self._compact_mode else 4
+        for idx, box in enumerate(self._kpi_boxes):
+            box.grid_forget()
+            r, c = divmod(idx, cols)
+            pad_l = 0 if c == 0 else self._s(6)
+            pad_t = 0 if r == 0 else self._s(6)
+            box.grid(row=r, column=c, sticky="nsew", padx=(pad_l, 0), pady=(pad_t, 0))
+        for c in range(4):
+            self._kpi_row.columnconfigure(
+                c,
+                weight=1 if c < cols else 0,
+                uniform="kpi_col" if c < cols else "",
+            )
+
+    def _layout_watch_inputs(self) -> None:
+        if self._compact_mode:
+            self._wn_name_grp.pack_forget()
+            self._wn_name_grp.pack(in_=self._wn_add_row2, side="left")
+            if not self._wn_add_row2.winfo_ismapped():
+                self._wn_add_row2.pack(fill="x", pady=(self._s(4), self._s(5)), after=self._wn_add_row1)
+            self._wn_ent_url.configure(width=24)
+        else:
+            self._wn_name_grp.pack_forget()
+            self._wn_name_grp.pack(in_=self._wn_add_row1, side="left")
+            if self._wn_add_row2.winfo_ismapped():
+                self._wn_add_row2.pack_forget()
+            self._wn_ent_url.configure(width=28)
 
     def _on_destroy(self, event=None) -> None:
         if event is None or event.widget == self:
@@ -142,8 +227,12 @@ class FarmPanel(tk.Frame):
 
     def _build_ui(self) -> None:
         # ---- 顶部工具栏：周期切换 + 备份导入导出 ----
-        top = tk.Frame(self, bg=COLORS["bg"])
-        top.pack(fill="x", pady=(0, self._s(8)))
+        top_wrap = tk.Frame(self, bg=COLORS["bg"])
+        top_wrap.pack(fill="x", pady=(0, self._s(8)))
+        top = tk.Frame(top_wrap, bg=COLORS["bg"])
+        top.pack(fill="x")
+        self._top_row1 = top
+        self._top_row2 = tk.Frame(top_wrap, bg=COLORS["bg"])
 
         for key, label in self.PERIODS:
             btn = ModernButton(
@@ -159,33 +248,38 @@ class FarmPanel(tk.Frame):
             btn.pack(side="left", padx=(0, self._s(5)))
             self._period_btns[key] = btn
 
-        self._mk_btn(top, "导出 JSON", "secondary", self._export_json).pack(side="right")
-        self._mk_btn(top, "导入备份", "primary", self._import_json).pack(side="right", padx=(0, self._s(6)))
+        self._io_btns = tk.Frame(top_wrap, bg=COLORS["bg"])
+        self._io_btns.pack(in_=top, side="right")
+        self._mk_btn(self._io_btns, "导入备份", "primary", self._import_json).pack(side="left", padx=(0, self._s(6)))
+        self._mk_btn(self._io_btns, "导出 JSON", "secondary", self._export_json).pack(side="left")
 
         # ---- 可滚动主体（全局滚轮直驱，无需点击） ----
         self.sf = ScrollableFrame(self, bg=COLORS["bg"])
         self.sf.pack(fill="both", expand=True)
         body = self.sf.inner
 
-        # 1. 四项概览 KPI 卡（置顶展示核心结果，再钻取月历日期）
+        # 1. 四项概览 KPI 卡（宽窗 4 列、紧凑窗 2×2 自适应）
         kpi_row = tk.Frame(body, bg=COLORS["bg"])
         kpi_row.pack(fill="x", pady=(0, self._s(8)))
         self._kpi_row = kpi_row
+        self._kpi_boxes: list[tk.Frame] = []
         self._kpi_labels: dict[str, tk.Label] = {}
         kpi_defs = [
             ("ap", "AP 消耗", COLORS["blue_fg"]),
             ("aap", "AAP 消耗", COLORS["accent_text"]),
-            ("bp", "BP 消耗（豆子）", COLORS["yellow"]),
+            ("bp", "BP 消耗", COLORS["yellow"]),
             ("kills", "Boss 总击杀", COLORS["green_fg"]),
         ]
-        for idx, (k, title, color) in enumerate(kpi_defs):
-            box = make_card(kpi_row, padx=self._s(11), pady=self._s(7))
-            box.pack(side="left", fill="x", expand=True, padx=(0 if idx == 0 else self._s(6), 0))
+        for k, title, color in kpi_defs:
+            box = make_card(kpi_row, padx=self._s(10), pady=self._s(7))
             tk.Frame(box, bg=color, height=2).pack(fill="x", pady=(0, self._s(5)))
             tk.Label(box, text=title, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(anchor="w")
-            val_lbl = tk.Label(box, text="0", bg=COLORS["card"], fg=color, font=(FONT_MONO, 14, "bold"))
+            val_font = (FONT_MONO, 11, "bold") if k in ("ap", "aap") else (FONT_MONO, 13, "bold")
+            val_lbl = tk.Label(box, text="0（0瓶小红）" if k in ("ap", "aap") else "0", bg=COLORS["card"], fg=color, font=val_font, anchor="w")
             val_lbl.pack(anchor="w")
             self._kpi_labels[k] = val_lbl
+            self._kpi_boxes.append(box)
+        self._layout_kpi_cards()
 
         # 2. 月历卡片（仿原版 HitosiScript，展示每日 AP / BP，点击日期查看当日详情）
         cal_card = make_card(body, padx=self._s(12), pady=self._s(9))
@@ -232,15 +326,13 @@ class FarmPanel(tk.Frame):
         for col in range(7):
             self.cal_grid.columnconfigure(col, weight=1, uniform="cal")
 
-        # 3. Boss 击杀次数卡片（仅显示头像，悬停气泡显示名称和等级）
+        # 3. Boss 击杀次数卡片（优先 quest 图，无 quest 图回退 Boss 头像）
         q_card = make_card(body, padx=self._s(12), pady=self._s(9))
         q_card.pack(fill="x", pady=(0, self._s(8)))
         q_hdr = tk.Frame(q_card, bg=COLORS["card"])
         q_hdr.pack(fill="x", pady=(0, self._s(6)))
         tk.Label(q_hdr, text="Boss 击杀次数", bg=COLORS["card"], fg=COLORS["fg"],
                  font=(FONT_UI, 10, "bold")).pack(side="left")
-        tk.Label(q_hdr, text="悬停头像查看 Boss 名称与等级", bg=COLORS["card"], fg=COLORS["muted"],
-                 font=(FONT_UI, 8)).pack(side="right")
 
         self.quests_frame = tk.Frame(q_card, bg=COLORS["card"])
         self.quests_frame.pack(fill="x")
@@ -252,13 +344,6 @@ class FarmPanel(tk.Frame):
         r_hdr.pack(fill="x", pady=(0, self._s(6)))
         tk.Label(r_hdr, text="掉落物统计", bg=COLORS["card"], fg=COLORS["fg"],
                  font=(FONT_UI, 10, "bold")).pack(side="left")
-        tk.Label(
-            r_hdr,
-            text="左键：出货通知  ·  右键：外层默认显示",
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
-            font=(FONT_UI, 8),
-        ).pack(side="left", padx=(self._s(8), 0))
         self.sort_btn = ModernButton(
             r_hdr, text="按数量排序 ⇅", command=self._apply_manual_sort,
             variant="secondary", font=(FONT_UI, 8, "bold"),
@@ -275,19 +360,19 @@ class FarmPanel(tk.Frame):
         self.rewards_frame = tk.Frame(r_card, bg=COLORS["card"])
         self.rewards_frame.pack(fill="x")
 
-        # 5. 统一「出货通知」配置卡片（折叠在底部更紧凑，不挤占月历与掉落视野）
+        # 5. 统一「出货通知」配置卡片
         wn_card = make_card(body, padx=self._s(12), pady=self._s(9))
         wn_card.pack(fill="x", pady=(0, self._s(6)))
 
         wn_hdr = tk.Frame(wn_card, bg=COLORS["card"])
         wn_hdr.pack(fill="x", pady=(0, self._s(6)))
-        tk.Label(wn_hdr, text="出货通知（主战 + 后台收菜统一去重提醒）", bg=COLORS["card"], fg=COLORS["fg"],
+        tk.Label(wn_hdr, text="出货通知", bg=COLORS["card"], fg=COLORS["fg"],
                  font=(FONT_UI, 10, "bold")).pack(side="left")
         self._mk_btn(wn_hdr, "测试通知", "secondary", self._test_notify).pack(side="right")
 
         wn_sw = tk.Frame(wn_card, bg=COLORS["card"])
         wn_sw.pack(fill="x", pady=(0, self._s(6)))
-        tk.Label(wn_sw, text="Windows 系统通知：", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
+        tk.Label(wn_sw, text="Windows", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
         self.win_notify_toggle = ToggleButton(
             wn_sw,
             value=bool(self.config.get("drop_notify_win_enabled", True)),
@@ -295,9 +380,9 @@ class FarmPanel(tk.Frame):
             width=4,
             font=(FONT_UI, 8, "bold"),
         )
-        self.win_notify_toggle.pack(side="left", padx=(self._s(4), self._s(16)))
+        self.win_notify_toggle.pack(side="left", padx=(self._s(4), self._s(12)))
 
-        tk.Label(wn_sw, text="PushDeer：", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
+        tk.Label(wn_sw, text="PushDeer", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
         self.pd_notify_toggle = ToggleButton(
             wn_sw,
             value=bool(self.config.get("drop_notify_pushdeer_enabled", False)),
@@ -305,9 +390,9 @@ class FarmPanel(tk.Frame):
             width=4,
             font=(FONT_UI, 8, "bold"),
         )
-        self.pd_notify_toggle.pack(side="left", padx=(self._s(4), self._s(16)))
+        self.pd_notify_toggle.pack(side="left", padx=(self._s(4), self._s(12)))
 
-        tk.Label(wn_sw, text="Telegram：", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
+        tk.Label(wn_sw, text="Telegram", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
         self.tg_notify_toggle = ToggleButton(
             wn_sw,
             value=bool(self.config.get("drop_notify_tg_enabled", True)),
@@ -319,6 +404,8 @@ class FarmPanel(tk.Frame):
 
         wn_add = tk.Frame(wn_card, bg=COLORS["card"])
         wn_add.pack(fill="x", pady=(0, self._s(5)))
+        self._wn_add_row1 = wn_add
+        self._wn_add_row2 = tk.Frame(wn_card, bg=COLORS["card"])
         tk.Label(wn_add, text="图片链接：", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
         ent_url = tk.Entry(
             wn_add, textvariable=self._watch_url_var, width=28,
@@ -326,19 +413,22 @@ class FarmPanel(tk.Frame):
         )
         style_entry(ent_url)
         ent_url.pack(side="left", padx=(self._s(4), self._s(6)), ipady=self._s(3))
-        tk.Label(wn_add, text="备注名：", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
+        self._wn_ent_url = ent_url
+        self._wn_name_grp = tk.Frame(wn_card, bg=COLORS["card"])
+        self._wn_name_grp.pack(in_=wn_add, side="left")
+        tk.Label(self._wn_name_grp, text="备注名：", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
         ent_nm = tk.Entry(
-            wn_add, textvariable=self._watch_name_var, width=10,
+            self._wn_name_grp, textvariable=self._watch_name_var, width=10,
             font=(FONT_UI, 8),
         )
         style_entry(ent_nm)
         ent_nm.pack(side="left", padx=(self._s(4), self._s(6)), ipady=self._s(3))
-        self._mk_btn(wn_add, "加入监控", "primary", self._add_watch_from_input).pack(side="left")
+        self._mk_btn(self._wn_name_grp, "加入监控", "primary", self._add_watch_from_input).pack(side="left")
         ent_url.bind("<Return>", lambda _e: self._add_watch_from_input())
         ent_nm.bind("<Return>", lambda _e: self._add_watch_from_input())
 
         self.watch_hint_lbl = tk.Label(
-            wn_card, text="掉落图标左键切换出货通知、右键切换外层默认显示；也可粘贴 GBF 物品图片地址加入监控。",
+            wn_card, text="",
             bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w",
         )
         self.watch_hint_lbl.pack(fill="x", pady=(0, self._s(4)))
@@ -565,38 +655,42 @@ class FarmPanel(tk.Frame):
     def _export_json(self) -> None:
         data = self.farm.export_backup_json()
         default_name = f"hitosi_farm_backup_{data['farmToday'].get('date', 'today')}.json"
+        top = self.winfo_toplevel()
         path = filedialog.asksaveasfilename(
             title="导出肝度统计 JSON 备份",
             defaultextension=".json",
             initialfile=default_name,
             filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
+            parent=top,
         )
         if not path:
             return
         try:
             Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            messagebox.showinfo("导出成功", f"已导出兼容 HitosiScript 的肝度备份：\n{path}")
+            messagebox.showinfo("导出成功", f"已导出兼容 HitosiScript 的肝度备份：\n{path}", parent=top)
         except OSError as exc:
-            messagebox.showerror("导出失败", str(exc))
+            messagebox.showerror("导出失败", str(exc), parent=top)
 
     def _import_json(self) -> None:
+        top = self.winfo_toplevel()
         path = filedialog.askopenfilename(
             title="导入肝度统计 JSON 备份（兼容旧版 HitosiScript）",
             filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
+            parent=top,
         )
         if not path:
             return
         try:
             raw = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            messagebox.showerror("导入失败", f"读取文件失败：{exc}")
+            messagebox.showerror("导入失败", f"读取文件失败：{exc}", parent=top)
             return
         ok, msg = self.farm.import_backup_json(raw)
         if ok:
             self.refresh(force=True)
-            messagebox.showinfo("导入成功", msg)
+            messagebox.showinfo("导入成功", msg, parent=top)
         else:
-            messagebox.showwarning("导入失败", msg)
+            messagebox.showwarning("导入失败", msg, parent=top)
 
     # ==========================================================================
     # 图片原地异步回填（单格更新，绝不触发整页重绘）
@@ -692,8 +786,8 @@ class FarmPanel(tk.Frame):
         self._update_calendar_cells_inplace(agg["today"])
 
         # 2. KPI 原地更新
-        self._kpi_labels["ap"].configure(text=f"{agg['ap']:,}")
-        self._kpi_labels["aap"].configure(text=f"{agg['aap']:,}")
+        self._kpi_labels["ap"].configure(text=format_ap_with_elixirs(agg["ap"]))
+        self._kpi_labels["aap"].configure(text=format_ap_with_elixirs(agg["aap"]))
         self._kpi_labels["bp"].configure(text=f"{agg['bp']:,}")
         self._kpi_labels["kills"].configure(text=f"{agg['total_kills']:,}")
         self.period_hint_lbl.configure(
@@ -774,7 +868,7 @@ class FarmPanel(tk.Frame):
 
         qid = str(q.get("questId", ""))
         idx = len(self._quest_order)
-        r, c = divmod(idx, _QUEST_COLS)
+        r, c = divmod(idx, max(1, self._quest_cols))
         self._quest_order.append(qid)
 
         cell = tk.Frame(
@@ -784,21 +878,44 @@ class FarmPanel(tk.Frame):
         cell.grid(row=r, column=c, padx=self._s(3), pady=self._s(3), sticky="n")
 
         icon_lbl = tk.Label(cell, bg=COLORS["surface"])
-        img_id = str(q.get("bossImgId", "") or "")
-        img_path = (
-            self.cache.get_boss_png(
-                img_id,
+        entry = None
+        if self.raid_db is not None:
+            entry = self.raid_db.get(qid) if qid else None
+            if entry is None and q.get("bossName"):
+                entry = self.raid_db.find_by_boss_name(str(q.get("bossName") or ""))
+        qthumb = (entry.quest_thumb if entry is not None else "") or (qid if qid.startswith("30") else "")
+        boss_img_id = str(q.get("bossImgId", "") or "") or (entry.boss_img_id if entry is not None else "")
+
+        def _fallback_boss(lbl: tk.Label = icon_lbl, bid: str = boss_img_id) -> None:
+            if not bid or self._destroyed:
+                return
+            bp = self.cache.get_boss_png(
+                bid,
+                size=_BOSS_ICON_SIZE,
+                on_ready=lambda p, target=lbl: self._bind_image_callback(target, p),
+            )
+            if bp is not None:
+                self._bind_image_callback(lbl, bp)
+
+        img_path = None
+        if qthumb:
+            img_path = self.cache.get_quest_png(
+                qthumb,
+                size=_QUEST_THUMB_SIZE,
+                on_ready=lambda p, lbl=icon_lbl: self._bind_image_callback(lbl, p),
+                on_fail=_fallback_boss if boss_img_id else None,
+            )
+        elif boss_img_id:
+            img_path = self.cache.get_boss_png(
+                boss_img_id,
                 size=_BOSS_ICON_SIZE,
                 on_ready=lambda p, lbl=icon_lbl: self._bind_image_callback(lbl, p),
             )
-            if img_id
-            else None
-        )
         photo = self._load_photo(img_path)
         if photo is not None:
             icon_lbl.configure(image=photo)
         else:
-            icon_lbl.configure(text="BOSS", bg=COLORS["card_alt"], fg=COLORS["muted"], font=(FONT_MONO, 8), width=7, height=3)
+            icon_lbl.configure(text="BOSS", bg=COLORS["card_alt"], fg=COLORS["muted"], font=(FONT_MONO, 8), width=8, height=3)
         icon_lbl.pack()
 
         cnt_lbl = tk.Label(
@@ -921,7 +1038,7 @@ class FarmPanel(tk.Frame):
         rk = str(rw.get("key", ""))
         img_id = str(rw.get("imgId", "") or "")
         idx = len(self._reward_order)
-        r, c = divmod(idx, _REWARD_COLS)
+        r, c = divmod(idx, max(1, self._reward_cols))
         self._reward_order.append(rk)
 
         watched = self.farm.is_watched(key=rk, img_id=img_id)

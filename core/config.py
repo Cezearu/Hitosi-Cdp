@@ -296,6 +296,8 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "floating_x": 30,
     "floating_y": 150,
     "hub_geometry": "820x600",
+    "hub_compact_mode": False,
+    "hub_normal_width": 880,
     # 周回助手
     "loop_enabled": False,
     "loop_target_url": "",

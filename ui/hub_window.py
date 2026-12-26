@@ -32,6 +32,7 @@ from ui.theme import (
     COLORS,
     FONT_MONO,
     FONT_UI,
+    HoverBubble,
     ModernButton,
     ScrollableFrame,
     ToggleButton,
@@ -40,6 +41,7 @@ from ui.theme import (
     configure_ttk_theme,
     make_card,
     parse_quest_id,
+    place_window_near_parent,
     style_entry,
 )
 
@@ -95,9 +97,16 @@ class HubApp:
         self.root.report_callback_exception = self._on_tk_exception
         self.root.title(f"{APP_SUBTITLE} v{__version__}")
 
-        # DPI 适配初始窗口尺寸
-        min_w, min_h = self._s(780), self._s(540)
+        # DPI 适配初始窗口尺寸（支持自由缩放至接近 Chrome 宽度，及一键紧凑模式）
+        min_w, min_h = self._s(480), self._s(460)
         def_w, def_h = self._s(880), self._s(640)
+        self._compact_target_w = self._s(580)
+        self._compact_breakpoint_w = self._s(680)
+        self._is_compact = False
+        self._nav_compact = False
+        self._last_layout_w = 0
+        self._resize_after_id: str | None = None
+        self._nav_bubble = HoverBubble(self.root)
         saved_geo = str(self.config.get("hub_geometry", "") or "")
         geo_ok = False
         if "x" in saved_geo:
@@ -110,7 +119,10 @@ class HubApp:
             except ValueError:
                 pass
         if not geo_ok:
-            self.root.geometry(f"{def_w}x{def_h}")
+            if bool(self.config.get("hub_compact_mode", False)):
+                self.root.geometry(f"{self._compact_target_w}x{def_h}")
+            else:
+                self.root.geometry(f"{def_w}x{def_h}")
         self.root.minsize(min_w, min_h)
         self.root.configure(bg=COLORS["bg"])
         configure_ttk_theme(self.root, self._scale)
@@ -189,6 +201,8 @@ class HubApp:
 
         self._build_layout()
         self._switch_tab("superkey")
+        self.root.bind("<Configure>", self._on_root_configure, add="+")
+        self.root.after_idle(self._apply_responsive_layout)
 
         # 点击输入框以外任意区域 → 立即移走焦点（光标消失并触发 <FocusOut> 自动保存）
         self.root.bind_all("<Button-1>", self._on_global_click, add="+")
@@ -326,10 +340,11 @@ class HubApp:
         container = tk.Frame(self.root, bg=COLORS["bg"])
         container.pack(fill="both", expand=True)
 
-        # ---- 左侧导航栏（分组矢量图标布局，低窗高下底部按钮也始终完整可见） ----
+        # ---- 左侧导航栏（宽窗 164px，窄窗/紧凑模式自动折叠为 52px 图标轨） ----
         nav = tk.Frame(container, bg=COLORS["nav_bg"], width=self._s(164))
         nav.pack(side="left", fill="y")
         nav.pack_propagate(False)
+        self._nav_frame = nav
 
         # 导航栏与主内容区之间的 1px 细腻分割线
         tk.Frame(container, bg=COLORS["border"], width=1).pack(side="left", fill="y")
@@ -337,10 +352,14 @@ class HubApp:
         # 顶部品牌纹章区
         brand = tk.Frame(nav, bg=COLORS["nav_bg"], pady=self._s(11), padx=self._s(10))
         brand.pack(fill="x")
+        self._nav_brand = brand
+        self._nav_brand_icon: tk.Label | None = None
         if self._brand_icon_photo is not None:
-            tk.Label(brand, image=self._brand_icon_photo, bg=COLORS["nav_bg"]).pack(side="left")
+            self._nav_brand_icon = tk.Label(brand, image=self._brand_icon_photo, bg=COLORS["nav_bg"])
+            self._nav_brand_icon.pack(side="left")
         brand_txt = tk.Frame(brand, bg=COLORS["nav_bg"])
         brand_txt.pack(side="left", padx=(self._s(8), 0), fill="x", expand=True)
+        self._nav_brand_txt = brand_txt
         self.brand_name_lbl = tk.Label(
             brand_txt, text=APP_NAME, bg=COLORS["nav_bg"], fg=COLORS["fg"],
             font=(FONT_UI, 10, "bold"), anchor="w",
@@ -351,15 +370,23 @@ class HubApp:
             font=(FONT_MONO, 7), anchor="w",
         )
         self.brand_ver_lbl.pack(fill="x")
-        tk.Frame(nav, bg=COLORS["border"], height=1).pack(fill="x", padx=self._s(10), pady=(0, self._s(4)))
+        tk.Frame(nav, bg=COLORS["border"], height=1).pack(fill="x", padx=self._s(8), pady=(0, self._s(4)))
+
+        self._nav_group_widgets: list[tuple[tk.Label, tk.Frame]] = []
+        self._nav_inner_frames: dict[str, tk.Frame] = {}
+        self._nav_labels_by_key: dict[str, str] = {}
 
         for key, icon_name, label in self.TABS:
+            self._nav_labels_by_key[key] = label
             grp_title = _TAB_GROUPS.get(key)
             if grp_title:
-                tk.Label(
+                grp_lbl = tk.Label(
                     nav, text=grp_title, bg=COLORS["nav_bg"], fg=COLORS["muted_dim"],
                     font=(FONT_UI, 7, "bold"), anchor="w", padx=self._s(12), pady=self._s(3),
-                ).pack(fill="x", pady=(self._s(4), 0))
+                )
+                grp_lbl.pack(fill="x", pady=(self._s(4), 0))
+                grp_div = tk.Frame(nav, bg=COLORS["border"], height=1)
+                self._nav_group_widgets.append((grp_lbl, grp_div))
 
             row = tk.Frame(nav, bg=COLORS["nav_bg"], cursor="hand2")
             row.pack(fill="x", padx=self._s(8), pady=self._s(1))
@@ -369,6 +396,7 @@ class HubApp:
 
             inner = tk.Frame(row, bg=COLORS["nav_bg"], padx=self._s(7), pady=self._s(6))
             inner.pack(side="left", fill="both", expand=True)
+            self._nav_inner_frames[key] = inner
 
             ic_widget = VectorIcon(
                 inner, icon_name, size=self._s(15), fg=COLORS["muted"], bg=COLORS["nav_bg"], cursor="hand2",
@@ -395,9 +423,10 @@ class HubApp:
 
             self._nav_items[key] = (row, bar, ic_widget, tx_lbl, dot_cv)
 
-        # 导航栏底部：清晰的悬浮条显/隐按钮 + 重启 / 退出并排按钮（不额外增加纵向高度）
+        # 导航栏底部：清晰的悬浮条显/隐按钮 + 重启 / 退出并排按钮（窄轨自动叠放）
         nav_bottom = tk.Frame(nav, bg=COLORS["nav_bg"], pady=self._s(9), padx=self._s(10))
         nav_bottom.pack(side="bottom", fill="x")
+        self._nav_bottom = nav_bottom
         tk.Frame(nav_bottom, bg=COLORS["border"], height=1).pack(fill="x", pady=(0, self._s(8)))
 
         self.float_toggle_btn = ModernButton(
@@ -411,6 +440,7 @@ class HubApp:
         nav_act_row.pack(fill="x")
         nav_act_row.columnconfigure(0, weight=1, uniform="nav_act")
         nav_act_row.columnconfigure(1, weight=1, uniform="nav_act")
+        self._nav_act_row = nav_act_row
 
         self.restart_btn = ModernButton(
             nav_act_row, text="重启", command=self.restart,
@@ -451,6 +481,18 @@ class HubApp:
             font=(FONT_UI, 11, "bold"),
         )
         self.topbar_title_lbl.pack(side="left")
+
+        self.compact_toggle_btn = ModernButton(
+            self.topbar_frame,
+            text="紧凑",
+            command=self.toggle_compact_mode,
+            variant="ghost",
+            font=(FONT_UI, 8, "bold"),
+            padx=self._s(7),
+            pady=self._s(2),
+            radius=self._s(5),
+        )
+        self.compact_toggle_btn.pack(side="left", padx=(self._s(8), 0))
 
         self.cdp_badge = tk.Label(
             self.topbar_frame, text="CDP 未连接", bg=COLORS["red_soft"], fg=COLORS["red_fg"],
@@ -525,9 +567,25 @@ class HubApp:
         self._panels["logs"] = self._build_logs_panel(self.main_area)
 
     def _hover_nav(self, key: str, entering: bool) -> None:
-        if key == self._active_tab or key not in self._nav_items:
+        if key not in self._nav_items:
             return
         row, bar, ic_widget, tx_lbl, dot_cv = self._nav_items[key]
+        if self._nav_compact:
+            if entering:
+                lbl_txt = self._nav_labels_by_key.get(key, key)
+                try:
+                    self._nav_bubble.show(
+                        row,
+                        lbl_txt,
+                        x_root=row.winfo_rootx() + row.winfo_width() + self._s(26),
+                        y_root=row.winfo_rooty() + row.winfo_height() // 2 + self._s(12),
+                    )
+                except tk.TclError:
+                    pass
+            else:
+                self._nav_bubble.hide(row)
+        if key == self._active_tab:
+            return
         bg = COLORS["nav_hover"] if entering else COLORS["nav_bg"]
         fg = COLORS["fg"] if entering else COLORS["muted"]
         row.configure(bg=bg)
@@ -537,6 +595,287 @@ class HubApp:
         ic_widget.set_color(fg)
         tx_lbl.configure(bg=bg, fg=fg)
         dot_cv.configure(bg=bg)
+
+    def toggle_compact_mode(self) -> None:
+        """一键在紧凑宽度（贴近 Chrome 窗口）与常规宽窗之间切换。"""
+        try:
+            self.root.update_idletasks()
+            cur_w = int(self.root.winfo_width())
+            cur_h = max(self._s(460), int(self.root.winfo_height()))
+            cur_x = int(self.root.winfo_rootx())
+            cur_y = int(self.root.winfo_rooty())
+        except tk.TclError:
+            return
+        if not self._is_compact:
+            if cur_w >= self._compact_breakpoint_w:
+                self.config.set("hub_normal_width", int(round(cur_w / self._scale)))
+            target_w = self._compact_target_w
+            self.config.set("hub_compact_mode", True)
+        else:
+            saved_nw = int(self.config.get("hub_normal_width", 880) or 880)
+            target_w = max(self._s(780), self._s(saved_nw))
+            self.config.set("hub_compact_mode", False)
+        try:
+            self.root.geometry(f"{target_w}x{cur_h}+{cur_x}+{cur_y}")
+        except tk.TclError:
+            self.root.geometry(f"{target_w}x{cur_h}")
+        self._apply_responsive_layout(target_w)
+
+    def _on_root_configure(self, event=None) -> None:
+        if not self._running:
+            return
+        if event is not None and event.widget is not self.root:
+            return
+        try:
+            w = int(event.width) if event is not None else int(self.root.winfo_width())
+        except (AttributeError, tk.TclError, ValueError):
+            return
+        if w <= 1 or abs(w - self._last_layout_w) < 6:
+            return
+        if self._resize_after_id is not None:
+            try:
+                self.root.after_cancel(self._resize_after_id)
+            except tk.TclError:
+                pass
+        try:
+            self._resize_after_id = self.root.after(45, lambda width=w: self._apply_responsive_layout(width))
+        except tk.TclError:
+            pass
+
+    def _set_nav_compact(self, compact: bool) -> None:
+        if compact == self._nav_compact:
+            return
+        self._nav_compact = compact
+        self._nav_bubble.hide(immediate=True)
+        try:
+            if compact:
+                self._nav_frame.configure(width=self._s(54))
+                self._nav_brand.configure(padx=self._s(6), pady=self._s(9))
+                self._nav_brand_txt.pack_forget()
+                if self._nav_brand_icon is not None:
+                    self._nav_brand_icon.pack_configure(side="top", anchor="center")
+                for grp_lbl, grp_div in self._nav_group_widgets:
+                    grp_div.pack(fill="x", padx=self._s(10), pady=self._s(4), before=grp_lbl)
+                    grp_lbl.pack_forget()
+                for key, (row, _bar, ic_w, tx_lbl, dot_cv) in self._nav_items.items():
+                    row.pack_configure(padx=self._s(4))
+                    self._nav_inner_frames[key].configure(padx=self._s(4), pady=self._s(6))
+                    tx_lbl.pack_forget()
+                    ic_w.pack_configure(side="left", padx=(self._s(6), 0))
+                    dot_cv.pack_configure(side="right", padx=(0, self._s(2)))
+                self._nav_bottom.configure(padx=self._s(5), pady=self._s(7))
+                self.float_toggle_btn.configure(padx=self._s(2), pady=self._s(4))
+                self._refresh_float_btn()
+                self._nav_act_row.columnconfigure(0, weight=1, uniform="")
+                self._nav_act_row.columnconfigure(1, weight=0, uniform="")
+                self.restart_btn.grid_configure(row=0, column=0, padx=0, pady=(0, self._s(4)))
+                self.quit_btn.grid_configure(row=1, column=0, padx=0, pady=0)
+            else:
+                self._nav_frame.configure(width=self._s(164))
+                self._nav_brand.configure(padx=self._s(10), pady=self._s(11))
+                if self._nav_brand_icon is not None:
+                    self._nav_brand_icon.pack_configure(side="left", anchor="w")
+                if not self._nav_brand_txt.winfo_ismapped():
+                    self._nav_brand_txt.pack(side="left", padx=(self._s(8), 0), fill="x", expand=True)
+                for grp_lbl, grp_div in self._nav_group_widgets:
+                    grp_lbl.pack(fill="x", pady=(self._s(4), 0), before=grp_div)
+                    grp_div.pack_forget()
+                for key, (row, _bar, ic_w, tx_lbl, dot_cv) in self._nav_items.items():
+                    row.pack_configure(padx=self._s(8))
+                    self._nav_inner_frames[key].configure(padx=self._s(7), pady=self._s(6))
+                    ic_w.pack_configure(side="left", padx=(0, self._s(6)))
+                    dot_cv.pack_configure(side="right", padx=(self._s(3), 0))
+                    if not tx_lbl.winfo_ismapped():
+                        tx_lbl.pack(side="left", fill="x", expand=True)
+                self._nav_bottom.configure(padx=self._s(10), pady=self._s(9))
+                self.float_toggle_btn.configure(padx=self._s(8), pady=self._s(5))
+                self._refresh_float_btn()
+                self._nav_act_row.columnconfigure(0, weight=1, uniform="nav_act")
+                self._nav_act_row.columnconfigure(1, weight=1, uniform="nav_act")
+                self.restart_btn.grid_configure(row=0, column=0, padx=(0, self._s(3)), pady=0)
+                self.quit_btn.grid_configure(row=0, column=1, padx=(self._s(3), 0), pady=0)
+        except tk.TclError:
+            pass
+
+    def _apply_responsive_layout(self, win_w: int | None = None) -> None:
+        self._resize_after_id = None
+        if not self._running:
+            return
+        try:
+            w = int(win_w) if win_w is not None else int(self.root.winfo_width())
+        except (tk.TclError, ValueError):
+            return
+        if w <= 1:
+            return
+        self._last_layout_w = w
+        compact = w < self._compact_breakpoint_w
+        nav_w = self._s(54) if compact else self._s(164)
+        content_w = max(self._s(360), w - nav_w - 2)
+        mode_changed = compact != self._is_compact
+        self._is_compact = compact
+
+        self._set_nav_compact(compact)
+        try:
+            self.compact_toggle_btn.configure(
+                text="展开" if compact else "紧凑",
+                variant="teal" if compact else "ghost",
+            )
+            self.topbar_frame.configure(padx=self._s(10 if compact else 14))
+        except tk.TclError:
+            pass
+
+        self._apply_panels_compact(compact, content_w, force_reflow=mode_changed)
+        if mode_changed:
+            self._last_ui_key = None
+            self._refresh_ui()
+
+    def _apply_panels_compact(self, compact: bool, content_w: int, *, force_reflow: bool = False) -> None:
+        wrap = max(self._s(260), content_w - self._s(64))
+        try:
+            # 1. SuperKey
+            self.sk_bind_info_lbl.configure(wraplength=wrap)
+            self.sk_cheer_desc_lbl.configure(wraplength=wrap)
+            if force_reflow:
+                if compact:
+                    self._sk_timer_box.pack_forget()
+                    self._sk_timer_box.pack(in_=self._sk_timer_row, side="left", padx=0)
+                    if not self._sk_timer_row.winfo_ismapped():
+                        self._sk_timer_row.pack(fill="x", pady=(self._s(7), 0), after=self._sk_btn_row)
+                else:
+                    self._sk_timer_box.pack_forget()
+                    self._sk_timer_box.pack(in_=self._sk_btn_row, side="left", padx=(self._s(14), 0))
+                    if self._sk_timer_row.winfo_ismapped():
+                        self._sk_timer_row.pack_forget()
+
+            # 2. Loop (Boss 刷新 + 技能刷新 + 超时兜底)
+            self.skill_rec_hint.configure(wraplength=wrap)
+            if force_reflow:
+                if compact:
+                    self._boss_cap_btn.pack_forget()
+                    self._boss_pick_btn.pack_forget()
+                    self._boss_cap_btn.pack(in_=self._boss_add_row2, side="left")
+                    self._boss_pick_btn.pack(in_=self._boss_add_row2, side="left", padx=(self._s(6), 0))
+                    if not self._boss_add_row2.winfo_ismapped():
+                        self._boss_add_row2.pack(fill="x", pady=(0, self._s(6)), after=self._boss_add_row1)
+                    self._loop_cyc_sup_grp.pack_forget()
+                    self._loop_cyc_sup_grp.pack(in_=self._loop_cyc_row2, side="left")
+                    if not self._loop_cyc_row2.winfo_ismapped():
+                        self._loop_cyc_row2.pack(fill="x", pady=(self._s(5), 0), after=self._loop_cyc_row1)
+                else:
+                    self._boss_cap_btn.pack_forget()
+                    self._boss_pick_btn.pack_forget()
+                    self._boss_cap_btn.pack(in_=self._boss_add_row1, side="left", padx=(self._s(6), 0))
+                    self._boss_pick_btn.pack(in_=self._boss_add_row1, side="left", padx=(self._s(6), 0))
+                    if self._boss_add_row2.winfo_ismapped():
+                        self._boss_add_row2.pack_forget()
+                    self._loop_cyc_sup_grp.pack_forget()
+                    self._loop_cyc_sup_grp.pack(in_=self._loop_cyc_row1, side="left")
+                    if self._loop_cyc_row2.winfo_ismapped():
+                        self._loop_cyc_row2.pack_forget()
+                self._render_boss_list()
+                self._render_skill_list()
+
+            # 3. AutoJoin
+            self._aj_note_box.configure(wraplength=wrap)
+            self.aj_stats_lbl.configure(wraplength=wrap)
+            self.aj_live_lbl.configure(wraplength=wrap)
+            if force_reflow:
+                sw_cols = 1 if compact else 2
+                for idx, cell in enumerate(self._aj_sw_cells):
+                    r, c = divmod(idx, sw_cols)
+                    pad_r = (0, self._s(8)) if (sw_cols > 1 and c == 0) else (0, 0)
+                    cell.grid_configure(row=r, column=c, padx=pad_r)
+                self._aj_sw_grid.columnconfigure(0, weight=1, uniform="aj_sw")
+                self._aj_sw_grid.columnconfigure(1, weight=1 if sw_cols > 1 else 0, uniform="aj_sw" if sw_cols > 1 else "")
+
+                if compact:
+                    self._aj_honor_grp.pack_forget()
+                    self._aj_honor_grp.pack(in_=self._aj_crow2, side="left")
+                    if not self._aj_crow2.winfo_ismapped():
+                        self._aj_crow2.pack(fill="x", pady=(0, self._s(6)), after=self._aj_crow1)
+                else:
+                    self._aj_honor_grp.pack_forget()
+                    self._aj_honor_grp.pack(in_=self._aj_crow1, side="left")
+                    if self._aj_crow2.winfo_ismapped():
+                        self._aj_crow2.pack_forget()
+
+                tm_cols = 2 if compact else 3
+                for idx, grp in enumerate(self._aj_tm_groups):
+                    r, c = divmod(idx, tm_cols)
+                    grp.grid_configure(row=r, column=c, sticky="w", padx=(0, self._s(10)), pady=(0, self._s(4)))
+
+            # 4. Artifact
+            self.art_info_lbl.configure(wraplength=wrap)
+            self._art_warn_lbl.configure(wraplength=wrap)
+            self.art_status_lbl.configure(wraplength=wrap)
+            if force_reflow:
+                if compact:
+                    if self._art_sub_pill.winfo_ismapped():
+                        self._art_sub_pill.pack_forget()
+                    self._art_strat_grp.pack_forget()
+                    self._art_strat_grp.pack(in_=self._art_opt1_row2, side="left")
+                    if not self._art_opt1_row2.winfo_ismapped():
+                        self._art_opt1_row2.pack(fill="x", pady=(0, self._s(6)), after=self._art_opt1_row1)
+                    self._art_notify_grp.pack_forget()
+                    self._art_notify_grp.pack(in_=self._art_opt2_row2, side="left")
+                    if not self._art_opt2_row2.winfo_ismapped():
+                        self._art_opt2_row2.pack(fill="x", pady=(0, self._s(6)), after=self._art_opt2_row1)
+                else:
+                    if not self._art_sub_pill.winfo_ismapped():
+                        self._art_sub_pill.pack(side="left", padx=(self._s(8), 0), before=self.art_badge)
+                    self._art_strat_grp.pack_forget()
+                    self._art_strat_grp.pack(in_=self._art_opt1_row1, side="left")
+                    if self._art_opt1_row2.winfo_ismapped():
+                        self._art_opt1_row2.pack_forget()
+                    self._art_notify_grp.pack_forget()
+                    self._art_notify_grp.pack(in_=self._art_opt2_row1, side="left")
+                    if self._art_opt2_row2.winfo_ismapped():
+                        self._art_opt2_row2.pack_forget()
+
+            # 5. AutoCollect
+            self.ac_route_lbl.configure(wraplength=wrap)
+            self.ac_status_lbl.configure(wraplength=wrap)
+            if force_reflow:
+                ac_cols = 2 if compact else 3
+                for idx, grp in enumerate(self._ac_param_groups):
+                    r, c = divmod(idx, ac_cols)
+                    grp.grid_configure(row=r, column=c, sticky="w", padx=(0, self._s(10)), pady=(0, self._s(4)))
+
+            # 6. Logs
+            if force_reflow:
+                if compact:
+                    self._log_actions_grp.pack_forget()
+                    self._log_actions_grp.pack(in_=self._log_bar_row2, side="left")
+                    if not self._log_bar_row2.winfo_ismapped():
+                        self._log_bar_row2.pack(fill="x", pady=(0, self._s(6)), after=self._log_bar_row1)
+                else:
+                    self._log_actions_grp.pack_forget()
+                    self._log_actions_grp.pack(in_=self._log_bar_row1, side="right")
+                    if self._log_bar_row2.winfo_ismapped():
+                        self._log_bar_row2.pack_forget()
+
+            # 7. Settings (if already lazily built)
+            if self._settings_built and force_reflow:
+                self._layout_settings_cats()
+                cb_w = 22 if compact else 36
+                for cb in getattr(self, "_settings_comboboxes", ()):
+                    if cb.winfo_exists():
+                        cb.configure(width=cb_w)
+                for lbl in getattr(self, "_settings_desc_labels", ()):
+                    if lbl.winfo_exists():
+                        lbl.configure(wraplength=wrap)
+
+            # 8. Child tab panels
+            for panel in (
+                self.autohost_panel,
+                self.farm_panel,
+                self.special_drops_panel,
+                self.battle_record_panel,
+            ):
+                if hasattr(panel, "set_compact"):
+                    panel.set_compact(compact, content_w)
+        except tk.TclError:
+            pass
 
     def _switch_tab(self, key: str) -> None:
         if self._active_tab in ("superkey", "artifact", "settings", "loop", "autojoin", "autocollect") and key != self._active_tab:
@@ -587,7 +926,9 @@ class HubApp:
 
     def _refresh_float_btn(self) -> None:
         vis = bool(self.config.get("floating_visible", True))
-        if vis:
+        if self._nav_compact:
+            self.float_toggle_btn.configure(text="隐浮" if vis else "显浮", variant="secondary" if vis else "teal")
+        elif vis:
             self.float_toggle_btn.configure(text="隐藏悬浮条", variant="secondary")
         else:
             self.float_toggle_btn.configure(text="显示悬浮条", variant="teal")
@@ -631,14 +972,10 @@ class HubApp:
         ctrl_card = make_card(inner, padx=self._s(12), pady=self._s(11))
         ctrl_card.pack(fill="x", pady=(0, self._s(10)))
 
-        tk.Label(
-            ctrl_card,
-            text="全局热键（任意窗口有效）：  F10 启动(仅Auto)    F9 启动(FullAuto)    F8 停止",
-            bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 9), anchor="w",
-        ).pack(fill="x", pady=(0, self._s(9)))
-
         btn_row = tk.Frame(ctrl_card, bg=COLORS["card"])
         btn_row.pack(fill="x")
+        self._sk_btn_row = btn_row
+        self._sk_timer_row = tk.Frame(ctrl_card, bg=COLORS["card"])
 
         self.sk_btn_attack = self._mk_btn(
             btn_row, "F10（仅Auto）", "primary",
@@ -656,9 +993,10 @@ class HubApp:
         )
         self.sk_btn_stop.pack(side="left")
 
-        # 定时停止：胶囊型开关 + 数字输入框 (1~360) + 描述，与三个按钮同行并列于右侧
-        timer_box = tk.Frame(btn_row, bg=COLORS["card"])
-        timer_box.pack(side="left", padx=(self._s(14), 0))
+        # 定时停止：宽窗与三个按钮同行并列，窄窗自动折到下一行防裁剪（以 ctrl_card 为共同祖先以支持 pack(in_=...)）
+        timer_box = tk.Frame(ctrl_card, bg=COLORS["card"])
+        timer_box.pack(in_=btn_row, side="left", padx=(self._s(14), 0))
+        self._sk_timer_box = timer_box
         self.sk_timer_toggle = ToggleButton(
             timer_box,
             value=bool(self.config.get("sk_timer_enabled", False)),
@@ -683,7 +1021,7 @@ class HubApp:
             bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9),
         ).pack(side="left")
 
-        # ---- 主战页绑定（仅限可见选召页，重绑成功弹 10s 截图确认） ----
+        # ---- 主战页绑定 ----
         bind_card = make_card(inner, padx=self._s(12), pady=self._s(10))
         bind_card.pack(fill="x", pady=(0, self._s(10)))
         bind_hdr = tk.Frame(bind_card, bg=COLORS["card"])
@@ -711,13 +1049,7 @@ class HubApp:
             bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_MONO, 8), anchor="w", justify="left",
             wraplength=self._s(640),
         )
-        self.sk_bind_info_lbl.pack(fill="x", pady=(0, self._s(3)))
-        tk.Label(
-            bind_card,
-            text="仅绑定当前前台可见的选召页（#quest/supporter…），避免误连后台旧标签页；手动重绑成功后弹窗展示 10 秒截图确认。",
-            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w", justify="left",
-            wraplength=self._s(640),
-        ).pack(fill="x")
+        self.sk_bind_info_lbl.pack(fill="x")
 
         # ---- 自动胜利信 ----
         cheer_card = make_card(inner, padx=self._s(12), pady=self._s(10))
@@ -796,10 +1128,11 @@ class HubApp:
             hdr, text="圣遗物自动强化", bg=COLORS["card"], fg=COLORS["fg"],
             font=(FONT_UI, 10, "bold"),
         ).pack(side="left")
-        tk.Label(
+        self._art_sub_pill = tk.Label(
             hdr, text="独立标签页 · 与战斗/收菜隔离", bg=COLORS["accent_soft"], fg=COLORS["accent_text"],
             font=(FONT_UI, 8), padx=self._s(7), pady=self._s(2),
-        ).pack(side="left", padx=(self._s(8), 0))
+        )
+        self._art_sub_pill.pack(side="left", padx=(self._s(8), 0))
         self.art_badge = tk.Label(
             hdr, text="未绑定", bg=COLORS["red_soft"], fg=COLORS["red_fg"],
             font=(FONT_UI, 8, "bold"), padx=self._s(8), pady=self._s(2),
@@ -809,16 +1142,17 @@ class HubApp:
         # 绑定对象摘要
         self.art_info_lbl = tk.Label(
             card,
-            text="请先在独立 Chrome 标签页打开目标圣遗物（#artifact/detail/…），再点「绑定圣遗物页」（窗口保持未最小化）",
-            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w",
+            text="打开 #artifact/detail/… 后点击「绑定圣遗物页」",
+            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w", justify="left",
         )
         self.art_info_lbl.pack(fill="x", pady=(0, self._s(3)))
 
-        tk.Label(
+        self._art_warn_lbl = tk.Label(
             card,
-            text="提醒：仅开 1 个圣遗物窗口；建议不要同时使用圣遗物强化和副本周回，会导致强化页面因服务器数据刷新而弹窗报错，影响自动化。",
+            text="勿与副本周回同时运行，避免服务端刷新弹窗冲突。",
             bg=COLORS["card"], fg=COLORS["yellow"], font=(FONT_UI, 8), anchor="w", justify="left", wraplength=self._s(640),
-        ).pack(fill="x", pady=(0, self._s(7)))
+        )
+        self._art_warn_lbl.pack(fill="x", pady=(0, self._s(7)))
 
         # 操作按钮行
         brow = tk.Frame(card, bg=COLORS["card"])
@@ -876,9 +1210,11 @@ class HubApp:
             self._art_skill_cards.append({"idx": idx, "row": row, "ring": ring, "lbl": lbl, "pips": pips, "lv": 0})
         self._refresh_art_skill_cards()
 
-        # 策略 + 目标等级行
+        # 策略 + 目标等级行（窄窗自动换行）
         opt_row1 = tk.Frame(card, bg=COLORS["card"])
         opt_row1.pack(fill="x", pady=(0, self._s(6)))
+        self._art_opt1_row1 = opt_row1
+        self._art_opt1_row2 = tk.Frame(card, bg=COLORS["card"])
 
         tk.Label(opt_row1, text="目标等级：", bg=COLORS["card"], fg=COLORS["fg"],
                  font=(FONT_UI, 9)).pack(side="left")
@@ -891,7 +1227,9 @@ class HubApp:
         tlv_cb.pack(side="left", padx=(self._s(2), self._s(12)))
         tlv_cb.bind("<<ComboboxSelected>>", self._on_artifact_target_lv_selected)
 
-        tk.Label(opt_row1, text="分段策略：", bg=COLORS["card"], fg=COLORS["fg"],
+        self._art_strat_grp = tk.Frame(card, bg=COLORS["card"])
+        self._art_strat_grp.pack(in_=opt_row1, side="left")
+        tk.Label(self._art_strat_grp, text="分段策略：", bg=COLORS["card"], fg=COLORS["fg"],
                  font=(FONT_UI, 9)).pack(side="left")
         self._art_strat_label_by_key = {k: lbl for k, lbl in ARTIFACT_STRATEGIES}
         self._art_strat_key_by_label = {lbl: k for k, lbl in ARTIFACT_STRATEGIES}
@@ -900,15 +1238,17 @@ class HubApp:
             value=self._art_strat_label_by_key.get(cur_strat, ARTIFACT_STRATEGIES[0][1])
         )
         strat_cb = ttk.Combobox(
-            opt_row1, textvariable=self._art_strat_var, state="readonly", width=26,
+            self._art_strat_grp, textvariable=self._art_strat_var, state="readonly", width=24,
             values=[lbl for _, lbl in ARTIFACT_STRATEGIES],
         )
         strat_cb.pack(side="left", padx=(self._s(2), 0))
         strat_cb.bind("<<ComboboxSelected>>", self._on_artifact_strategy_selected)
 
-        # 安全保留线 + 通知行
+        # 安全保留线 + 通知行（窄窗自动换行）
         opt_row2 = tk.Frame(card, bg=COLORS["card"])
         opt_row2.pack(fill="x", pady=(0, self._s(6)))
+        self._art_opt2_row1 = opt_row2
+        self._art_opt2_row2 = tk.Frame(card, bg=COLORS["card"])
         self._art_param_vars: dict[str, tk.StringVar] = {}
         for key, lbl_txt in (
             ("artifact_min_cups", "保留武器杯 ≥"),
@@ -934,12 +1274,14 @@ class HubApp:
             ent.bind("<Return>", _save_artp)
             self._art_param_vars[key] = v
 
+        self._art_notify_grp = tk.Frame(card, bg=COLORS["card"])
+        self._art_notify_grp.pack(in_=opt_row2, side="left")
         self._art_win_notify_var = tk.BooleanVar(value=bool(self.config.get("artifact_notify_win", True)))
-        tk.Label(opt_row2, text="Windows 通知", bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8)).pack(
-            side="left", padx=(self._s(4), self._s(4))
+        tk.Label(self._art_notify_grp, text="Windows 通知", bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8)).pack(
+            side="left", padx=(0, self._s(4))
         )
         self.art_win_notify_toggle = ToggleButton(
-            opt_row2,
+            self._art_notify_grp,
             value=self._art_win_notify_var.get(),
             on_toggle=self._on_art_win_notify_toggled,
             width=4,
@@ -948,11 +1290,11 @@ class HubApp:
         self.art_win_notify_toggle.pack(side="left", padx=(0, self._s(10)))
 
         self._art_push_notify_var = tk.BooleanVar(value=bool(self.config.get("artifact_notify_pushdeer", False)))
-        tk.Label(opt_row2, text="远程推送", bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8)).pack(
+        tk.Label(self._art_notify_grp, text="远程推送", bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8)).pack(
             side="left", padx=(0, self._s(4))
         )
         self.art_push_notify_toggle = ToggleButton(
-            opt_row2,
+            self._art_notify_grp,
             value=self._art_push_notify_var.get(),
             on_toggle=self._on_art_push_notify_toggled,
             width=4,
@@ -964,7 +1306,7 @@ class HubApp:
         self.art_status_lbl = tk.Label(
             card,
             text="状态：未绑定圣遗物标签页  |  本轮：强化 0 次 · 重置 0 次 · 耗杯 0 · 耗石 0",
-            bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8), anchor="w",
+            bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8), anchor="w", justify="left",
         )
         self.art_status_lbl.pack(fill="x")
 
@@ -1045,7 +1387,7 @@ class HubApp:
         self._commit_all_settings("artifact")
         ok, msg = self.engine.artifact.bind_artifact_tab()
         if not ok:
-            messagebox.showwarning("绑定圣遗物页", msg)
+            messagebox.showwarning("绑定圣遗物页", msg, parent=self.root)
 
     def _on_unbind_artifact(self) -> None:
         self.engine.artifact.unbind_tab()
@@ -1054,7 +1396,7 @@ class HubApp:
         self._commit_all_settings("artifact")
         ok, msg = self.engine.artifact.start_enhance()
         if not ok:
-            messagebox.showwarning("启动圣遗物强化", msg)
+            messagebox.showwarning("启动圣遗物强化", msg, parent=self.root)
 
     def _on_stop_artifact(self) -> None:
         self.engine.artifact.stop_enhance("手动停止按钮")
@@ -1126,9 +1468,11 @@ class HubApp:
         )
         self.boss_desc_lbl.pack(fill="x", pady=(0, self._s(8)))
 
-        # 添加栏 + 一键抓取当前副本 Boss 名
+        # 添加栏 + 一键抓取当前副本 Boss 名（窄窗自动换行）
         add_row = tk.Frame(boss_card, bg=COLORS["card"])
         add_row.pack(fill="x", pady=(0, self._s(6)))
+        self._boss_add_row1 = add_row
+        self._boss_add_row2 = tk.Frame(boss_card, bg=COLORS["card"])
         self._boss_input_var = tk.StringVar()
         boss_ent = tk.Entry(
             add_row, textvariable=self._boss_input_var,
@@ -1138,12 +1482,10 @@ class HubApp:
         boss_ent.pack(side="left", fill="x", expand=True, ipady=self._s(4), padx=(0, self._s(6)))
         boss_ent.bind("<Return>", lambda _e: self._add_boss_name())
         self._mk_btn(add_row, "添加", "primary", self._add_boss_name).pack(side="left")
-        self._mk_btn(add_row, "一键抓取当前Boss", "teal", self._capture_and_add_boss).pack(
-            side="left", padx=(self._s(6), 0)
-        )
-        self._mk_btn(add_row, "从副本库选择", "blue", self._pick_boss_from_catalog).pack(
-            side="left", padx=(self._s(6), 0)
-        )
+        self._boss_cap_btn = self._mk_btn(boss_card, "一键抓取当前Boss", "teal", self._capture_and_add_boss)
+        self._boss_cap_btn.pack(in_=add_row, side="left", padx=(self._s(6), 0))
+        self._boss_pick_btn = self._mk_btn(boss_card, "从副本库选择", "blue", self._pick_boss_from_catalog)
+        self._boss_pick_btn.pack(in_=add_row, side="left", padx=(self._s(6), 0))
 
         self.boss_capture_hint = tk.Label(
             boss_card, text="", bg=COLORS["card"], fg=COLORS["green_fg"], font=(FONT_UI, 8), anchor="w"
@@ -1222,17 +1564,25 @@ class HubApp:
 
         crow = tk.Frame(cyc_card, bg=COLORS["card"])
         crow.pack(fill="x")
+        self._loop_cyc_row1 = crow
+        self._loop_cyc_row2 = tk.Frame(cyc_card, bg=COLORS["card"])
         self._loop_cycle_vars: dict[str, tk.StringVar] = {}
         for key, lbl in (
             ("loop_cycle_raid_timeout", "战斗页超时"),
             ("loop_cycle_result_timeout", "结算页超时"),
             ("loop_cycle_supporter_timeout", "选人页超时"),
         ):
-            tk.Label(crow, text=lbl, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
+            grp = tk.Frame(cyc_card if key == "loop_cycle_supporter_timeout" else crow, bg=COLORS["card"])
+            if key == "loop_cycle_supporter_timeout":
+                grp.pack(in_=crow, side="left")
+                self._loop_cyc_sup_grp = grp
+            else:
+                grp.pack(side="left")
+            tk.Label(grp, text=lbl, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
             v = tk.StringVar(value=str(self.config.get(key, 60)))
             self._loop_cycle_vars[key] = v
             ent = tk.Entry(
-                crow, textvariable=v, width=5, justify="right",
+                grp, textvariable=v, width=5, justify="right",
                 font=(FONT_MONO, 9),
             )
             style_entry(ent)
@@ -1246,7 +1596,7 @@ class HubApp:
 
             ent.bind("<FocusOut>", _save_cyc)
             ent.bind("<Return>", _save_cyc)
-            tk.Label(crow, text="秒", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(
+            tk.Label(grp, text="秒", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(
                 side="left", padx=(0, self._s(12))
             )
 
@@ -1289,31 +1639,37 @@ class HubApp:
         *,
         quest_only: bool = False,
     ) -> bool:
-        """优先读取本地缓存缩略图并绑定到 target_lbl；缺失时异步原地回填，不重建列表。"""
+        """统一优先使用副本 quest 图，仅在无 quest 图或拉取失败时回退 Boss 头像；异步原地回填不重建列表。"""
         if entry is None:
             return False
         w, h = (px, px) if isinstance(px, int) else (int(px[0]), int(px[1]))
-        if quest_only:
-            if not entry.quest_thumb:
-                return False
+        boss_sz = min(w, h)
+
+        def _fallback_boss() -> None:
+            if quest_only or not entry.boss_img_id or not self._running:
+                return
+            b_key = f"{prefix}:b:{entry.quest_id}:{entry.boss_img_id}:{boss_sz}x{boss_sz}"
+            bp = self.engine.image_cache.get_boss_png(
+                entry.boss_img_id,
+                size=(boss_sz, boss_sz),
+                on_ready=lambda p, lbl=target_lbl, rk=b_key: self._apply_raid_thumb_async(lbl, rk, p, cache_refs),
+            )
+            if bp is not None:
+                self._apply_raid_thumb_async(target_lbl, b_key, bp, cache_refs)
+
+        if entry.quest_thumb:
             ref_key = f"{prefix}:q:{entry.quest_id}:{entry.quest_thumb}:{w}x{h}"
             png_path = self.engine.image_cache.get_quest_png(
                 entry.quest_thumb,
                 size=(w, h),
                 on_ready=lambda p, lbl=target_lbl, rk=ref_key: self._apply_raid_thumb_async(lbl, rk, p, cache_refs),
+                on_fail=_fallback_boss if (not quest_only and entry.boss_img_id) else None,
             )
-        elif entry.boss_img_id:
-            ref_key = f"{prefix}:b:{entry.quest_id}:{entry.boss_img_id}:{w}x{h}"
+        elif (not quest_only) and entry.boss_img_id:
+            ref_key = f"{prefix}:b:{entry.quest_id}:{entry.boss_img_id}:{boss_sz}x{boss_sz}"
             png_path = self.engine.image_cache.get_boss_png(
                 entry.boss_img_id,
-                size=(w, h),
-                on_ready=lambda p, lbl=target_lbl, rk=ref_key: self._apply_raid_thumb_async(lbl, rk, p, cache_refs),
-            )
-        elif entry.quest_thumb:
-            ref_key = f"{prefix}:q:{entry.quest_id}:{entry.quest_thumb}:{w}x{h}"
-            png_path = self.engine.image_cache.get_quest_png(
-                entry.quest_thumb,
-                size=(w, h),
+                size=(boss_sz, boss_sz),
                 on_ready=lambda p, lbl=target_lbl, rk=ref_key: self._apply_raid_thumb_async(lbl, rk, p, cache_refs),
             )
         else:
@@ -1341,7 +1697,7 @@ class HubApp:
                 out.append((
                     name,
                     entry.quest_id,
-                    entry.boss_img_id,
+                    "" if entry.quest_thumb else entry.boss_img_id,
                     entry.quest_thumb,
                     entry.note,
                     entry.aliases[0] if entry.aliases else "",
@@ -1358,26 +1714,38 @@ class HubApp:
             tk.Label(self.boss_list_frame, text="暂无 Boss，请手动添加、一键抓取或「从副本库选择」",
                      bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9), pady=self._s(6)).pack(fill="x")
             return
+        cols = 1 if self._is_compact else 2
         self.boss_list_frame.columnconfigure(0, weight=1, uniform="boss_col")
-        self.boss_list_frame.columnconfigure(1, weight=1, uniform="boss_col")
+        self.boss_list_frame.columnconfigure(1, weight=1 if cols > 1 else 0, uniform="boss_col" if cols > 1 else "")
         gap = self._s(6)
-        icon_px = self._s(28)
+        q_w, q_h = self._s(44), self._s(31)
+        b_sz = self._s(31)
         for idx, name in enumerate(bosses):
-            r, c = divmod(idx, 2)
+            r, c = divmod(idx, cols)
             entry = self.engine.raid_db.find_for_boss_entry(name)
             chip = tk.Frame(
                 self.boss_list_frame, bg=COLORS["surface"], padx=self._s(7), pady=self._s(4),
                 highlightthickness=1, highlightbackground=COLORS["border"],
             )
-            chip.grid(row=r, column=c, sticky="ew", padx=(0, gap) if c == 0 else (0, 0), pady=2)
+            chip.grid(row=r, column=c, sticky="ew", padx=(0, gap) if (cols > 1 and c == 0) else (0, 0), pady=2)
 
-            if entry is not None and (entry.boss_img_id or entry.quest_thumb):
-                ico_box = tk.Frame(chip, bg=COLORS["surface"], width=icon_px, height=icon_px)
+            del_btn = tk.Label(
+                chip, text="×", bg=COLORS["surface"], fg=COLORS["muted"],
+                font=(FONT_UI, 10, "bold"), cursor="hand2", padx=self._s(4),
+            )
+            del_btn.pack(side="right")
+            del_btn.bind("<Button-1>", lambda _e, i=idx: self._remove_boss_name(i))
+            del_btn.bind("<Enter>", lambda _e, b=del_btn: b.configure(fg=COLORS["red_fg"]))
+            del_btn.bind("<Leave>", lambda _e, b=del_btn: b.configure(fg=COLORS["muted"]))
+
+            if entry is not None and (entry.quest_thumb or entry.boss_img_id):
+                iw, ih = (q_w, q_h) if entry.quest_thumb else (b_sz, b_sz)
+                ico_box = tk.Frame(chip, bg=COLORS["surface"], width=iw, height=ih)
                 ico_box.pack(side="left", padx=(0, self._s(6)))
                 ico_box.pack_propagate(False)
                 ico_lbl = tk.Label(ico_box, bg=COLORS["surface"])
                 ico_lbl.place(relx=0.5, rely=0.5, anchor="center")
-                self._bind_raid_thumb_label(entry, ico_lbl, icon_px, self._boss_photo_refs, "boss")
+                self._bind_raid_thumb_label(entry, ico_lbl, (iw, ih), self._boss_photo_refs, "boss")
 
             txt_box = tk.Frame(chip, bg=COLORS["surface"])
             txt_box.pack(side="left", fill="x", expand=True)
@@ -1394,15 +1762,6 @@ class HubApp:
                         txt_box, text=sub, bg=COLORS["surface"], fg=COLORS["muted"],
                         font=(FONT_UI, 7), anchor="w",
                     ).pack(fill="x")
-
-            del_btn = tk.Label(
-                chip, text="×", bg=COLORS["surface"], fg=COLORS["muted"],
-                font=(FONT_UI, 10, "bold"), cursor="hand2", padx=self._s(4),
-            )
-            del_btn.pack(side="right")
-            del_btn.bind("<Button-1>", lambda _e, i=idx: self._remove_boss_name(i))
-            del_btn.bind("<Enter>", lambda _e, b=del_btn: b.configure(fg=COLORS["red_fg"]))
-            del_btn.bind("<Leave>", lambda _e, b=del_btn: b.configure(fg=COLORS["muted"]))
 
     def _pick_boss_from_catalog(self) -> None:
         bosses: list[str] = self.config.get("boss_refresh_list", []) or []
@@ -1515,21 +1874,22 @@ class HubApp:
             return
 
         icon_px = self._s(26)
+        cols = 1 if self._is_compact else 2
         self.skill_list_frame.columnconfigure(0, weight=1, uniform="skill_col")
-        self.skill_list_frame.columnconfigure(1, weight=1, uniform="skill_col")
+        self.skill_list_frame.columnconfigure(1, weight=1 if cols > 1 else 0, uniform="skill_col" if cols > 1 else "")
         gap = self._s(6)
         for idx, item in enumerate(skills):
             aid = str(item.get("ability_id") or "")
             icon_id = str(item.get("icon_id") or "")
             note = str(item.get("note") or item.get("name") or aid)
             enabled = bool(item.get("enabled", True))
-            r, c = divmod(idx, 2)
+            r, c = divmod(idx, cols)
 
             cell = tk.Frame(
                 self.skill_list_frame, bg=COLORS["surface"], padx=self._s(6), pady=self._s(3),
                 highlightthickness=1, highlightbackground=COLORS["border"],
             )
-            cell.grid(row=r, column=c, sticky="ew", padx=(0, gap) if c == 0 else (0, 0), pady=2)
+            cell.grid(row=r, column=c, sticky="ew", padx=(0, gap) if (cols > 1 and c == 0) else (0, 0), pady=2)
 
             # 独立开关
             tb = ToggleButton(
@@ -1632,6 +1992,8 @@ class HubApp:
         sw_grid.pack(fill="x", pady=(0, self._s(4)))
         sw_grid.columnconfigure(0, weight=1, uniform="aj_sw")
         sw_grid.columnconfigure(1, weight=1, uniform="aj_sw")
+        self._aj_sw_grid = sw_grid
+        self._aj_sw_cells: list[tk.Frame] = []
 
         sw_defs = [
             ("河道自动加入 · 总开关", "autojoin_enabled", "aj_enabled_toggle"),
@@ -1647,13 +2009,14 @@ class HubApp:
                 highlightthickness=1, highlightbackground=COLORS["border"],
             )
             cell.grid(row=r, column=c, sticky="ew", padx=(0, gap) if c == 0 else (0, 0), pady=self._s(2))
-            tk.Label(cell, text=title, bg=COLORS["surface"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold")).pack(side="left")
+            self._aj_sw_cells.append(cell)
             btn = ToggleButton(
                 cell, value=bool(self.config.get(key, False)),
                 on_toggle=lambda v, k=key: self.config.set(k, v),
                 width=4,
             )
             btn.pack(side="right")
+            tk.Label(cell, text=title, bg=COLORS["surface"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
             setattr(self, attr, btn)
 
         self._aj_note_expanded = False
@@ -1710,7 +2073,7 @@ class HubApp:
 
         rhdr = tk.Frame(raid_card, bg=COLORS["card"])
         rhdr.pack(fill="x", pady=(0, self._s(6)))
-        tk.Label(rhdr, text="副本筛选与定制化刷新（闭区间：hpMin ≤ HP ≤ hpMax 且 人数 < 上限）",
+        tk.Label(rhdr, text="副本筛选与定制化刷新",
                  bg=COLORS["card"], fg=COLORS["fg"], font=(FONT_UI, 10, "bold")).pack(side="left")
 
         self._aj_edit_idx: int = -1
@@ -1741,9 +2104,11 @@ class HubApp:
         self.aj_add_btn.pack(side="left")
         self.aj_cancel_btn = self._mk_btn(frow, "取消", "secondary", self._cancel_aj_edit)
 
-        # 新增 / 编辑表单行 2：定制化刷新（Q召刷新 + 技能前X次刷新 + 撤退回合 + 最低贡献(万)）
+        # 新增 / 编辑表单行 2：定制化刷新（窄窗自动换行）
         crow = tk.Frame(raid_card, bg=COLORS["card"])
         crow.pack(fill="x", pady=(0, self._s(6)))
+        self._aj_crow1 = crow
+        self._aj_crow2 = tk.Frame(raid_card, bg=COLORS["card"])
         self._aj_summon_ref_val: bool = False
         self._aj_skref_var = tk.StringVar(value="0")
         self._aj_turns_var = tk.StringVar(value="0")
@@ -1762,8 +2127,7 @@ class HubApp:
 
         for lbl, var, unit, w in (
             ("技刷前", self._aj_skref_var, "次", 3),
-            ("撤退回合", self._aj_turns_var, "T", 3),
-            ("最低贡献", self._aj_honor_wan_var, "万", 6),
+            ("撤退", self._aj_turns_var, "T", 3),
         ):
             tk.Label(crow, text=lbl, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
             ent_c = tk.Entry(crow, textvariable=var, width=w, justify="right", font=(FONT_MONO, 9))
@@ -1774,11 +2138,14 @@ class HubApp:
                 side="left", padx=(0, self._s(8))
             )
 
-        tk.Label(
-            crow,
-            text="（0/OFF=不限；撤退需回合与贡献均达标）",
-            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w",
-        ).pack(side="left", fill="x", expand=True)
+        self._aj_honor_grp = tk.Frame(raid_card, bg=COLORS["card"])
+        self._aj_honor_grp.pack(in_=crow, side="left")
+        tk.Label(self._aj_honor_grp, text="最低贡献", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
+        ent_h = tk.Entry(self._aj_honor_grp, textvariable=self._aj_honor_wan_var, width=6, justify="right", font=(FONT_MONO, 9))
+        style_entry(ent_h)
+        ent_h.pack(side="left", padx=(self._s(2), self._s(2)), ipady=self._s(3))
+        ent_h.bind("<Return>", lambda _e: self._submit_aj_raid())
+        tk.Label(self._aj_honor_grp, text="万", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
 
         # 一键抓取 chapterName 行 + 从副本库选择
         cap_row = tk.Frame(raid_card, bg=COLORS["card"])
@@ -1793,7 +2160,7 @@ class HubApp:
         # ---- 3. Slot 1~4 自动刷新 ----
         slot_card = make_card(inner, padx=self._s(12), pady=self._s(10))
         slot_card.pack(fill="x", pady=(0, self._s(10)))
-        tk.Label(slot_card, text="刷不出时自动刷新 Slot（仅激活对应 Slot 且存在相关副本或空列表时刷新）",
+        tk.Label(slot_card, text="Slot 自动刷新",
                  bg=COLORS["card"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold"), anchor="w").pack(fill="x", pady=(0, self._s(6)))
         srow = tk.Frame(slot_card, bg=COLORS["card"])
         srow.pack(fill="x")
@@ -1808,17 +2175,17 @@ class HubApp:
                 on_toggle=lambda v, key=sk: self._toggle_aj_slot(key, v),
                 width=4,
             )
-            b.pack(side="left", padx=(self._s(4), self._s(14)))
+            b.pack(side="left", padx=(self._s(4), self._s(10)))
             self._aj_slot_btns[sk] = b
 
-        # ---- 4. 直前缓冲（防连刷下场卡硬直） ----
+        # ---- 4. 直前缓冲 ----
         lo_card = make_card(inner, padx=self._s(12), pady=self._s(10))
         lo_card.pack(fill="x", pady=(0, self._s(10)))
 
         lo_top = tk.Frame(lo_card, bg=COLORS["card"])
         lo_top.pack(fill="x", pady=(0, self._s(5)))
         tk.Label(
-            lo_top, text="直前缓冲（撤退/战后在战斗页多等片刻再回河道，减少下场卡直前）",
+            lo_top, text="直前缓冲",
             bg=COLORS["card"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold"),
         ).pack(side="left")
         self.aj_lockout_toggle = ToggleButton(
@@ -1831,7 +2198,7 @@ class HubApp:
 
         self._aj_param_vars: dict[str, tk.StringVar] = {}
         lo_row = tk.Frame(lo_card, bg=COLORS["card"])
-        lo_row.pack(fill="x", pady=(0, self._s(3)))
+        lo_row.pack(fill="x")
         for pkey, plbl, unit in (
             ("aj_lockout_transition_sec", "转场抵扣", "s"),
             ("aj_lockout_allow_sec", "允许吃直前", "s"),
@@ -1858,16 +2225,10 @@ class HubApp:
                 side="left", padx=(0, self._s(14))
             )
 
-        tk.Label(
-            lo_card,
-            text="公式：额外等 = max(0, 预估直前 - 已过时间 - 转场抵扣 - 允许吃直前)；调大「允许吃直前」会更早回河道抢房。",
-            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8), anchor="w",
-        ).pack(fill="x")
-
         # ---- 5. 关键定时与兜底超时快捷配置 ----
         tm_card = make_card(inner, padx=self._s(12), pady=self._s(10))
         tm_card.pack(fill="x", pady=(0, self._s(6)))
-        tk.Label(tm_card, text="河道关键时序与终极兜底（完整参数亦同步在「全局设定」）",
+        tk.Label(tm_card, text="河道关键时序与兜底",
                  bg=COLORS["card"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold"), anchor="w").pack(fill="x", pady=(0, self._s(6)))
 
         quick_params = [
@@ -1876,18 +2237,20 @@ class HubApp:
             ("aj_refresh_base", "刷新基础", "ms"),
             ("aj_bp_refill_threshold", "原地补豆BP≤", ""),
             ("aj_traffic_jam_timeout_s", "堵车超时", "s"),
-            ("aj_cycle_raid_timeout", "战斗无心跳/团灭", "s"),
+            ("aj_cycle_raid_timeout", "战斗无心跳", "s"),
         ]
-        prow1 = tk.Frame(tm_card, bg=COLORS["card"])
-        prow1.pack(fill="x", pady=(0, self._s(5)))
-        prow2 = tk.Frame(tm_card, bg=COLORS["card"])
-        prow2.pack(fill="x")
+        tm_grid = tk.Frame(tm_card, bg=COLORS["card"])
+        tm_grid.pack(fill="x")
+        self._aj_tm_groups: list[tk.Frame] = []
         for idx, (pkey, plbl, unit) in enumerate(quick_params):
-            target_row = prow1 if idx < 3 else prow2
-            tk.Label(target_row, text=plbl, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
+            grp = tk.Frame(tm_grid, bg=COLORS["card"])
+            r, c = divmod(idx, 3)
+            grp.grid(row=r, column=c, sticky="w", padx=(0, self._s(12)), pady=(0, self._s(4)))
+            self._aj_tm_groups.append(grp)
+            tk.Label(grp, text=plbl, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
             sv = tk.StringVar(value=str(self.config.get(pkey, 0)))
             self._aj_param_vars[pkey] = sv
-            ent = tk.Entry(target_row, textvariable=sv, width=6, justify="right", font=(FONT_MONO, 9))
+            ent = tk.Entry(grp, textvariable=sv, width=6, justify="right", font=(FONT_MONO, 9))
             style_entry(ent)
             ent.pack(side="left", padx=(self._s(4), self._s(2)), ipady=self._s(3))
 
@@ -1902,9 +2265,8 @@ class HubApp:
 
             ent.bind("<FocusOut>", _save_ajp)
             ent.bind("<Return>", _save_ajp)
-            tk.Label(target_row, text=unit, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(
-                side="left", padx=(0, self._s(12))
-            )
+            if unit:
+                tk.Label(grp, text=unit, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
 
         return frame
 
@@ -1950,6 +2312,7 @@ class HubApp:
                 int(cfg.get("minHonor", 0) or 0),
                 entry.quest_id if entry is not None else "",
                 entry.quest_thumb if entry is not None else "",
+                ("" if entry.quest_thumb else entry.boss_img_id) if entry is not None else "",
                 entry.note if entry is not None else "",
                 (entry.aliases[0] if entry.aliases else "") if entry is not None else "",
             ))
@@ -2005,15 +2368,24 @@ class HubApp:
             bg_widgets: list[tk.Misc] = [tb]
             clickable_widgets: list[tk.Misc] = []
 
+            del_btn = tk.Label(row, text="×", bg=bg, fg=COLORS["muted"], font=(FONT_UI, 11, "bold"),
+                               cursor="hand2", padx=self._s(6))
+            del_btn.pack(side="right")
+            del_btn.bind("<Button-1>", lambda _e, i=idx: self._delete_aj_raid(i))
+            del_btn.bind("<Enter>", lambda _e, b=del_btn: b.configure(fg=COLORS["red_fg"]))
+            del_btn.bind("<Leave>", lambda _e, b=del_btn: b.configure(fg=COLORS["muted"]))
+            bg_widgets.append(del_btn)
+
             entry = self._resolve_aj_catalog_entry(cfg)
-            if entry is not None and entry.quest_thumb:
-                ico_box = tk.Frame(row, bg=bg, width=thumb_w, height=thumb_h, cursor="hand2")
+            if entry is not None and (entry.quest_thumb or entry.boss_img_id):
+                iw = thumb_w if entry.quest_thumb else thumb_h
+                ico_box = tk.Frame(row, bg=bg, width=iw, height=thumb_h, cursor="hand2")
                 ico_box.pack(side="left", padx=(0, self._s(8)))
                 ico_box.pack_propagate(False)
                 ico_lbl = tk.Label(ico_box, bg=bg, cursor="hand2")
                 ico_lbl.place(relx=0.5, rely=0.5, anchor="center")
                 self._bind_raid_thumb_label(
-                    entry, ico_lbl, (thumb_w, thumb_h), self._aj_photo_refs, "aj", quest_only=True
+                    entry, ico_lbl, (iw, thumb_h), self._aj_photo_refs, "aj"
                 )
                 bg_widgets.extend([ico_box, ico_lbl])
                 clickable_widgets.extend([ico_box, ico_lbl])
@@ -2072,14 +2444,6 @@ class HubApp:
 
             for w in clickable_widgets:
                 w.bind("<Button-1>", lambda _e, i=idx: self._enter_aj_edit(i))
-
-            del_btn = tk.Label(row, text="×", bg=bg, fg=COLORS["muted"], font=(FONT_UI, 11, "bold"),
-                               cursor="hand2", padx=self._s(6))
-            del_btn.pack(side="right")
-            del_btn.bind("<Button-1>", lambda _e, i=idx: self._delete_aj_raid(i))
-            del_btn.bind("<Enter>", lambda _e, b=del_btn: b.configure(fg=COLORS["red_fg"]))
-            del_btn.bind("<Leave>", lambda _e, b=del_btn: b.configure(fg=COLORS["muted"]))
-            bg_widgets.append(del_btn)
 
             self._aj_row_refs.append({"row": row, "bg_widgets": bg_widgets})
 
@@ -2278,7 +2642,7 @@ class HubApp:
         # 头部 + 连接状态
         hdr = tk.Frame(body, bg=COLORS["bg"])
         hdr.pack(fill="x", pady=(0, self._s(8)))
-        tk.Label(hdr, text="自动收菜（单 Chrome 后台双标签页结算）", bg=COLORS["bg"], fg=COLORS["fg"],
+        tk.Label(hdr, text="自动收菜", bg=COLORS["bg"], fg=COLORS["fg"],
                  font=(FONT_UI, 12, "bold")).pack(side="left")
         self.ac_conn_badge = tk.Label(
             hdr, text="未连接收菜页", bg=COLORS["red_soft"], fg=COLORS["red_fg"],
@@ -2300,55 +2664,57 @@ class HubApp:
         self.ac_enabled_toggle.pack(side="left", padx=(self._s(4), self._s(18)))
 
         goto_farm = tk.Label(
-            r1, text="前往「肝度统计」配置出货通知 →", bg=COLORS["card"], fg=COLORS["accent_text"],
+            r1, text="出货通知 →", bg=COLORS["card"], fg=COLORS["accent_text"],
             font=(FONT_UI, 9, "bold"), cursor="hand2",
         )
         goto_farm.pack(side="right")
         goto_farm.bind("<Button-1>", lambda _e: self._switch_tab("farm"))
 
         self.ac_route_lbl = tk.Label(
-            ctrl, text="当前收菜页：未绑定（可点击下方按钮在后台新建，或手动新开 #quest/assist/unclaimed）",
-            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_MONO, 9), anchor="w",
+            ctrl, text="当前收菜页：未绑定",
+            bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_MONO, 9), anchor="w", justify="left",
         )
         self.ac_route_lbl.pack(fill="x", pady=(0, self._s(4)))
 
         self.ac_status_lbl = tk.Label(
             ctrl, text="状态：未开启 | 统计：已收菜 0 场 | 冲突恢复 0 次",
-            bg=COLORS["card"], fg=COLORS["yellow"], font=(FONT_UI, 9), anchor="w",
+            bg=COLORS["card"], fg=COLORS["yellow"], font=(FONT_UI, 9), anchor="w", justify="left",
         )
         self.ac_status_lbl.pack(fill="x", pady=(0, self._s(8)))
 
         btn_row = tk.Frame(ctrl, bg=COLORS["card"])
         btn_row.pack(fill="x")
         self._mk_btn(btn_row, "一键新建后台收菜页", "primary", self._on_ac_open_tab).pack(side="left")
-        self._mk_btn(btn_row, "重新查找收菜标签页", "secondary", self._on_ac_rebind_tab).pack(side="left", padx=(self._s(8), 0))
+        self._mk_btn(btn_row, "重新查找收菜页", "secondary", self._on_ac_rebind_tab).pack(side="left", padx=(self._s(8), 0))
         self.ac_action_hint = tk.Label(btn_row, text="", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8))
         self.ac_action_hint.pack(side="left", padx=(self._s(10), 0))
 
         # 2. 参数设置卡片
         cfg_card = make_card(body, padx=self._s(12), pady=self._s(10))
         cfg_card.pack(fill="x", pady=(0, self._s(10)))
-        tk.Label(cfg_card, text="收菜刷新与缓冲节律（点空白或回车自动保存，同步「全局设定」）",
+        tk.Label(cfg_card, text="收菜刷新与缓冲节律",
                  bg=COLORS["card"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold"), anchor="w").pack(fill="x", pady=(0, self._s(6)))
 
         self._ac_param_vars: dict[str, tk.StringVar] = {}
         num_params = [
-            ("ac_refresh_base", "空列表刷新基准", "ms"),
-            ("ac_refresh_range_min", "随机偏移下限", "ms"),
-            ("ac_refresh_range_max", "随机偏移上限", "ms"),
-            ("ac_action_delay_min", "动作延迟下限", "ms"),
-            ("ac_action_delay_max", "动作延迟上限", "ms"),
+            ("ac_refresh_base", "空列表基准", "ms"),
+            ("ac_refresh_range_min", "偏移下限", "ms"),
+            ("ac_refresh_range_max", "偏移上限", "ms"),
+            ("ac_action_delay_min", "延迟下限", "ms"),
+            ("ac_action_delay_max", "延迟上限", "ms"),
         ]
-        p1 = tk.Frame(cfg_card, bg=COLORS["card"])
-        p1.pack(fill="x", pady=(0, self._s(5)))
-        p2 = tk.Frame(cfg_card, bg=COLORS["card"])
-        p2.pack(fill="x")
+        ac_grid = tk.Frame(cfg_card, bg=COLORS["card"])
+        ac_grid.pack(fill="x")
+        self._ac_param_groups: list[tk.Frame] = []
         for idx, (pkey, plbl, unit) in enumerate(num_params):
-            row = p1 if idx < 3 else p2
-            tk.Label(row, text=plbl, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
+            grp = tk.Frame(ac_grid, bg=COLORS["card"])
+            r, c = divmod(idx, 3)
+            grp.grid(row=r, column=c, sticky="w", padx=(0, self._s(10)), pady=(0, self._s(4)))
+            self._ac_param_groups.append(grp)
+            tk.Label(grp, text=plbl, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 9)).pack(side="left")
             sv = tk.StringVar(value=str(self.config.get(pkey, 0)))
             self._ac_param_vars[pkey] = sv
-            ent = tk.Entry(row, textvariable=sv, width=7, justify="right", font=(FONT_MONO, 9))
+            ent = tk.Entry(grp, textvariable=sv, width=7, justify="right", font=(FONT_MONO, 9))
             style_entry(ent)
             ent.pack(side="left", padx=(self._s(4), self._s(2)), ipady=self._s(3))
 
@@ -2363,23 +2729,7 @@ class HubApp:
 
             ent.bind("<FocusOut>", _save_acp)
             ent.bind("<Return>", _save_acp)
-            tk.Label(row, text=unit, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(
-                side="left", padx=(0, self._s(12))
-            )
-
-        # 3. 使用说明卡片
-        tip = make_card(body, padx=self._s(12), pady=self._s(9))
-        tip.pack(fill="x")
-        tk.Label(
-            tip,
-            text=(
-                "使用说明：\n"
-                "• 同一 Chrome 窗口内开两个标签页即可（前台战斗 + 后台 #quest/assist/unclaimed），无需拆窗或另开 Edge。\n"
-                "• 结算结果会自动汇入「肝度统计」（按 raid_id 严格去重），并在命中监控物时触发「出货通知」。\n"
-                "• 发现待结算副本时会立即联动通知主战斗页，避免 BOSS 已被队友打死后主战页继续干等。"
-            ),
-            bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8), justify="left", anchor="w",
-        ).pack(fill="x")
+            tk.Label(grp, text=unit, bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
 
         return frame
 
@@ -2436,7 +2786,7 @@ class HubApp:
     def _populate_settings_panel(self, frame: tk.Frame) -> None:
         hdr = tk.Frame(frame, bg=COLORS["bg"])
         hdr.pack(fill="x", pady=(0, self._s(8)))
-        tk.Label(hdr, text="全局设定（修改后点空白或回车即自动保存并生效）", bg=COLORS["bg"], fg=COLORS["fg"],
+        tk.Label(hdr, text="全局设定", bg=COLORS["bg"], fg=COLORS["fg"],
                  font=(FONT_UI, 11, "bold")).pack(side="left")
         self._mk_btn(hdr, "测试 Telegram", "primary", self._on_test_telegram).pack(side="right", padx=(self._s(6), 0))
         self._mk_btn(hdr, "测试 PushDeer", "secondary", self._on_test_pushdeer).pack(side="right")
@@ -2473,8 +2823,12 @@ class HubApp:
 
         cat_bar = tk.Frame(flt_bar, bg=COLORS["bg"])
         cat_bar.pack(fill="x")
+        self._settings_cat_bar = cat_bar
         self._settings_cat_btns.clear()
-        for grp_name in ["全部", *groups]:
+        self._settings_cat_order: list[str] = ["全部", *groups]
+        self._settings_comboboxes: list[ttk.Combobox] = []
+        self._settings_desc_labels: list[tk.Label] = []
+        for grp_name in self._settings_cat_order:
             short_lbl = grp_name.split("（", 1)[0]
             btn = ModernButton(
                 cat_bar,
@@ -2486,8 +2840,8 @@ class HubApp:
                 pady=self._s(3),
                 radius=self._s(6),
             )
-            btn.pack(side="left", padx=(0, self._s(4)))
             self._settings_cat_btns[grp_name] = btn
+        self._layout_settings_cats()
 
         sf = ScrollableFrame(frame, bg=COLORS["bg"])
         sf.pack(fill="both", expand=True)
@@ -2521,6 +2875,18 @@ class HubApp:
             font=(FONT_UI, 9), pady=self._s(16),
         )
         self._settings_search_var.trace_add("write", lambda *_a: self._apply_settings_filter())
+
+    def _layout_settings_cats(self) -> None:
+        if not hasattr(self, "_settings_cat_order"):
+            return
+        cols = 4 if self._is_compact else 7
+        for idx, grp_name in enumerate(self._settings_cat_order):
+            btn = self._settings_cat_btns.get(grp_name)
+            if btn is None:
+                continue
+            btn.grid_forget()
+            r, c = divmod(idx, cols)
+            btn.grid(row=r, column=c, sticky="w", padx=(0, self._s(4)), pady=(0, self._s(4)))
 
     def _select_settings_group(self, grp_name: str) -> None:
         self._settings_group_filter = grp_name
@@ -2591,10 +2957,11 @@ class HubApp:
             key_by_lbl = {lbl: k for k, lbl in p.choices}
             var = tk.StringVar(value=lbl_by_key.get(str(cur), p.choices[0][1]))
             cb = ttk.Combobox(
-                top, textvariable=var, state="readonly", width=36,
+                top, textvariable=var, state="readonly", width=22 if self._is_compact else 36,
                 values=[lbl for _, lbl in p.choices],
             )
             cb.pack(side="right", padx=(self._s(6), self._s(4)))
+            self._settings_comboboxes.append(cb)
 
             def on_choice(_e=None, param=p, v=var, mp=key_by_lbl) -> None:
                 kval = mp.get(v.get(), param.default)
@@ -2608,7 +2975,7 @@ class HubApp:
                 tk.Label(top, text=p.unit, bg=COLORS["card"], fg=COLORS["muted"],
                          font=(FONT_UI, 9), width=4, anchor="w").pack(side="right")
             var = tk.StringVar(value=str(cur))
-            width = 28 if p.kind == "str" else 10
+            width = 22 if (p.kind == "str" and self._is_compact) else (28 if p.kind == "str" else 10)
             ent = tk.Entry(
                 top, textvariable=var, width=width,
                 font=(FONT_MONO, 9),
@@ -2632,8 +2999,13 @@ class HubApp:
             self._setting_widgets[p.key] = var
 
         if p.desc:
-            tk.Label(row, text=p.desc, bg=COLORS["card"], fg=COLORS["muted"],
-                     font=(FONT_UI, 8), anchor="w").pack(fill="x")
+            d_lbl = tk.Label(
+                row, text=p.desc, bg=COLORS["card"], fg=COLORS["muted"],
+                font=(FONT_UI, 8), anchor="w", justify="left",
+                wraplength=self._s(420 if self._is_compact else 620),
+            )
+            d_lbl.pack(fill="x")
+            self._settings_desc_labels.append(d_lbl)
         return row
 
     def _on_test_pushdeer(self) -> None:
@@ -2642,7 +3014,9 @@ class HubApp:
         def done(ok: bool, msg: str) -> None:
             self.root.after(
                 0,
-                lambda: messagebox.showinfo("PushDeer 测试", msg) if ok else messagebox.showwarning("PushDeer 测试", msg),
+                lambda: messagebox.showinfo("PushDeer 测试", msg, parent=self.root)
+                if ok
+                else messagebox.showwarning("PushDeer 测试", msg, parent=self.root),
             )
 
         self.engine.captcha.test_push(done)
@@ -2664,7 +3038,9 @@ class HubApp:
         def done(ok: bool, msg: str) -> None:
             self.root.after(
                 0,
-                lambda: messagebox.showinfo("Telegram 测试", msg) if ok else messagebox.showwarning("Telegram 测试", msg),
+                lambda: messagebox.showinfo("Telegram 测试", msg, parent=self.root)
+                if ok
+                else messagebox.showwarning("Telegram 测试", msg, parent=self.root),
             )
 
         with_shot = bool(self.config.get("tg_captcha_screenshot", True))
@@ -2679,6 +3055,8 @@ class HubApp:
 
         bar = tk.Frame(frame, bg=COLORS["bg"])
         bar.pack(fill="x", pady=(0, self._s(6)))
+        self._log_bar_row1 = bar
+        self._log_bar_row2 = tk.Frame(frame, bg=COLORS["bg"])
 
         tk.Label(bar, text="Debug:", bg=COLORS["bg"], fg=COLORS["muted"],
                  font=(FONT_UI, 9)).pack(side="left")
@@ -2700,19 +3078,22 @@ class HubApp:
         cb.pack(side="left")
         cb.bind("<<ComboboxSelected>>", lambda _e: self._rebuild_full_log())
 
-        self._mk_btn(bar, "清空", "danger_soft", self._clear_logs).pack(side="right")
-        self._mk_btn(bar, "复制全部", "primary", self._copy_logs).pack(side="right", padx=self._s(6))
-        self._mk_btn(bar, "日志目录", "secondary", self._open_log_dir).pack(side="right")
+        act_grp = tk.Frame(frame, bg=COLORS["bg"])
+        act_grp.pack(in_=bar, side="right")
+        self._log_actions_grp = act_grp
 
+        tk.Label(act_grp, text="自动滚底", bg=COLORS["bg"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
         self.log_autoscroll_toggle = ToggleButton(
-            bar,
+            act_grp,
             value=bool(self._log_autoscroll.get()),
             on_toggle=lambda v: self._log_autoscroll.set(bool(v)),
             width=4,
             font=(FONT_UI, 8, "bold"),
         )
-        self.log_autoscroll_toggle.pack(side="right", padx=(self._s(4), self._s(8)))
-        tk.Label(bar, text="自动滚底", bg=COLORS["bg"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="right")
+        self.log_autoscroll_toggle.pack(side="left", padx=(self._s(4), self._s(8)))
+        self._mk_btn(act_grp, "日志目录", "secondary", self._open_log_dir).pack(side="left")
+        self._mk_btn(act_grp, "复制全部", "primary", self._copy_logs).pack(side="left", padx=self._s(6))
+        self._mk_btn(act_grp, "清空", "danger_soft", self._clear_logs).pack(side="left")
 
         # 第二行：级别筛选胶囊 + 关键字过滤
         bar2 = tk.Frame(frame, bg=COLORS["bg"])
@@ -3115,6 +3496,7 @@ class HubApp:
             stats_tuple, dbg, float_vis, loop_on,
             boss_on, sr_tuple, loop_cyc_on,
             aj_on, aj_vis, aj_ar, aj_fr, aj_stats_tuple, aj_live_tuple, ah_tuple, br_tuple, ac_tuple, art_tuple,
+            self._is_compact,
         )
         if ui_key != self._last_ui_key:
             self._last_ui_key = ui_key
@@ -3125,15 +3507,16 @@ class HubApp:
             elif self.captcha_banner.winfo_ismapped():
                 self.captcha_banner.pack_forget()
 
+            prefix_sk = "" if self._is_compact else "超级按键 · "
             if running and draining:
                 self.sk_dot.configure(fg=COLORS["yellow"])
-                self.sk_status.configure(text=f"超级按键 · 收尾中（{mode_str}）")
+                self.sk_status.configure(text=f"{prefix_sk}收尾中（{mode_str}）")
             elif running:
                 self.sk_dot.configure(fg=COLORS["cyan"] if self.engine.superkey.mode == "full" else COLORS["accent"])
-                self.sk_status.configure(text=f"超级按键 · 运行中（{mode_str}）")
+                self.sk_status.configure(text=f"{prefix_sk}运行中（{mode_str}）")
             else:
                 self.sk_dot.configure(fg=COLORS["muted_dim"])
-                self.sk_status.configure(text="超级按键 · 已停止")
+                self.sk_status.configure(text=f"{prefix_sk}已停止")
 
             # 更新侧栏活跃模块指示点
             dot_colors = {
@@ -3453,6 +3836,7 @@ class HubApp:
             return None
 
         win = tk.Toplevel(self.root)
+        win.withdraw()
         win.title("主战页重绑确认")
         win.configure(bg=COLORS["bg"])
         win.resizable(False, False)
@@ -3506,20 +3890,8 @@ class HubApp:
         self._rebind_preview_photo = photo
         win.protocol("WM_DELETE_WINDOW", self._close_rebind_screenshot_popup)
 
-        win.update_idletasks()
-        pw = win.winfo_reqwidth()
-        ph = win.winfo_reqheight()
-        sw = win.winfo_screenwidth()
-        sh = win.winfo_screenheight()
-        try:
-            rx = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - pw) // 2)
-            ry = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - ph) // 2)
-        except tk.TclError:
-            rx = (sw - pw) // 2
-            ry = (sh - ph) // 2
-        rx = max(20, min(sw - pw - 20, rx))
-        ry = max(20, min(sh - ph - 40, ry))
-        win.geometry(f"+{rx}+{ry}")
+        place_window_near_parent(win, self.root)
+        win.deiconify()
 
         remain = [max(1, int(ttl_s))]
 
@@ -3543,6 +3915,13 @@ class HubApp:
         if not self._running:
             return
         self._running = False
+        if self._resize_after_id is not None:
+            try:
+                self.root.after_cancel(self._resize_after_id)
+            except tk.TclError:
+                pass
+            self._resize_after_id = None
+        self._nav_bubble.destroy()
         self._close_rebind_screenshot_popup()
         self._commit_all_settings()
         try:

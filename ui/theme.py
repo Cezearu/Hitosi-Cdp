@@ -29,6 +29,7 @@ __all__ = [
     "ScrollableFrame",
     "HoverBubble",
     "apply_dark_titlebar",
+    "place_window_near_parent",
     "configure_ttk_theme",
     "make_card",
     "style_entry",
@@ -233,6 +234,102 @@ def apply_dark_titlebar(
         return ok
     except Exception:  # noqa: BLE001
         return False
+
+
+def _monitor_work_area_for_widget(widget: tk.Misc) -> tuple[int, int, int, int] | None:
+    """Windows 多屏工作区查询（零依赖 Win32 API），返回 (left, top, right, bottom)。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        user32 = ctypes.windll.user32
+        hwnd = int(widget.winfo_id())
+        parent = int(user32.GetParent(hwnd) or 0)
+        target_hwnd = parent or hwnd
+        if not target_hwnd:
+            return None
+        hmon = user32.MonitorFromWindow(ctypes.c_void_p(target_hwnd), 2)
+        if not hmon:
+            return None
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not user32.GetMonitorInfoW(ctypes.c_void_p(hmon), ctypes.byref(info)):
+            return None
+        r = info.rcWork
+        return int(r.left), int(r.top), int(r.right), int(r.bottom)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def place_window_near_parent(
+    win: tk.Toplevel,
+    parent: tk.Misc | None,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+) -> tuple[int, int]:
+    """将弹窗居中定位在主窗口/父窗口附近，并钳制在对应显示器工作区内，避免出现在屏幕左上角。"""
+    win.update_idletasks()
+    w = max(1, int(width) if width is not None else int(win.winfo_reqwidth()))
+    h = max(1, int(height) if height is not None else int(win.winfo_reqheight()))
+
+    anchor: tk.Misc | None = None
+    if parent is not None:
+        try:
+            anchor = parent.winfo_toplevel()
+            anchor.update_idletasks()
+        except tk.TclError:
+            anchor = None
+
+    work = _monitor_work_area_for_widget(anchor or win)
+    if work is not None:
+        mon_l, mon_t, mon_r, mon_b = work
+    else:
+        mon_l, mon_t = 0, 0
+        mon_r = max(w + 40, int(win.winfo_screenwidth()))
+        mon_b = max(h + 40, int(win.winfo_screenheight()))
+
+    max_w = max(240, mon_r - mon_l - 24)
+    max_h = max(180, mon_b - mon_t - 24)
+    w = min(w, max_w)
+    h = min(h, max_h)
+
+    px: int | None = None
+    py: int | None = None
+    if anchor is not None:
+        try:
+            aw = int(anchor.winfo_width())
+            ah = int(anchor.winfo_height())
+            ax = int(anchor.winfo_rootx())
+            ay = int(anchor.winfo_rooty())
+            if aw > 40 and ah > 40:
+                px = ax + (aw - w) // 2
+                py = ay + (ah - h) // 2
+        except tk.TclError:
+            pass
+
+    if px is None or py is None:
+        px = mon_l + (mon_r - mon_l - w) // 2
+        py = mon_t + (mon_b - mon_t - h) // 2
+
+    margin = 12
+    px = max(mon_l + margin, min(mon_r - w - margin, px))
+    py = max(mon_t + margin, min(mon_b - h - margin, py))
+
+    if width is not None and height is not None:
+        win.geometry(f"{w}x{h}+{px}+{py}")
+    else:
+        win.geometry(f"+{px}+{py}")
+    return px, py
 
 
 def configure_ttk_theme(root: tk.Misc, scale: float = 1.0) -> None:

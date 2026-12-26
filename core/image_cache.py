@@ -339,6 +339,7 @@ class ImageCache:
         self._pending: set[str] = set()
         self._failed_at: dict[str, float] = {}
         self._callbacks: dict[str, list[Callable[[Path], None]]] = {}
+        self._fail_callbacks: dict[str, list[Callable[[], None]]] = {}
         self._queue: queue.Queue[tuple[str, str, Path, int, int] | None] = queue.Queue()
         self._running = True
         self._workers: list[threading.Thread] = []
@@ -416,11 +417,17 @@ class ImageCache:
         *,
         size: tuple[int, int] = (58, 41),
         on_ready: Callable[[Path], None] | None = None,
+        on_fail: Callable[[], None] | None = None,
     ) -> Path | None:
         url = quest_thumb_url(thumb_id)
         if not url:
+            if on_fail is not None:
+                try:
+                    on_fail()
+                except Exception:  # noqa: BLE001
+                    pass
             return None
-        return self._get_or_fetch("quest", thumb_id, url, size[0], size[1], on_ready)
+        return self._get_or_fetch("quest", thumb_id, url, size[0], size[1], on_ready, on_fail=on_fail)
 
     def get_url_png(
         self,
@@ -443,6 +450,8 @@ class ImageCache:
         w: int,
         h: int,
         on_ready: Callable[[Path], None] | None,
+        *,
+        on_fail: Callable[[], None] | None = None,
     ) -> Path | None:
         dst = self._cache_path(prefix, key, w, h)
         if dst.exists() and dst.stat().st_size > 0:
@@ -453,12 +462,24 @@ class ImageCache:
         with self._lock:
             last_fail = self._failed_at.get(token)
             if last_fail is not None and (now - last_fail) < self.RETRY_COOLDOWN_S:
-                return None
-            if on_ready is not None:
-                self._callbacks.setdefault(token, []).append(on_ready)
-            if token in self._pending:
-                return None
-            self._pending.add(token)
+                failed_cached = True
+            else:
+                failed_cached = False
+                if on_ready is not None:
+                    self._callbacks.setdefault(token, []).append(on_ready)
+                if on_fail is not None:
+                    self._fail_callbacks.setdefault(token, []).append(on_fail)
+                if token in self._pending:
+                    return None
+                self._pending.add(token)
+
+        if failed_cached:
+            if on_fail is not None:
+                try:
+                    on_fail()
+                except Exception:  # noqa: BLE001
+                    pass
+            return None
 
         self._queue.put((token, url, dst, w, h))
         return None
@@ -476,12 +497,19 @@ class ImageCache:
             with self._lock:
                 self._pending.discard(token)
                 cbs = self._callbacks.pop(token, [])
+                fail_cbs = self._fail_callbacks.pop(token, [])
                 if not ok:
                     self._failed_at[token] = time.monotonic()
             if ok and cbs:
                 for cb in cbs:
                     try:
                         cb(dst)
+                    except Exception:  # noqa: BLE001
+                        pass
+            elif (not ok) and fail_cbs:
+                for fcb in fail_cbs:
+                    try:
+                        fcb()
                     except Exception:  # noqa: BLE001
                         pass
 

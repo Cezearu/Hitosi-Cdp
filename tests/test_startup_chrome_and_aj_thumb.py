@@ -70,6 +70,7 @@ class TestChromeLauncherHelpers(unittest.TestCase):
                 "--remote-debugging-port=9222",
                 r"--user-data-dir=C:\Users\chrono\GBFAgent",
                 "--profile-directory=Default",
+                "--disk-cache-size=1073741824",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--new-window",
@@ -145,6 +146,7 @@ class TestStartupChromeBootstrap(unittest.TestCase):
                     "--remote-debugging-port=9222",
                     r"--user-data-dir=C:\Users\chrono\GBFAgent",
                     "--profile-directory=Default",
+                    "--disk-cache-size=1073741824",
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--new-window",
@@ -315,7 +317,7 @@ class TestAutoJoinQuestThumbOnly(unittest.TestCase):
             quest_calls: list[tuple[str, tuple[int, int]]] = []
             boss_calls: list[str] = []
 
-            def fake_get_quest_png(thumb_id: str, *, size=(58, 41), on_ready=None):
+            def fake_get_quest_png(thumb_id: str, *, size=(58, 41), on_ready=None, on_fail=None):
                 quest_calls.append((thumb_id, size))
                 return quest_png if thumb_id == "301061" else None
 
@@ -332,11 +334,12 @@ class TestAutoJoinQuestThumbOnly(unittest.TestCase):
                 boss_calls.clear()
                 app._render_aj_raid_list()  # noqa: SLF001
 
-                # 河道加入必须直接取 quest_thumb（48:34 比例），绝不调用 boss 头像
+                # 有 quest_thumb 的副本（301061）必须用 quest 图（48:34），绝不拉取其 boss 头像；
+                # 仅在无 quest_thumb 时（999901）回退 boss 头像
                 self.assertEqual(len(quest_calls), 1)
                 self.assertEqual(quest_calls[0][0], "301061")
                 self.assertEqual(quest_calls[0][1], (app._s(48), app._s(34)))  # noqa: SLF001
-                self.assertEqual(boss_calls, [])
+                self.assertEqual(boss_calls, ["8888883"])
 
                 # boss_img_id 变动不应改变河道清单展示签名，也不应重建行控件
                 sig_before = app._aj_list_display_sig()  # noqa: SLF001
