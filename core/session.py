@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from typing import Callable
 
 from .cdp import CdpClient, CdpError, discover_target, list_targets
 from .config import ConfigStore
 from .logger import LogBus
+from .recovery import is_browser_error_url, is_crash_cdp_error, is_recoverable_pinned_url
 
 __all__ = ["GbfSession"]
 
@@ -42,8 +44,11 @@ class GbfSession:
         self._pinned_target_id: str = ""
         self._current_url: str = ""
         self._current_hash: str = ""
+        self._crashed: bool = False
+        self._crashed_at: float = 0.0
         self._event_listeners: list[Callable[[dict], None]] = []
         self._hash_listeners: list[Callable[[str, str], None]] = []
+        self._crash_listeners: list[Callable[[str], None]] = []
 
     # ---------------- lock-free / micro-lock properties ----------------
 
@@ -55,6 +60,28 @@ class GbfSession:
     def connected(self) -> bool:
         c = self._client
         return c is not None and c.alive
+
+    @property
+    def crashed(self) -> bool:
+        return self._crashed
+
+    def mark_crashed(self, reason: str = "") -> None:
+        with self._state_lock:
+            was = self._crashed
+            self._crashed = True
+            self._crashed_at = time.monotonic()
+            listeners = list(self._crash_listeners) if not was else []
+        if not was and listeners:
+            for fn in listeners:
+                try:
+                    fn(reason or "crashed")
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def clear_crashed(self) -> None:
+        with self._state_lock:
+            self._crashed = False
+            self._crashed_at = 0.0
 
     @property
     def target_id(self) -> str:
@@ -102,6 +129,11 @@ class GbfSession:
             if fn not in self._hash_listeners:
                 self._hash_listeners.append(fn)
 
+    def add_crash_listener(self, fn: Callable[[str], None]) -> None:
+        with self._state_lock:
+            if fn not in self._crash_listeners:
+                self._crash_listeners.append(fn)
+
     # ---------------- lifecycle ----------------
 
     def ensure_connected(self) -> CdpClient:
@@ -127,10 +159,17 @@ class GbfSession:
             try:
                 client.connect(timeout=8.0)
                 # 注意：此处完全不持有 _state_lock，cdp-reader 可自由派发事件不死锁
-                client.call("Runtime.enable", timeout=5)
+                # 先启 Page 与 Inspector（由 Browser 进程托管，渲染进程已崩溃时也能收到状态）
                 client.call("Page.enable", timeout=5)
+                try:
+                    client.call("Inspector.enable", timeout=3)
+                except (CdpError, OSError):
+                    pass
+                client.call("Runtime.enable", timeout=5)
                 client.call("Network.enable", {"maxPostDataSize": 65536}, timeout=5)
-            except Exception:
+            except Exception as exc:
+                if is_crash_cdp_error(exc):
+                    self.mark_crashed(str(exc))
                 client.close()
                 raise
 
@@ -141,6 +180,8 @@ class GbfSession:
             with self._state_lock:
                 self._client = client
                 self._target_id = target_id
+                self._crashed = False
+                self._crashed_at = 0.0
                 if init_url:
                     self._current_url = init_url
                     init_hash = ("#" + init_url.split("#", 1)[1]) if "#" in init_url else ""
@@ -180,7 +221,7 @@ class GbfSession:
             for t in all_targets:
                 if str(t.get("id", "")) == pinned:
                     t_url = str(t.get("url", "") or "").strip()
-                    if not t_url or t_url == "about:blank":
+                    if is_recoverable_pinned_url(t_url):
                         return t
                     break
             # 被钉住的标签页已关闭或离开目标站点，清除钉住标记回退自动匹配
@@ -195,6 +236,79 @@ class GbfSession:
                 return chosen
             raise CdpError(f"未找到符合 [{self.role}] 角色的 Chrome 标签页（共 {len(targets)} 个 GBF 页）")
         return targets[0]
+
+    def recover_crashed_page(
+        self,
+        *,
+        fallback_url: str = "",
+        ignore_cache: bool = False,
+        reason: str = "",
+    ) -> bool:
+        """通过 Browser 进程托管的 Page.reload / Page.navigate 复活崩溃或错页目标。
+
+        在 Chrome 渲染进程崩溃（Aw, Snap!）后，Runtime.enable/evaluate 会失败，
+        但直接向该 target 发送 Page.reload 可由 Browser 进程拉起新渲染进程并重载原页面。
+        复活后会主动断开旧连接，确保下一拍 ensure_connected 重新完整初始化所有 CDP 域。
+        """
+        with self._connect_lock:
+            cur_url = self._current_url
+            c = self._client
+            if c is not None and c.alive:
+                try:
+                    if fallback_url and is_browser_error_url(cur_url):
+                        c.call("Page.navigate", {"url": fallback_url}, timeout=8.0)
+                    else:
+                        c.call("Page.reload", {"ignoreCache": bool(ignore_cache)}, timeout=8.0)
+                    self.clear_crashed()
+                    self.close()
+                    self.log.warn(
+                        self._log_module,
+                        f"已通过 CDP 复活崩溃/异常页面 [{self.role}]"
+                        + (f"（{reason}）" if reason else ""),
+                    )
+                    return True
+                except (CdpError, OSError) as exc:
+                    self.log.debug(self._log_module, f"在现有会话上复活页面失败，尝试直连目标重载: {exc}")
+                    self.close()
+
+            endpoint = str(self.config.get("cdp_endpoint", "http://127.0.0.1:9222"))
+            url_match = str(self.config.get("url_match", "granbluefantasy"))
+            try:
+                target = self._pick_target(endpoint, url_match)
+            except (CdpError, OSError) as exc:
+                self.log.debug(self._log_module, f"复活页面未找到目标 [{self.role}]: {exc}")
+                return False
+
+            ws_url = str(target.get("webSocketDebuggerUrl") or "")
+            if not ws_url:
+                return False
+            t_url = str(target.get("url", "") or "").strip()
+            temp = CdpClient(ws_url, recv_timeout=3.0)
+            try:
+                temp.connect(timeout=6.0)
+                try:
+                    temp.call("Page.enable", timeout=3.0)
+                except (CdpError, OSError):
+                    pass
+                if fallback_url and is_recoverable_pinned_url(t_url):
+                    temp.call("Page.navigate", {"url": fallback_url}, timeout=8.0)
+                else:
+                    temp.call("Page.reload", {"ignoreCache": bool(ignore_cache)}, timeout=8.0)
+                self.clear_crashed()
+                self.log.warn(
+                    self._log_module,
+                    f"已直连目标复活崩溃/异常页面 [{self.role}] {str(target.get('id', ''))[:12]}…"
+                    + (f"（{reason}）" if reason else ""),
+                )
+                return True
+            except (CdpError, OSError) as exc:
+                self.log.warn(self._log_module, f"复活崩溃页面失败 [{self.role}]: {exc}")
+                return False
+            finally:
+                try:
+                    temp.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def close(self) -> None:
         with self._state_lock:
@@ -271,7 +385,10 @@ class GbfSession:
         method = msg.get("method", "")
         params = msg.get("params") or {}
 
-        if method == "Page.navigatedWithinDocument":
+        if method == "Inspector.targetCrashed":
+            self.log.warn(self._log_module, f"检测到页面渲染进程崩溃 (Inspector.targetCrashed) [{self.role}]")
+            self.mark_crashed("Inspector.targetCrashed")
+        elif method == "Page.navigatedWithinDocument":
             url = params.get("url")
             if url:
                 self.update_location(url=str(url))
@@ -280,7 +397,10 @@ class GbfSession:
             if not frame.get("parentId"):
                 url = frame.get("url")
                 if url:
-                    self.update_location(url=str(url))
+                    u_str = str(url)
+                    if not is_browser_error_url(u_str):
+                        self.clear_crashed()
+                    self.update_location(url=u_str)
 
         with self._state_lock:
             listeners = list(self._event_listeners)

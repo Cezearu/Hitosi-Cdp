@@ -5,13 +5,17 @@
   2. PushDeer 与 Telegram 可独立启用或同时并存，单个通道异常互不影响；
   3. Telegram 支持可选代理（如 http://127.0.0.1:7890，留空走系统代理/TUN）；
   4. Telegram 支持纯文本（sendMessage）与附带图片（sendPhoto multipart/form-data），
+     遇 TLS/网络瞬断（如 SSL UNEXPECTED_EOF）或 429/5xx 自动短退避重试，
      图片发送失败时自动降级为纯文本推送，确保告警不丢失；
   5. 所有日志与返回消息均自动对 Bot Token / PushDeer Key 脱敏。
 """
 
 from __future__ import annotations
 
+import http.client
 import json
+import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -74,6 +78,26 @@ def _build_opener(proxy_url: str) -> urllib.request.OpenerDirector:
             urllib.request.ProxyHandler({"http": proxy, "https": proxy})
         )
     return urllib.request.build_opener()
+
+
+_RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _is_retryable_tg_error(exc: Exception) -> bool:
+    """判断 Telegram 请求异常是否属于可重试的瞬态网络/服务端故障。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        return int(getattr(exc, "code", 0) or 0) in _RETRYABLE_HTTP_CODES
+    return isinstance(
+        exc,
+        (
+            urllib.error.URLError,
+            ssl.SSLError,
+            http.client.HTTPException,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+        ),
+    )
 
 
 def _extract_tg_error(raw: str) -> str:
@@ -171,6 +195,9 @@ def load_telegram_credentials(config: ConfigStore) -> dict[str, str]:
 class RemoteNotifier:
     """统一远程通知分发器（PushDeer + Telegram）。"""
 
+    TG_TEXT_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0)
+    TG_PHOTO_RETRY_DELAYS: tuple[float, ...] = (1.0,)
+
     def __init__(self, config: ConfigStore, logger: LogBus) -> None:
         self.config = config
         self.log = logger
@@ -213,6 +240,7 @@ class RemoteNotifier:
         chat_id: str,
         text: str,
         timeout: float = 10.0,
+        retry_delays: Iterable[float] | None = None,
     ) -> tuple[bool, str]:
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         payload = json.dumps(
@@ -223,34 +251,55 @@ class RemoteNotifier:
             },
             ensure_ascii=False,
         ).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(raw or "{}")
-            if isinstance(data, dict) and data.get("ok") is True:
-                return True, "Telegram 推送成功"
-            return False, redact_secret(f"Telegram 返回异常: {_extract_tg_error(raw)}", token)
-        except urllib.error.HTTPError as exc:
-            body = ""
+        delays = tuple(self.TG_TEXT_RETRY_DELAYS if retry_delays is None else retry_delays)
+        total_attempts = 1 + len(delays)
+
+        for attempt in range(1, total_attempts + 1):
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             try:
-                body = exc.read().decode("utf-8", errors="replace")
-            except Exception:  # noqa: BLE001
-                pass
-            finally:
+                with opener.open(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw or "{}")
+                if isinstance(data, dict) and data.get("ok") is True:
+                    if attempt > 1:
+                        return True, f"Telegram 推送成功（第 {attempt} 次重试恢复）"
+                    return True, "Telegram 推送成功"
+                return False, redact_secret(f"Telegram 返回异常: {_extract_tg_error(raw)}", token)
+            except urllib.error.HTTPError as exc:
+                body = ""
                 try:
-                    exc.close()
+                    body = exc.read().decode("utf-8", errors="replace")
                 except Exception:  # noqa: BLE001
                     pass
-            detail = _extract_tg_error(body) if body else str(exc)
-            return False, redact_secret(f"Telegram 推送失败: {detail}", token)
-        except Exception as exc:  # noqa: BLE001
-            return False, redact_secret(f"Telegram 推送失败: {exc}", token)
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                detail = _extract_tg_error(body) if body else str(exc)
+                err_msg = redact_secret(f"Telegram 推送失败: {detail}", token)
+                if attempt < total_attempts and _is_retryable_tg_error(exc):
+                    delay = max(0.0, float(delays[attempt - 1]))
+                    self.log.warn("Notify", f"{err_msg}，{delay:.1f}s 后重试（{attempt}/{total_attempts}）")
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                return False, err_msg
+            except Exception as exc:  # noqa: BLE001
+                err_msg = redact_secret(f"Telegram 推送失败: {exc}", token)
+                if attempt < total_attempts and _is_retryable_tg_error(exc):
+                    delay = max(0.0, float(delays[attempt - 1]))
+                    self.log.warn("Notify", f"{err_msg}，{delay:.1f}s 后重试（{attempt}/{total_attempts}）")
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                return False, err_msg
+        return False, "Telegram 推送失败"
 
     def _tg_post_photo(
         self,
@@ -262,6 +311,7 @@ class RemoteNotifier:
         filename: str = "captcha.jpg",
         mime: str = "image/jpeg",
         timeout: float = 15.0,
+        retry_delays: Iterable[float] | None = None,
     ) -> tuple[bool, str]:
         url = f"https://api.telegram.org/bot{token}/sendPhoto"
         body, content_type = encode_multipart(
@@ -271,34 +321,55 @@ class RemoteNotifier:
             },
             files=[("photo", filename, photo, mime)],
         )
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": content_type},
-            method="POST",
-        )
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(raw or "{}")
-            if isinstance(data, dict) and data.get("ok") is True:
-                return True, "Telegram 推送成功（含截图）"
-            return False, redact_secret(f"Telegram 图片推送异常: {_extract_tg_error(raw)}", token)
-        except urllib.error.HTTPError as exc:
-            body_text = ""
+        delays = tuple(self.TG_PHOTO_RETRY_DELAYS if retry_delays is None else retry_delays)
+        total_attempts = 1 + len(delays)
+
+        for attempt in range(1, total_attempts + 1):
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": content_type},
+                method="POST",
+            )
             try:
-                body_text = exc.read().decode("utf-8", errors="replace")
-            except Exception:  # noqa: BLE001
-                pass
-            finally:
+                with opener.open(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw or "{}")
+                if isinstance(data, dict) and data.get("ok") is True:
+                    if attempt > 1:
+                        return True, f"Telegram 推送成功（含截图，第 {attempt} 次重试恢复）"
+                    return True, "Telegram 推送成功（含截图）"
+                return False, redact_secret(f"Telegram 图片推送异常: {_extract_tg_error(raw)}", token)
+            except urllib.error.HTTPError as exc:
+                body_text = ""
                 try:
-                    exc.close()
+                    body_text = exc.read().decode("utf-8", errors="replace")
                 except Exception:  # noqa: BLE001
                     pass
-            detail = _extract_tg_error(body_text) if body_text else str(exc)
-            return False, redact_secret(f"Telegram 图片推送失败: {detail}", token)
-        except Exception as exc:  # noqa: BLE001
-            return False, redact_secret(f"Telegram 图片推送失败: {exc}", token)
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                detail = _extract_tg_error(body_text) if body_text else str(exc)
+                err_msg = redact_secret(f"Telegram 图片推送失败: {detail}", token)
+                if attempt < total_attempts and _is_retryable_tg_error(exc):
+                    delay = max(0.0, float(delays[attempt - 1]))
+                    self.log.warn("Notify", f"{err_msg}，{delay:.1f}s 后重试（{attempt}/{total_attempts}）")
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                return False, err_msg
+            except Exception as exc:  # noqa: BLE001
+                err_msg = redact_secret(f"Telegram 图片推送失败: {exc}", token)
+                if attempt < total_attempts and _is_retryable_tg_error(exc):
+                    delay = max(0.0, float(delays[attempt - 1]))
+                    self.log.warn("Notify", f"{err_msg}，{delay:.1f}s 后重试（{attempt}/{total_attempts}）")
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                return False, err_msg
+        return False, "Telegram 图片推送失败"
 
     def telegram_status_summary(self) -> tuple[bool, str]:
         """返回用于 UI 展示的脱敏凭据状态（绝不包含明文 Token）。"""

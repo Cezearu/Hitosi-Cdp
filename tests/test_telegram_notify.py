@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import ssl
 import sys
 import tempfile
 import threading
@@ -290,6 +291,152 @@ class TelegramNotifyTests(unittest.TestCase):
         farm.on_api_json(make_ev("88002"))
         push_mock.assert_called_once()
         self.assertEqual(push_mock.call_args.kwargs.get("channels"), ("pushdeer", "telegram"))
+
+    def test_telegram_text_retries_on_transient_ssl_and_5xx(self) -> None:
+        self._write_toml_secrets(token="777:RETRY_SECRET", chat_id="20002")
+        self.cfg.set("tg_enabled", True)
+        notifier = RemoteNotifier(self.cfg, self.log)
+
+        # 1. 首次遭遇 SSL UNEXPECTED_EOF，第 2 次重试成功，日志不泄漏 token
+        attempts = {"n": 0}
+
+        class _FlakySslOpener:
+            def open(self, req, timeout=10):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise urllib.error.URLError(ssl.SSLEOFError(8, "EOF occurred in violation of protocol"))
+                return _DummyResponse({"ok": True, "result": {"message_id": 10}})
+
+        sleeps: list[float] = []
+        with (
+            patch("core.notifier._build_opener", return_value=_FlakySslOpener()),
+            patch("core.notifier.time.sleep", side_effect=sleeps.append),
+        ):
+            ok, msg = notifier.send_telegram_sync("[Hitosi-出货] 26.12.27，大巴蓝箱出金，36蓝箱")
+            self.assertTrue(ok)
+            self.assertIn("Telegram 推送成功", msg)
+            self.assertEqual(attempts["n"], 2)
+            self.assertEqual(sleeps, [1.0])
+
+        # 2. HTTP 502 / 429 也会重试，第 3 次成功
+        attempts["n"] = 0
+        sleeps.clear()
+
+        class _Flaky5xxOpener:
+            def open(self, req, timeout=10):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 502, "Bad Gateway", hdrs=None, fp=io.BytesIO(b"Bad Gateway")  # type: ignore[arg-type]
+                    )
+                if attempts["n"] == 2:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 429, "Too Many Requests", hdrs=None, fp=io.BytesIO(b'{"ok":false,"error_code":429,"description":"Too Many Requests"}')  # type: ignore[arg-type]
+                    )
+                return _DummyResponse({"ok": True})
+
+        with (
+            patch("core.notifier._build_opener", return_value=_Flaky5xxOpener()),
+            patch("core.notifier.time.sleep", side_effect=sleeps.append),
+        ):
+            ok, msg = notifier.send_telegram_sync("[Hitosi-出货] 5xx恢复测试")
+            self.assertTrue(ok)
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(sleeps, [1.0, 2.0])
+
+        # 3. 持续断流耗尽 3 次后返回失败
+        attempts["n"] = 0
+        sleeps.clear()
+
+        class _AlwaysFailSslOpener:
+            def open(self, req, timeout=10):
+                attempts["n"] += 1
+                raise urllib.error.URLError(ssl.SSLEOFError(8, "UNEXPECTED_EOF_WHILE_READING"))
+
+        with (
+            patch("core.notifier._build_opener", return_value=_AlwaysFailSslOpener()),
+            patch("core.notifier.time.sleep", side_effect=sleeps.append),
+        ):
+            ok, msg = notifier.send_telegram_sync("[Hitosi-出货] 持续失败")
+            self.assertFalse(ok)
+            self.assertIn("Telegram 推送失败", msg)
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(sleeps, [1.0, 2.0])
+
+        # 4. 永久性 HTTP 401/403/400 不重试（仅请求 1 次）
+        attempts["n"] = 0
+        sleeps.clear()
+
+        class _AuthFailOpener:
+            def open(self, req, timeout=10):
+                attempts["n"] += 1
+                raise urllib.error.HTTPError(
+                    req.full_url, 401, "Unauthorized", hdrs=None, fp=io.BytesIO(b'{"ok":false,"error_code":401,"description":"Unauthorized"}')  # type: ignore[arg-type]
+                )
+
+        with (
+            patch("core.notifier._build_opener", return_value=_AuthFailOpener()),
+            patch("core.notifier.time.sleep", side_effect=sleeps.append),
+        ):
+            ok, msg = notifier.send_telegram_sync("[Hitosi-出货] 鉴权错误")
+            self.assertFalse(ok)
+            self.assertEqual(attempts["n"], 1)
+            self.assertEqual(sleeps, [])
+
+        for entry in self.log.snapshot():
+            self.assertNotIn("RETRY_SECRET", entry.message)
+
+    def test_telegram_photo_retries_transient_ssl_before_fallback(self) -> None:
+        self._write_toml_secrets(token="666:PHOTO_SECRET", chat_id="30003")
+        self.cfg.set("tg_enabled", True)
+        notifier = RemoteNotifier(self.cfg, self.log)
+
+        calls: list[str] = []
+        sleeps: list[float] = []
+
+        class _FlakyPhotoOpener:
+            def open(self, req, timeout=10):
+                calls.append(req.full_url.rsplit("/", 1)[-1])
+                if len(calls) == 1:
+                    raise urllib.error.URLError(ssl.SSLEOFError(8, "UNEXPECTED_EOF_WHILE_READING"))
+                return _DummyResponse({"ok": True})
+
+        with (
+            patch("core.notifier._build_opener", return_value=_FlakyPhotoOpener()),
+            patch("core.notifier.time.sleep", side_effect=sleeps.append),
+        ):
+            ok, msg = notifier.send_telegram_sync("[Hitosi-Loop]弹验证码啦！", photo=b"\xff\xd8\xffIMG")
+            self.assertTrue(ok)
+            self.assertIn("含截图", msg)
+            self.assertEqual(calls, ["sendPhoto", "sendPhoto"])
+            self.assertEqual(sleeps, [1.0])
+
+        # 图片连续 2 次瞬断后降级纯文本，且纯文本首次瞬断后重试成功
+        calls.clear()
+        sleeps.clear()
+
+        class _PhotoFailThenFlakyTextOpener:
+            def open(self, req, timeout=10):
+                ep = req.full_url.rsplit("/", 1)[-1]
+                calls.append(ep)
+                if ep == "sendPhoto":
+                    raise urllib.error.URLError(ssl.SSLEOFError(8, "UNEXPECTED_EOF_WHILE_READING"))
+                if calls.count("sendMessage") == 1:
+                    raise urllib.error.URLError(ssl.SSLEOFError(8, "UNEXPECTED_EOF_WHILE_READING"))
+                return _DummyResponse({"ok": True})
+
+        with (
+            patch("core.notifier._build_opener", return_value=_PhotoFailThenFlakyTextOpener()),
+            patch("core.notifier.time.sleep", side_effect=sleeps.append),
+        ):
+            ok, msg = notifier.send_telegram_sync("[Hitosi-Loop]弹验证码啦！", photo=b"\xff\xd8\xffIMG")
+            self.assertTrue(ok)
+            self.assertIn("降级", msg)
+            self.assertEqual(calls, ["sendPhoto", "sendPhoto", "sendMessage", "sendMessage"])
+            self.assertEqual(sleeps, [1.0, 1.0])
+
+        for entry in self.log.snapshot():
+            self.assertNotIn("PHOTO_SECRET", entry.message)
 
 
 if __name__ == "__main__":

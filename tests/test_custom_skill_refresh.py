@@ -152,8 +152,9 @@ class CustomAndSkillRefreshTests(unittest.TestCase):
         contribution: float = 0.0,
         has_win: bool = False,
         turn: int | None = None,
+        scenario: list[dict] | None = None,
     ) -> BattleActionEvent:
-        scen = []
+        scen = list(scenario) if scenario else []
         if contribution:
             scen.append({"cmd": "contribution", "amount": contribution})
         if has_win:
@@ -256,6 +257,68 @@ class CustomAndSkillRefreshTests(unittest.TestCase):
         self.cfg.set("skill_refresh_in_autojoin", True)
         self._emit_action("ability", ability_id="8000")
         self.assertEqual([m for m, _ in self.fake.calls], ["Page.reload"])
+
+    def test_fc_and_zosimos_fixed_switches(self) -> None:
+        self._emit_start()
+        self.cfg.set("skill_refresh_enabled", True)
+        self.cfg.set("skill_refresh_fc_enabled", False)
+        self.cfg.set("skill_refresh_zosimos_enabled", False)
+        self.loop_locked = True
+
+        # 1. FC 刷新开关关闭时不刷，开启后 FC 收包立即 F5（WIN 除外，录制态不误录）
+        self._emit_action("fc")
+        self.assertEqual(self.fake.calls, [])
+
+        self.cfg.set("skill_refresh_fc_enabled", True)
+        self._emit_action("fc")
+        self.assertEqual([m for m, _ in self.fake.calls], ["Page.reload"])
+
+        self.fake.calls.clear()
+        self.sr._last_reload_at = 0.0  # noqa: SLF001
+        self._emit_action("fc", has_win=True)
+        self.assertEqual(self.fake.calls, [])
+
+        # 录制态放 FC 既不刷也不把 FC 录进技能表
+        self.sr.start_recording(timeout_s=30.0)
+        self._emit_action("fc")
+        self.assertTrue(self.sr.is_recording)
+        self.assertEqual(self.cfg.get("skill_refresh_list", []), [])
+        self.sr.stop_recording("")
+
+        # 2. 暗书3技刷新：第 1/2 技（74581/74582）不误刷，第 3 技触发 カイロクメタIII / 74583 立即刷
+        self.cfg.set("skill_refresh_zosimos_enabled", True)
+        self.sr._last_reload_at = 0.0  # noqa: SLF001
+        self._emit_action(
+            "ability",
+            ability_id="204202",
+            scenario=[
+                {"cmd": "ability", "name": "エーテルブラストIV＋"},
+                {"cmd": "message", "data": {"player": [[{"pos": 0, "status": "74582", "text": "カイロクメタ"}]]}},
+            ],
+        )
+        self.assertEqual(self.fake.calls, [])
+
+        self._emit_action(
+            "ability",
+            ability_id="8001",
+            scenario=[
+                {"cmd": "ability", "name": "ハイチェイサー"},
+                {"cmd": "message", "data": {"player": [[{"pos": 0, "status": "74583", "text": "カイロクメタ"}]]}},
+                {"cmd": "ability", "name": "カイロクメタIII"},
+            ],
+        )
+        self.assertEqual([m for m, _ in self.fake.calls], ["Page.reload"])
+
+        # 暗书3技开关关闭时不刷
+        self.fake.calls.clear()
+        self.sr._last_reload_at = 0.0  # noqa: SLF001
+        self.cfg.set("skill_refresh_zosimos_enabled", False)
+        self._emit_action(
+            "ability",
+            ability_id="8001",
+            scenario=[{"cmd": "ability", "name": "カイロクメタIII"}],
+        )
+        self.assertEqual(self.fake.calls, [])
 
     # ---------------- 3. 河道定制化刷新：大巴 1召+1技 1T ≥140万 + 防双刷仲裁 ----------------
 

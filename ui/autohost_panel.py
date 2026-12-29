@@ -563,7 +563,6 @@ class AutoHostPanel(tk.Frame):
         self._compact_mode = compact_b
         wrap = max(self._s(260), (content_w - self._s(64)) if content_w > 0 else self._s(440 if compact_b else 640))
         try:
-            self.summary_lbl.configure(wraplength=wrap)
             self.feedback_lbl.configure(wraplength=wrap)
             self.jam_live_lbl.configure(wraplength=wrap)
         except tk.TclError:
@@ -623,12 +622,6 @@ class AutoHostPanel(tk.Frame):
         )
         self.status_badge.pack(side="right")
 
-        self.summary_lbl = tk.Label(
-            ctrl_card, text="今日进度：--",
-            bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 9), anchor="w", justify="left",
-        )
-        self.summary_lbl.pack(fill="x", pady=(0, self._s(8)))
-
         btn_row = tk.Frame(ctrl_card, bg=COLORS["card"])
         btn_row.pack(fill="x", pady=(0, self._s(8)))
         self._btn_row1 = btn_row
@@ -660,6 +653,20 @@ class AutoHostPanel(tk.Frame):
         self.sr_toggle.pack(side="right")
         tk.Label(
             sw_row, text="自发期间启用特定技能刷新",
+            bg=COLORS["surface"], fg=COLORS["fg"], font=(FONT_UI, 8, "bold"), anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+
+        inherit_row = tk.Frame(ctrl_card, bg=COLORS["surface"], padx=self._s(9), pady=self._s(6), highlightthickness=1, highlightbackground=COLORS["border"])
+        inherit_row.pack(fill="x", pady=(self._s(6), 0))
+        self.inherit_timer_toggle = ToggleButton(
+            inherit_row,
+            value=bool(self.config.get("autohost_inherit_sk_timer", False)),
+            on_toggle=lambda v: self.config.set("autohost_inherit_sk_timer", bool(v)),
+            width=4,
+        )
+        self.inherit_timer_toggle.pack(side="right")
+        tk.Label(
+            inherit_row, text="时长继承",
             bg=COLORS["surface"], fg=COLORS["fg"], font=(FONT_UI, 8, "bold"), anchor="w",
         ).pack(side="left", fill="x", expand=True)
 
@@ -1043,29 +1050,24 @@ class AutoHostPanel(tk.Frame):
         summary = self.autohost.get_summary()
         jam_cnt, jam_th, jam_win = self.autojoin.get_jam_window_status()
         sr_on = bool(self.config.get("autohost_skill_refresh_enabled", False))
+        inherit_on = bool(self.config.get("autohost_inherit_sk_timer", False))
         jam_on = bool(self.config.get("autohost_jam_trigger_enabled", False))
         v_fb = (self.autohost.verify_feedback, self.autohost.verify_feedback_ok)
         active_qid = summary["active_quest_id"] if summary["active"] else ""
 
         header_key = (
-            summary["day"],
-            summary["done_quests"],
-            summary["total_enabled"],
-            summary["eligible_quests"],
-            summary["unverified_quests"],
-            summary["total_runs"],
             summary["active"],
             summary["paused"],
             summary["run_mode"],
             summary["paused_run_mode"],
             summary["phase"],
             summary["wiped_jam_quest_id"],
-            summary["status_text"],
             jam_cnt,
             jam_th,
             jam_win,
             self.autohost.stats["jam_triggers"],
             sr_on,
+            inherit_on,
             jam_on,
             self._feedback_text,
             self._feedback_ok,
@@ -1109,14 +1111,8 @@ class AutoHostPanel(tk.Frame):
                 if self.abort_jam_btn.winfo_ismapped():
                     self.abort_jam_btn.pack_forget()
 
-            self.summary_lbl.configure(
-                text=(
-                    f"游戏日 {summary['day']}（04:00重置） |  已完成 {summary['done_quests']}/{summary['total_enabled']} 个副本  "
-                    f"|  待执行 {summary['eligible_quests']}  |  待核对 {summary['unverified_quests']}  "
-                    f"|  今日累计 {summary['total_runs']} 场  |  {summary['status_text']}"
-                )
-            )
             self.sr_toggle.set_value(sr_on)
+            self.inherit_timer_toggle.set_value(inherit_on)
             self.jam_toggle.set_value(jam_on)
             self.jam_live_lbl.configure(
                 text=f"当前堵车窗口：{jam_cnt}/{jam_th} 次（最近 {jam_win} 分钟）  |  累计插播：{self.autohost.stats['jam_triggers']} 次"

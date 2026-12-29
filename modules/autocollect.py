@@ -26,6 +26,7 @@ from core.cdp import CdpError, create_target, list_targets
 from core.config import ConfigStore
 from core.logger import LogBus
 from core.network_bus import NetworkBus
+from core.recovery import ReloadBackoff, classify_gbf_popup, is_browser_error_url, is_crash_cdp_error
 from core.session import GbfSession
 
 __all__ = ["AutoCollectModule", "DETECT_COLLECT_JS", "select_collect_target"]
@@ -47,16 +48,57 @@ DETECT_COLLECT_JS = r"""
       && (el.offsetParent !== null || el.getClientRects().length > 0);
   };
 
+  const browserError = (
+    location.protocol === 'chrome-error:' ||
+    href.indexOf('chrome-error://') === 0 ||
+    !!document.querySelector('#main-frame-error, .neterror, #sub-frame-error') ||
+    (document.readyState === 'complete' &&
+      !document.querySelector('#wrapper, .contents, .cnt-global-header, #cnt-global-header') &&
+      /\b(502|503|504)\b|bad gateway|service unavailable|gateway time-?out/i.test((document.body && document.body.innerText) || ''))
+  );
+
+  let popupHeader = '';
+  let popupBody = '';
   let conflict = false;
   for (const el of document.querySelectorAll('.prt-popup-header')) {
-    if (vis(el) && (el.textContent || '').indexOf('処理待機中') !== -1) {
-      conflict = true;
-      break;
+    if (vis(el)) {
+      const hdr = (el.textContent || '').trim();
+      const root = el.closest('.popup-view-root, .pop-usual') || el.parentElement;
+      const bodyEl = root ? root.querySelector('.prt-popup-body, .txt-popup-body') : null;
+      const bodyTxt = bodyEl ? (bodyEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      if (!popupHeader && !popupBody) {
+        popupHeader = hdr;
+        popupBody = bodyTxt;
+      }
+      if (hdr.indexOf('処理待機中') !== -1 || bodyTxt.indexOf('処理待機中') !== -1) {
+        conflict = true;
+        popupHeader = hdr;
+        popupBody = bodyTxt;
+        break;
+      }
+    }
+  }
+  if (!popupHeader && !popupBody) {
+    for (const root of document.querySelectorAll('.pop-usual.pop-show, .popup-view-root .pop-show')) {
+      if (vis(root)) {
+        const bodyEl = root.querySelector('.prt-popup-body, .txt-popup-body');
+        const bodyTxt = bodyEl ? (bodyEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+        if (bodyTxt) {
+          const hdrEl = root.querySelector('.prt-popup-header');
+          popupHeader = hdrEl ? (hdrEl.textContent || '').trim() : '';
+          popupBody = bodyTxt;
+          if (popupHeader.indexOf('処理待機中') !== -1 || bodyTxt.indexOf('処理待機中') !== -1) {
+            conflict = true;
+          }
+          break;
+        }
+      }
     }
   }
 
   let firstRaidId = '';
   let unclaimedCount = 0;
+  let listReady = false;
   const unclaimedIds = [];
   const unclaimedMeta = [];
   if (hash.indexOf('#quest/assist/unclaimed') !== -1) {
@@ -93,6 +135,13 @@ DETECT_COLLECT_JS = r"""
     if (unclaimedIds.length > 0) {
       firstRaidId = unclaimedIds[0];
     }
+    const loadingEl = document.querySelector('#loading, .prt-loading');
+    const isLoading = !!(loadingEl && vis(loadingEl));
+    const hasListDom = !!(
+      unclaimedIds.length > 0 ||
+      document.querySelector('.prt-list-top, .cnt-assist, .txt-empty, .prt-empty, .txt-lead, .prt-assist-list, .lis-empty')
+    );
+    listReady = (document.readyState === 'complete') && hasListDom && !isLoading;
   }
 
   let isEmpty = false;
@@ -106,11 +155,15 @@ DETECT_COLLECT_JS = r"""
   return JSON.stringify({
     hash,
     href,
+    browserError,
+    popupHeader,
+    popupBody,
     conflict,
     firstRaidId,
     unclaimedIds,
     unclaimedMeta,
     unclaimedCount,
+    listReady,
     isEmpty,
     hasBackBtn,
   });
@@ -138,11 +191,11 @@ def select_collect_target(targets: list[dict], *, main_target_id: str = "") -> d
 class AutoCollectModule:
     CONFLICT_COOLDOWN_S = 3.5
     RESULT_FALLBACK_TIMEOUT_S = 12.0
-    MIN_WAKE_INTERVAL_S = 2.5
-    MIN_RELOAD_INTERVAL_S = 4.0
-    EMPTY_RECONCILE_SETTLE_S = 3.0
-    FAST_POLL_MIN_S = 4.5
-    FAST_POLL_MAX_S = 6.5
+    MIN_WAKE_INTERVAL_S = 6.5
+    MIN_RELOAD_INTERVAL_S = 6.5
+    EMPTY_RECONCILE_SETTLE_S = 5.0
+    FAST_POLL_MIN_S = 6.5
+    FAST_POLL_MAX_S = 8.5
 
     def __init__(
         self,
@@ -182,7 +235,7 @@ class AutoCollectModule:
         self.last_url: str = ""
         self.unclaimed_count: int = 0
         self.status_text: str = "未启动"
-        self.stats = {"collected": 0, "conflicts": 0}
+        self.stats = {"collected": 0, "conflicts": 0, "recoveries": 0}
 
         # 内部节拍状态
         self._busy = False
@@ -198,6 +251,9 @@ class AutoCollectModule:
         self._result_200_for_hash: str = ""
         self._last_err_log: float = 0.0
         self._eval_fails: int = 0
+        self._recovery_backoff = ReloadBackoff()
+        self._expect_unclaimed_after_recovery_until: float = 0.0
+        self._last_maint_log_at: float = 0.0
 
         self.config.subscribe(self._on_config_changed)
 
@@ -399,28 +455,87 @@ class AutoCollectModule:
             self.log.warn("AutoCollect", f"Page.navigate 失败 ({reason}): {exc}")
             return False
 
-    def _reload(self, reason: str) -> bool:
+    def _reload(self, reason: str, *, ignore_cache: bool = False) -> bool:
         try:
             client = self.session.ensure_connected()
             with self._lock:
                 self._last_reload_at = time.monotonic()
-            client.call("Page.reload", {"ignoreCache": False}, timeout=8.0)
-            self.log.debug("AutoCollect", f"reload ({reason})")
+            client.call("Page.reload", {"ignoreCache": bool(ignore_cache)}, timeout=8.0)
+            self.log.debug("AutoCollect", f"reload ({reason}, ignoreCache={ignore_cache})")
             return True
         except (CdpError, OSError) as exc:
             self.log.warn("AutoCollect", f"Page.reload 失败 ({reason}): {exc}")
             return False
+
+    def _auto_recovery_enabled(self) -> bool:
+        return bool(self.config.get("auto_page_recovery", True))
+
+    def _recover_collect_page(
+        self,
+        reason: str,
+        *,
+        ignore_cache: bool = False,
+        use_crash_recovery: bool = False,
+        navigate_unclaimed: bool = False,
+        async_exec: bool = False,
+    ) -> bool:
+        """后台收菜页崩溃 / 浏览器错页 / 版本更新或通信错误弹窗的统一退避自愈。"""
+        if not self.enabled or not self._auto_recovery_enabled() or self.captcha.is_active:
+            return False
+        now = time.monotonic()
+        if not self._recovery_backoff.can_attempt(now):
+            remain = self._recovery_backoff.seconds_until_next(now)
+            self.status_text = f"异常待恢复（{remain:.0f}s 后重试）"
+            return False
+
+        attempt = self._recovery_backoff.record_attempt(now)
+        self._next_refresh_at = None
+        self._expect_unclaimed_after_recovery_until = now + 25.0
+        self.status_text = f"收菜页自愈恢复中（第 {attempt} 次）…"
+
+        def run_recovery() -> bool:
+            ok = False
+            try:
+                if use_crash_recovery:
+                    ok = self.session.recover_crashed_page(
+                        fallback_url=self.unclaimed_url,
+                        ignore_cache=ignore_cache,
+                        reason=f"{reason} (第 {attempt} 次)",
+                    )
+                elif navigate_unclaimed:
+                    self.log.warn("AutoCollect", f"检测到{reason} → 导航回未领取列表恢复 (第 {attempt} 次)")
+                    ok = self._navigate(self.unclaimed_url, reason=f"自愈回未领取:{reason}")
+                else:
+                    self.log.warn(
+                        "AutoCollect",
+                        f"检测到{reason} → 自动刷新恢复"
+                        f"{' (ignoreCache)' if ignore_cache else ''} (第 {attempt} 次)",
+                    )
+                    ok = self._reload(f"自愈刷新:{reason}", ignore_cache=ignore_cache)
+                if ok:
+                    self.stats["recoveries"] = self.stats.get("recoveries", 0) + 1
+            finally:
+                if async_exec:
+                    self._busy = False
+            return ok
+
+        if async_exec:
+            self._busy = True
+            threading.Thread(target=run_recovery, name="ac-recover", daemon=True).start()
+            return True
+        return run_recovery()
 
     def step_once(self) -> None:
         """执行单次探测与状态推进。"""
         info = self.session.eval_json(DETECT_COLLECT_JS, timeout=4.0)
         h = str(info.get("hash", "") or "")
         href = str(info.get("href", "") or "")
+        is_browser_err = bool(info.get("browserError", False)) or is_browser_error_url(href)
         self.last_hash = h
-        if href:
+        if href and not is_browser_err:
             self.last_url = href
             self.session.update_location(url=href)
-        else:
+        elif not is_browser_err:
             self.session.update_location(hash_str=h)
         if _UNCLAIMED_HASH in h:
             self.unclaimed_count = int(info.get("unclaimedCount", 0) or 0)
@@ -441,8 +556,41 @@ class AutoCollectModule:
 
         now = time.monotonic()
 
-        # 优先级 1：冲突弹窗「処理待機中」自动 F5 恢复
-        if info.get("conflict"):
+        # 优先级 0：浏览器错误页（断网 / chrome-error:// / 502 / 503）自动拉回未领取列表
+        if is_browser_err:
+            nav_back = is_browser_error_url(href) or ("granbluefantasy" not in href.lower())
+            self._recover_collect_page(
+                f"浏览器错误页({href or 'unknown'})",
+                navigate_unclaimed=nav_back,
+                async_exec=True,
+            )
+            return
+
+        # 优先级 1：弹窗统一分类（画像認証冻结 / 维护不硬刷 / 版本更新强制刷新 / 処理待機中 / 通信错误）
+        popup_hdr = str(info.get("popupHeader", "") or "")
+        popup_body = str(info.get("popupBody", "") or "")
+        pop_kind = classify_gbf_popup(popup_hdr, popup_body)
+        if pop_kind == "captcha":
+            self.status_text = "验证码冻结中"
+            self._next_refresh_at = None
+            return
+        if pop_kind == "maintenance":
+            self._next_refresh_at = None
+            self.status_text = "游戏维护中，暂缓刷新"
+            if now - self._last_maint_log_at >= 60.0:
+                self._last_maint_log_at = now
+                self.log.warn("AutoCollect", f"检测到游戏维护提示（{popup_hdr or popup_body[:30]}），暂缓刷新")
+            return
+        if pop_kind == "version_update":
+            self._recover_collect_page(
+                f"版本更新弹窗({popup_hdr or popup_body[:24]})",
+                ignore_cache=True,
+                async_exec=True,
+            )
+            return
+
+        # 冲突弹窗「処理待機中」自动 F5 恢复
+        if info.get("conflict") or pop_kind == "conflict":
             if now - self._last_conflict_at >= self.CONFLICT_COOLDOWN_S:
                 self._last_conflict_at = now
                 self._next_refresh_at = None
@@ -462,8 +610,18 @@ class AutoCollectModule:
                 threading.Thread(target=do_conflict_reload, name="ac-conflict", daemon=True).start()
             return
 
+        if pop_kind == "network_error":
+            self._recover_collect_page(
+                f"通信错误弹窗({popup_hdr or popup_body[:24]})",
+                ignore_cache=False,
+                async_exec=True,
+            )
+            return
+
         # 优先级 2：未领取列表页（#quest/assist/unclaimed）
         if _UNCLAIMED_HASH in h:
+            self._recovery_backoff.note_healthy(now)
+            self._expect_unclaimed_after_recovery_until = 0.0
             self._result_hash_seen = ""
             unclaimed_ids: list[str] = [str(x) for x in (info.get("unclaimedIds") or []) if x]
             first_rid = str(info.get("firstRaidId") or (unclaimed_ids[0] if unclaimed_ids else ""))
@@ -501,9 +659,11 @@ class AutoCollectModule:
                 threading.Thread(target=do_enter, name="ac-enter", daemon=True).start()
                 return
 
-            # 列表为空且页面已稳定渲染（距上次刷新/跳回 ≥ 3s）→ 通知河道模块清理超限残留幽灵记录
+            # 列表为空且页面已稳定渲染（DOM 就绪且距上次刷新/跳回 ≥ 5s）→ 通知河道模块清理超限残留幽灵记录
+            list_ready = bool(info.get("listReady", True))
             if (
                 self._on_unclaimed_empty is not None
+                and list_ready
                 and self._last_reload_at > 0.0
                 and (now - self._last_reload_at) >= self.EMPTY_RECONCILE_SETTLE_S
                 and self._empty_reconciled_at != self._last_reload_at
@@ -537,6 +697,8 @@ class AutoCollectModule:
 
         # 优先级 3：结算结果页（#result_multi/...，排除手动翻看的历史详情页 #result_multi/detail/）
         if _RESULT_MULTI_HASH in h and _RESULT_DETAIL_HASH not in h:
+            self._recovery_backoff.note_healthy(now)
+            self._expect_unclaimed_after_recovery_until = 0.0
             self._next_refresh_at = None
             if self._result_hash_seen != h:
                 self._result_hash_seen = h
@@ -582,6 +744,19 @@ class AutoCollectModule:
                 self.status_text = "等待结算内容加载…"
             return
 
+        # 刚经历自愈刷新后若被游戏重定向至 #top / #mypage / 空 hash，自动拉回未领取列表
+        if (
+            now < self._expect_unclaimed_after_recovery_until
+            and self._auto_recovery_enabled()
+            and (not h or h in ("#top", "#mypage", "#error") or h.startswith("#top/"))
+        ):
+            self._recover_collect_page(
+                f"自愈后重定向({h or '/'})",
+                navigate_unclaimed=True,
+                async_exec=True,
+            )
+            return
+
         # 其它页面：静默停止刷新，绝不抢占用户手动浏览
         self._next_refresh_at = None
         self._result_hash_seen = ""
@@ -596,6 +771,11 @@ class AutoCollectModule:
                 time.sleep(0.5)
                 continue
 
+            if self.enabled and not self.captcha.is_active and self.session.crashed:
+                recovered = self._recover_collect_page("渲染进程崩溃", use_crash_recovery=True)
+                time.sleep(1.0 if recovered else 0.8)
+                continue
+
             try:
                 self.session.ensure_connected()
                 self.step_once()
@@ -604,14 +784,30 @@ class AutoCollectModule:
                 msg = str(exc)[:140] or exc.__class__.__name__
                 if self.session.connected:
                     self._eval_fails += 1
-                    if self._eval_fails >= 5:
-                        self.log.warn("AutoCollect", f"收菜页连续探测失败（{msg}），重置连接…")
-                        self.session.close()
+                    crash_hit = self.session.crashed or (self._eval_fails >= 3 and is_crash_cdp_error(exc))
+                    if crash_hit or self._eval_fails >= 5:
+                        recovered = self._recover_collect_page(
+                            f"探测无响应/崩溃({msg})",
+                            use_crash_recovery=True,
+                        )
+                        if not recovered:
+                            self.log.warn("AutoCollect", f"收菜页连续探测失败（{msg}），重置连接…")
+                            self.session.close()
                         self._eval_fails = 0
                         self._reset_timers()
-                    time.sleep(0.5)
+                        time.sleep(1.0 if recovered else 0.5)
+                    else:
+                        time.sleep(0.5)
                 else:
                     self.last_hash = ""
+                    if (
+                        self.enabled
+                        and not self.captcha.is_active
+                        and (self.session.crashed or (self.session.pinned_target_id and is_crash_cdp_error(exc)))
+                    ):
+                        if self._recover_collect_page(f"收菜页已崩溃({msg})", use_crash_recovery=True):
+                            time.sleep(1.0)
+                            continue
                     self.status_text = "未找到收菜页（请新建或打开 #quest/assist/unclaimed）"
                     if self.enabled and time.monotonic() - self._last_err_log > 20.0:
                         self._last_err_log = time.monotonic()

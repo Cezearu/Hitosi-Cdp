@@ -112,6 +112,8 @@ PARAM_DEFS: list[ParamDef] = [
              desc="启动时若未检测到可用 GBF 主战页，自动拉起带调试端口的 Chrome 实例并绑定主战页"),
     ParamDef("auto_open_collect_tab", "连接与调试", "自动启动后顺便新建收菜页", "bool", True,
              desc="自动启动并绑定主战页后，在后台新建并绑定收菜页（#quest/assist/unclaimed）"),
+    ParamDef("auto_page_recovery", "连接与调试", "崩溃/错页/版本更新自动刷新恢复", "bool", True,
+             desc="检测到页面渲染崩溃、浏览器断网错页或 GBF 版本更新弹窗时自动刷新恢复（验证码与维护页绝不误刷）"),
     ParamDef("chrome_exe_path", "连接与调试", "Chrome 可执行文件路径", "str", "",
              desc="留空自动检测系统 Chrome（如 C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe）"),
     ParamDef("chrome_user_data_dir", "连接与调试", "Chrome 用户数据目录", "str", str(Path.home() / "GBFAgent"),
@@ -225,6 +227,8 @@ PARAM_DEFS: list[ParamDef] = [
     ParamDef("aj_supporter_popup_delay_max", "河道自动加入参数", "选人页弹窗处理延迟上限", "int", 280, 0, 3000, "ms"),
     ParamDef("aj_traffic_jam_timeout_s", "河道自动加入参数", "堵车(3本上限)超时", "int", 180, 10, 600, "s",
              desc="同时参战 3 本上限弹窗出现后，等待此秒数仍未进本则自动回河道"),
+    ParamDef("aj_repair_jam_delay_s", "河道自动加入参数", "堵车修车前缓冲等待", "int", 8, 0, 60, "s",
+             desc="修车模式遇到 3 本上限弹窗后，先等待此秒数给后台收菜自然腾位，仍堵车再切入最早在途本修车"),
     ParamDef("aj_cycle_raid_timeout", "河道自动加入参数", "战斗页无心跳/团灭超时", "int", 120, 5, 1800, "s",
              desc="战斗页无真实活动（回合/Boss血量/角色HP均不变）或1号位HP=0持续超此时长则回河道"),
     ParamDef("aj_bp_refill_threshold", "河道自动加入参数", "河道原地补豆 BP 阈值", "int", 2, 0, 99, "",
@@ -287,6 +291,20 @@ PARAM_DEFS: list[ParamDef] = [
              desc="收到 normal_attack_result 等完整回包并写盘后，自动触发 F5 刷新的最小随机延迟"),
     ParamDef("br_reload_delay_max", "高难战斗录制", "拿完数据后 F5 延迟上限", "int", 180, 0, 3000, "ms",
              desc="收到 normal_attack_result 等完整回包并写盘后，自动触发 F5 刷新的最大随机延迟"),
+
+    # ---- 手机 SkyLeap 公网/局域网 HTTPS 录像同步 ----
+    ParamDef("mobile_sync_enabled", "手机 SkyLeap 同步", "启用手机录像接收服务", "bool", True,
+             desc="自动在后台监听 HTTPS 端口，接收手机端 SkyLeap 上传的高难录像并生成战报与回测"),
+    ParamDef("mobile_sync_bind", "手机 SkyLeap 同步", "监听地址", "str", "0.0.0.0",
+             desc="0.0.0.0 允许局域网与路由器公网转发访问；仅本机调试可填 127.0.0.1"),
+    ParamDef("mobile_sync_port", "手机 SkyLeap 同步", "监听端口", "int", 8098, 1024, 65535, "",
+             desc="默认 8098（避开 VideoDL 的 8099）；路由器做公网端口转发（如 44498->8098）即可外网直传"),
+    ParamDef("mobile_sync_token", "手机 SkyLeap 同步", "独立鉴权 Token", "str", "",
+             desc="留空则自动复用工作区 config.toml 中与 VideoDL 一致的账号密码（支持 Token 或 账号:密码）"),
+    ParamDef("mobile_sync_tls_cert", "手机 SkyLeap 同步", "TLS 证书路径", "str", "",
+             desc="留空自动使用工作区 certs/fullchain.pem（cezearu.top）"),
+    ParamDef("mobile_sync_tls_key", "手机 SkyLeap 同步", "TLS 私钥路径", "str", "",
+             desc="留空自动使用工作区 certs/privkey.pem"),
 ]
 
 PARAM_MAP: dict[str, ParamDef] = {p.key: p for p in PARAM_DEFS}
@@ -309,15 +327,18 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     # 全局进场 Boss 刷新
     "boss_refresh_enabled": False,
     "boss_refresh_list": list(DEFAULT_BOSS_LIST),
-    # 特定技能刷新（周回助手默认生效，可开关同步用于河道）
+    # 特定技能刷新（周回助手默认生效，可开关同步用于河道；含固定长动画快捷开关）
     "skill_refresh_enabled": False,
     "skill_refresh_in_autojoin": False,
+    "skill_refresh_fc_enabled": False,
+    "skill_refresh_zosimos_enabled": False,
     "skill_refresh_list": [],
     # 河道加入（Phase 3）
     "autojoin_enabled": False,
     "autojoin_visible": True,
     "autojoin_auto_return": True,
     "autojoin_fast_refresh": False,
+    "autojoin_repair_mode": False,
     "aj_lockout_buffer_enabled": True,
     "autojoin_raid_configs": [dict(x) for x in DEFAULT_AJ_RAIDS],
     "autojoin_slot_refresh": {"slot1": False, "slot2": False, "slot3": False, "slot4": False},
@@ -330,6 +351,7 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     # 自动自发（每日自发清单 + 河道堵车联动 + 自动放野）
     "autohost_items": [],
     "autohost_skill_refresh_enabled": False,
+    "autohost_inherit_sk_timer": False,
     "autohost_jam_trigger_enabled": False,
     # 肝度统计 & 出货通知（双标签页汇总，Windows 通知 + PushDeer + Telegram）
     "drop_notify_win_enabled": True,
@@ -384,6 +406,8 @@ class ConfigStore:
                     raise ValueError(f"配置文件顶层应为 JSON 对象，实际为 {type(raw).__name__}")
                 for k, v in raw.items():
                     self._data[k] = self._coerce(k, v)
+                if self._data.get("autojoin_repair_mode") and self._data.get("autohost_jam_trigger_enabled"):
+                    self._data["autojoin_repair_mode"] = False
             except Exception as exc:  # noqa: BLE001
                 bak = backup_corrupt_file(self.path)
                 bak_note = f"，原文件已备份至 {bak.name}" if bak is not None else ""
@@ -566,6 +590,7 @@ class ConfigStore:
             return val
 
     def set(self, key: str, value: Any, *, persist: bool = True) -> Any:
+        extra_notifies: list[tuple[str, Any]] = []
         with self._lock:
             val = self._coerce(key, value)
             old = self._data.get(key)
@@ -575,6 +600,13 @@ class ConfigStore:
                 self._data[key] = dict(val)
             else:
                 self._data[key] = val
+            # 严格互斥：河道修车模式 <-> 堵车自动自发插播
+            if key == "autojoin_repair_mode" and bool(val) and bool(self._data.get("autohost_jam_trigger_enabled", False)):
+                self._data["autohost_jam_trigger_enabled"] = False
+                extra_notifies.append(("autohost_jam_trigger_enabled", False))
+            elif key == "autohost_jam_trigger_enabled" and bool(val) and bool(self._data.get("autojoin_repair_mode", False)):
+                self._data["autojoin_repair_mode"] = False
+                extra_notifies.append(("autojoin_repair_mode", False))
             if persist:
                 self.save()
             listeners = list(self._listeners)
@@ -582,6 +614,12 @@ class ConfigStore:
             for fn in listeners:
                 try:
                     fn(key, val)
+                except Exception:  # noqa: BLE001
+                    pass
+        for ek, ev in extra_notifies:
+            for fn in listeners:
+                try:
+                    fn(ek, ev)
                 except Exception:  # noqa: BLE001
                     pass
         return val

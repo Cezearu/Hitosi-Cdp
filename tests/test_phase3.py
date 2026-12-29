@@ -408,8 +408,12 @@ class Phase3Tests(unittest.TestCase):
         self.assertEqual(reloads, [])
         self.assertEqual(navs, ["https://gbf.game.mbga.jp/#quest/assist"])
 
-    def test_traffic_jam_early_return_after_three_settled_raids(self) -> None:
-        """堵车等待 180s 触发后，后台收菜页累计结算满 3 场（按 raidId 去重，仅计 stage='result'）→ 提前结束堵车直接回河道。"""
+    def test_traffic_jam_early_return_on_slot_freed(self) -> None:
+        """堵车等待 180s 触发后：
+        1) 快照 < 3 场时，unclaimed 阶段不误触发，后台收菜完成 1 场结算（stage='result'）即释放空位提前回河道；
+        2) 快照 == 3 场时，快照内任 1 场结算完成（活跃降至 2/3）即提前回河道；
+        3) 快照 == 5 场（含 2 场堵车前已死）时，清完前 2 场不误返，清第 3 场降至 2/3 时立刻回河道。
+        """
         sup_hash = "#quest/supporter_raid/999001/301061/1/3/0/7"
         sup_url = f"https://gbf.game.mbga.jp/{sup_hash}"
         self.fake.cur_hash = sup_hash
@@ -418,7 +422,7 @@ class Phase3Tests(unittest.TestCase):
         # 即使关闭 autojoin_auto_return，堵车机制仍应生效
         self.cfg.set("autojoin_auto_return", False)
 
-        # 触发堵车倒计时
+        # 场景 1：无活跃快照时，unclaimed 不放行，结算 1 场即回河道
         self.aj.on_page_info({
             "page": "supporter",
             "hash": sup_hash,
@@ -428,24 +432,60 @@ class Phase3Tests(unittest.TestCase):
         })
         self.assertIsNotNone(self.aj._traffic_jam_since)  # noqa: SLF001
 
-        # unclaimed 阶段只代表看到未领取列表，不计入结算完成
         self.aj.on_external_raid_finished("111", "unclaimed")
-        self.aj.on_external_raid_finished("222", "unclaimed")
-        self.aj.on_external_raid_finished("333", "unclaimed")
         self.assertEqual(self.fake.calls, [])
 
-        # result 阶段第 1、2 场（含重复 raidId 去重测试）→ 仍保持等待
         self.aj.on_external_raid_finished("111", "result")
-        self.aj.on_external_raid_finished("111", "result")
-        self.aj.on_external_raid_finished("222", "result")
-        self.assertEqual(self.fake.calls, [])
-        self.assertIsNotNone(self.aj._traffic_jam_since)  # noqa: SLF001
-
-        # 第 3 场结算完成 → 立即提前结束堵车等待并返回河道
-        self.aj.on_external_raid_finished("333", "result")
         self.assertIsNone(self.aj._traffic_jam_since)  # noqa: SLF001
         navs = [p.get("url", "") for m, p in self.fake.calls if m == "Page.navigate"]
         self.assertEqual(navs, ["https://gbf.game.mbga.jp/#quest/assist"])
+
+        # 场景 2：活跃池满 3 场 → 结算快照内 1 场即降至 2/3 提前回河道
+        self.nav.cancel_pending()
+        self.fake.calls.clear()
+        for rid in ("20001", "20002", "20003"):
+            self.aj._mark_assist_raid_active(rid)  # noqa: SLF001
+        sup_hash2 = "#quest/supporter_raid/999002/301061/1/3/0/7"
+        sup_url2 = f"https://gbf.game.mbga.jp/{sup_hash2}"
+        self.fake.cur_hash = sup_hash2
+        self.sess.update_location(url=sup_url2)
+        self.aj.on_page_info({
+            "page": "supporter",
+            "hash": sup_hash2,
+            "href": sup_url2,
+            "popupHeader": "マルチバトル",
+            "popupBody": "同時に参加できるマルチバトルは3つまでです",
+        })
+        self.aj.on_external_raid_finished("20001", "result")
+        self.assertIsNone(self.aj._traffic_jam_since)  # noqa: SLF001
+        navs2 = [p.get("url", "") for m, p in self.fake.calls if m == "Page.navigate"]
+        self.assertEqual(navs2, ["https://gbf.game.mbga.jp/#quest/assist"])
+
+        # 场景 3：活跃池 5 场（2 场旧死本 + 3 场真占坑）→ 结完前 2 场仍满 3 坑不误返，结第 3 场立刻回河道
+        self.nav.cancel_pending()
+        self.fake.calls.clear()
+        self.aj._active_assist_raids.clear()  # noqa: SLF001
+        for rid in ("30001", "30002", "30003", "30004", "30005"):
+            self.aj._mark_assist_raid_active(rid)  # noqa: SLF001
+        sup_hash3 = "#quest/supporter_raid/999003/301061/1/3/0/7"
+        sup_url3 = f"https://gbf.game.mbga.jp/{sup_hash3}"
+        self.fake.cur_hash = sup_hash3
+        self.sess.update_location(url=sup_url3)
+        self.aj.on_page_info({
+            "page": "supporter",
+            "hash": sup_hash3,
+            "href": sup_url3,
+            "popupHeader": "マルチバトル",
+            "popupBody": "同時に参加できるマルチバトルは3つまでです",
+        })
+        self.aj.on_external_raid_finished("30001", "result")
+        self.aj.on_external_raid_finished("30002", "result")
+        self.assertEqual(self.fake.calls, [])
+        self.assertIsNotNone(self.aj._traffic_jam_since)  # noqa: SLF001
+        self.aj.on_external_raid_finished("30003", "result")
+        self.assertIsNone(self.aj._traffic_jam_since)  # noqa: SLF001
+        navs3 = [p.get("url", "") for m, p in self.fake.calls if m == "Page.navigate"]
+        self.assertEqual(navs3, ["https://gbf.game.mbga.jp/#quest/assist"])
 
     def test_raid_wipe_auto_cheer_and_return_without_touching_continue(self) -> None:
         """自动胜利信独立全链路：未启动 SuperKey、未开启 AutoJoin 时，仅开 sk_auto_cheer 即可完成 lose→F5→应援→回河道，同 raid_id 防重复，且严禁碰大红续关弹窗。"""

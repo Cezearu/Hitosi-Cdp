@@ -1529,6 +1529,32 @@ class HubApp:
         )
         self.skill_aj_toggle.pack(side="right")
 
+        # 固定快捷刷新开关：FC 刷新 / 暗书3技（カイロクメタ）刷新
+        sfix_row = tk.Frame(skill_card, bg=COLORS["card"])
+        sfix_row.pack(fill="x", pady=(0, self._s(6)))
+        tk.Label(
+            sfix_row, text="FC 刷新", bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8),
+        ).pack(side="left", padx=(0, self._s(4)))
+        self.skill_fc_toggle = ToggleButton(
+            sfix_row,
+            value=bool(self.config.get("skill_refresh_fc_enabled", False)),
+            on_toggle=lambda v: self.config.set("skill_refresh_fc_enabled", v),
+            width=5,
+            font=(FONT_UI, 8, "bold"),
+        )
+        self.skill_fc_toggle.pack(side="left", padx=(0, self._s(14)))
+        tk.Label(
+            sfix_row, text="暗书3技刷新", bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8),
+        ).pack(side="left", padx=(0, self._s(4)))
+        self.skill_zosimos_toggle = ToggleButton(
+            sfix_row,
+            value=bool(self.config.get("skill_refresh_zosimos_enabled", False)),
+            on_toggle=lambda v: self.config.set("skill_refresh_zosimos_enabled", v),
+            width=5,
+            font=(FONT_UI, 8, "bold"),
+        )
+        self.skill_zosimos_toggle.pack(side="left")
+
         rec_row = tk.Frame(skill_card, bg=COLORS["card"])
         rec_row.pack(fill="x", pady=(0, self._s(6)))
         self.skill_rec_btn = self._mk_btn(rec_row, "开始录制技能", "primary", self._toggle_skill_recording)
@@ -2066,6 +2092,25 @@ class HubApp:
             width=4,
         )
         self.aj_jam_autohost_toggle.pack(side="right")
+
+        # 河道修车模式（与堵车自动自发互斥）
+        jam_repair_bar = tk.Frame(
+            sw_card, bg=COLORS["surface"], padx=self._s(9), pady=self._s(5),
+            highlightthickness=1, highlightbackground=COLORS["border"],
+        )
+        jam_repair_bar.pack(fill="x", pady=(self._s(4), 0))
+        self.aj_repair_status_lbl = tk.Label(
+            jam_repair_bar, text="河道修车模式",
+            bg=COLORS["surface"], fg=COLORS["fg"], font=(FONT_UI, 8, "bold"),
+        )
+        self.aj_repair_status_lbl.pack(side="left")
+        self.aj_repair_toggle = ToggleButton(
+            jam_repair_bar,
+            value=bool(self.config.get("autojoin_repair_mode", False)),
+            on_toggle=lambda v: self.config.set("autojoin_repair_mode", bool(v)),
+            width=4,
+        )
+        self.aj_repair_toggle.pack(side="right")
 
         # ---- 2. 副本筛选与定制化刷新配置卡（闭区间 HP + Q召/技能刷新/回合/贡献） ----
         raid_card = make_card(inner, padx=self._s(12), pady=self._s(10))
@@ -3341,8 +3386,7 @@ class HubApp:
             left = rem
             if left <= 0:
                 self._sk_deadline = None
-                self.engine.superkey.clear_timer()
-                stopped_now = self.engine.superkey.request_graceful_stop("定时到")
+                stopped_now = self.engine.handle_sk_timer_expired("定时到")
                 if not stopped_now and self.engine.superkey.is_draining:
                     txt = "定时到 · 等待本场结束"
                 self._refresh_ui()
@@ -3433,14 +3477,19 @@ class HubApp:
         sr = self.engine.skill_refresh
         sr_on = bool(self.config.get("skill_refresh_enabled", False))
         sr_aj = bool(self.config.get("skill_refresh_in_autojoin", False))
+        sr_fc = bool(self.config.get("skill_refresh_fc_enabled", False))
+        sr_zosi = bool(self.config.get("skill_refresh_zosimos_enabled", False))
         sr_rec = sr.is_recording
         sr_left = sr.record_remaining_s() if sr_rec else 0
-        sr_tuple = (sr_on, sr_aj, sr_rec, sr_left, sr.record_version, sr.last_record_status, sr.refresh_count)
+        sr_tuple = (sr_on, sr_aj, sr_fc, sr_zosi, sr_rec, sr_left, sr.record_version, sr.last_record_status, sr.refresh_count)
         loop_cyc_on = bool(self.config.get("loop_cycle_enabled", True))
         aj_on = bool(self.config.get("autojoin_enabled", False))
         aj_vis = bool(self.config.get("autojoin_visible", True))
         aj_ar = bool(self.config.get("autojoin_auto_return", True))
         aj_fr = bool(self.config.get("autojoin_fast_refresh", False))
+        aj_rep = bool(self.config.get("autojoin_repair_mode", False))
+        aj_rep_active = self.engine.autojoin.repair_active
+        aj_rep_rid = self.engine.autojoin.repair_raid_id
         ajs = self.engine.autojoin.stats
         aj_stats_tuple = (
             ajs["joined"], ajs["returned"], ajs["fast_reloads"],
@@ -3495,7 +3544,7 @@ class HubApp:
             captcha_on, running, draining, mode_str, connected,
             stats_tuple, dbg, float_vis, loop_on,
             boss_on, sr_tuple, loop_cyc_on,
-            aj_on, aj_vis, aj_ar, aj_fr, aj_stats_tuple, aj_live_tuple, ah_tuple, br_tuple, ac_tuple, art_tuple,
+            aj_on, aj_vis, aj_ar, aj_fr, aj_rep, aj_rep_active, aj_rep_rid, aj_stats_tuple, aj_live_tuple, ah_tuple, br_tuple, ac_tuple, art_tuple,
             self._is_compact,
         )
         if ui_key != self._last_ui_key:
@@ -3572,6 +3621,8 @@ class HubApp:
             self.boss_enabled_toggle.set_value(boss_on)
             self.skill_enabled_toggle.set_value(sr_on)
             self.skill_aj_toggle.set_value(sr_aj)
+            self.skill_fc_toggle.set_value(sr_fc)
+            self.skill_zosimos_toggle.set_value(sr_zosi)
             if sr_rec:
                 self.skill_rec_btn.configure(text=f"停止录制 ({sr_left}s)", variant="danger")
                 self.skill_rec_hint.configure(
@@ -3596,6 +3647,11 @@ class HubApp:
             self.aj_fast_refresh_toggle.set_value(aj_fr)
             self.aj_lockout_toggle.set_value(bool(self.config.get("aj_lockout_buffer_enabled", True)))
             self.aj_jam_autohost_toggle.set_value(ah_jam_on)
+            self.aj_repair_toggle.set_value(aj_rep)
+            self.aj_repair_status_lbl.configure(
+                text=f"河道修车模式 · 修车中 #{aj_rep_rid}" if aj_rep_active else "河道修车模式",
+                fg=COLORS["cyan_fg"] if aj_rep_active else COLORS["fg"],
+            )
             j_cnt, j_th, j_win = ah_jam_stat
             self.aj_jam_status_lbl.configure(
                 text=f"堵车自动自发：{j_cnt}/{j_th} 次（{j_win}分钟内）" + (" · 插播中" if ah.is_active and ah.run_mode == "jam" else "")

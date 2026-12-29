@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import messagebox, simpledialog
 from typing import Any
 
 from core.config import ConfigStore
@@ -66,8 +66,11 @@ class BattleRecordPanel(tk.Frame):
         self._scale = scale
 
         self._last_live_sig: tuple | None = None
+        self._last_advice_sig: str = ""
         self._last_records_sig: tuple | None = None
         self._records: list[dict[str, Any]] = []
+        self._filter_key: str = "all"
+        self._filter_btns: dict[str, tk.Label] = {}
         self._selected_dir: str = ""
         self._notes_dirty: bool = False
         self._row_frames: list[tuple[str, tk.Frame, tk.Label, tk.Label]] = []
@@ -79,16 +82,28 @@ class BattleRecordPanel(tk.Frame):
     def set_compact(self, compact: bool, content_w: int = 0) -> None:
         self._compact_mode = bool(compact)
         wrap = max(self._s(260), (content_w - self._s(64)) if content_w > 0 else self._s(440 if compact else 620))
+        half_wrap = max(self._s(180), (wrap - self._s(24)) // 2)
         try:
             self.live_info_lbl.configure(wraplength=wrap)
             self.deck_info_lbl.configure(wraplength=wrap)
+            self.adv_gauges_lbl.configure(wraplength=wrap)
+            self.adv_party_lbl.configure(wraplength=wrap)
+            self.adv_headline_lbl.configure(wraplength=wrap)
+            self.adv_steps_lbl.configure(wraplength=wrap)
+            self.adv_warn_lbl.configure(wraplength=wrap)
+            self.adv_off_body.configure(wraplength=wrap if self._compact_mode else half_wrap)
+            self.adv_on_body.configure(wraplength=wrap if self._compact_mode else half_wrap)
             self.selected_meta_lbl.configure(wraplength=wrap)
             if self._compact_mode:
+                self._adv_off_card.grid_configure(row=0, column=0, columnspan=2, padx=0, pady=(0, self._s(6)))
+                self._adv_on_card.grid_configure(row=1, column=0, columnspan=2, padx=0, pady=0)
                 self._opt2_ws_wrap.pack_forget()
                 self._opt2_ws_wrap.pack(in_=self._opt2_row2, side="left", padx=(0, self._s(10)))
                 if not self._opt2_row2.winfo_ismapped():
                     self._opt2_row2.pack(fill="x", pady=(0, self._s(8)), after=self._opt2_row1)
             else:
+                self._adv_off_card.grid_configure(row=0, column=0, columnspan=1, padx=(0, self._s(4)), pady=0)
+                self._adv_on_card.grid_configure(row=0, column=1, columnspan=1, padx=(self._s(4), 0), pady=0)
                 self._opt2_ws_wrap.pack_forget()
                 self._opt2_ws_wrap.pack(in_=self._opt2_row1, side="left", padx=(0, self._s(12)))
                 if self._opt2_row2.winfo_ismapped():
@@ -234,22 +249,258 @@ class BattleRecordPanel(tk.Frame):
             variant="ghost",
         ).pack(side="left")
 
-        # ---- 卡片 2：已录制战报清单与轴原理补充 ----
-        b2 = make_card(body, padx=self._s(12), pady=self._s(10))
-        b2.pack(fill="both", expand=True)
+        # ---- 卡片 2：天元实时打法优化器（纯本地毫秒计算，零 LLM 延迟）----
+        b_adv = make_card(body, padx=self._s(12), pady=self._s(10))
+        b_adv.pack(fill="x", pady=(0, self._s(10)))
+
+        adv_hdr = tk.Frame(b_adv, bg=COLORS["card"])
+        adv_hdr.pack(fill="x", pady=(0, self._s(6)))
         tk.Label(
-            b2,
-            text="战报归档与轴原理补充（供 AI / 人工复盘）",
+            adv_hdr,
+            text="天元实时打法优化器",
             bg=COLORS["card"],
             fg=COLORS["fg"],
             font=(FONT_UI, 10, "bold"),
             anchor="w",
-        ).pack(fill="x", pady=(0, self._s(8)))
+        ).pack(side="left")
+        self.adv_ougi_badge = tk.Label(
+            adv_hdr,
+            text="待机",
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=(FONT_UI, 8, "bold"),
+            padx=self._s(8),
+            pady=self._s(2),
+        )
+        self.adv_ougi_badge.pack(side="right")
 
-        self.records_list_frame = tk.Frame(b2, bg=COLORS["card"])
-        self.records_list_frame.pack(fill="x", pady=(0, self._s(8)))
+        # 隐形数据与我方状态条
+        gauge_box = tk.Frame(
+            b_adv,
+            bg=COLORS["surface"],
+            padx=self._s(10),
+            pady=self._s(6),
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        gauge_box.pack(fill="x", pady=(0, self._s(6)))
+        self.adv_gauges_lbl = tk.Label(
+            gauge_box,
+            text="进天元后自动跟踪：奥义/技伤 5000w 累积 · 六龙龙气 · 坩埚/光轮活性 · 六龙真玉 · FC / 000",
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=(FONT_MONO, 8),
+            anchor="w",
+            justify="left",
+            wraplength=self._s(620),
+        )
+        self.adv_gauges_lbl.pack(fill="x")
+        self.adv_party_lbl = tk.Label(
+            gauge_box,
+            text="",
+            bg=COLORS["surface"],
+            fg=COLORS["fg_sub"],
+            font=(FONT_MONO, 8),
+            anchor="w",
+            justify="left",
+            wraplength=self._s(620),
+        )
+        self.adv_party_lbl.pack(fill="x", pady=(self._s(2), 0))
 
-        # 选中记录摘要 + 操作栏
+        # 双分支 What-If 对比栏（关奥义 A vs 开奥义 A）
+        wif_grid = tk.Frame(b_adv, bg=COLORS["card"])
+        wif_grid.pack(fill="x", pady=(0, self._s(6)))
+        wif_grid.columnconfigure(0, weight=1, uniform="wif")
+        wif_grid.columnconfigure(1, weight=1, uniform="wif")
+
+        self._adv_off_card = tk.Frame(
+            wif_grid,
+            bg=COLORS["surface"],
+            padx=self._s(8),
+            pady=self._s(6),
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        self._adv_off_card.grid(row=0, column=0, sticky="nsew", padx=(0, self._s(4)))
+        tk.Label(
+            self._adv_off_card,
+            text="关奥义 A",
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=(FONT_UI, 8, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        self.adv_off_body = tk.Label(
+            self._adv_off_card,
+            text="-",
+            bg=COLORS["surface"],
+            fg=COLORS["fg"],
+            font=(FONT_UI, 8),
+            anchor="w",
+            justify="left",
+            wraplength=self._s(290),
+        )
+        self.adv_off_body.pack(fill="x", pady=(self._s(2), 0))
+
+        self._adv_on_card = tk.Frame(
+            wif_grid,
+            bg=COLORS["surface"],
+            padx=self._s(8),
+            pady=self._s(6),
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        self._adv_on_card.grid(row=0, column=1, sticky="nsew", padx=(self._s(4), 0))
+        tk.Label(
+            self._adv_on_card,
+            text="开奥义 A",
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=(FONT_UI, 8, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        self.adv_on_body = tk.Label(
+            self._adv_on_card,
+            text="-",
+            bg=COLORS["surface"],
+            fg=COLORS["fg"],
+            font=(FONT_UI, 8),
+            anchor="w",
+            justify="left",
+            wraplength=self._s(290),
+        )
+        self.adv_on_body.pack(fill="x", pady=(self._s(2), 0))
+
+        # 主推荐动作与风险预警条
+        self.adv_rec_box = tk.Frame(
+            b_adv,
+            bg=COLORS["surface"],
+            padx=self._s(10),
+            pady=self._s(7),
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        self.adv_rec_box.pack(fill="x")
+        self.adv_headline_lbl = tk.Label(
+            self.adv_rec_box,
+            text="等待天元对局开始（也可在下方选中历史录像点击「回测优化器」）",
+            bg=COLORS["surface"],
+            fg=COLORS["fg"],
+            font=(FONT_UI, 9, "bold"),
+            anchor="w",
+            justify="left",
+            wraplength=self._s(620),
+        )
+        self.adv_headline_lbl.pack(fill="x")
+        self.adv_steps_lbl = tk.Label(
+            self.adv_rec_box,
+            text="",
+            bg=COLORS["surface"],
+            fg=COLORS["fg_sub"],
+            font=(FONT_UI, 8),
+            anchor="w",
+            justify="left",
+            wraplength=self._s(620),
+        )
+        self.adv_steps_lbl.pack(fill="x", pady=(self._s(2), 0))
+        self.adv_warn_lbl = tk.Label(
+            self.adv_rec_box,
+            text="",
+            bg=COLORS["surface"],
+            fg=COLORS["red_fg"],
+            font=(FONT_UI, 8, "bold"),
+            anchor="w",
+            justify="left",
+            wraplength=self._s(620),
+        )
+        self.adv_warn_lbl.pack(fill="x", pady=(self._s(2), 0))
+
+        # ---- 卡片 3：战报归档与轴原理 ----
+        b2 = make_card(body, padx=self._s(12), pady=self._s(10))
+        b2.pack(fill="both", expand=True)
+
+        arch_hdr = tk.Frame(b2, bg=COLORS["card"])
+        arch_hdr.pack(fill="x", pady=(0, self._s(6)))
+        tk.Label(
+            arch_hdr,
+            text="战报归档",
+            bg=COLORS["card"],
+            fg=COLORS["fg"],
+            font=(FONT_UI, 10, "bold"),
+            anchor="w",
+        ).pack(side="left")
+
+        # 紧凑属性/结果筛选条
+        self._filter_bar = tk.Frame(arch_hdr, bg=COLORS["card"])
+        self._filter_bar.pack(side="right")
+        for fkey, flbl in (
+            ("all", "全部"),
+            ("win", "通关"),
+            ("火风", "火风"),
+            ("水土", "水土"),
+            ("光暗", "光暗"),
+            ("faa0", "极法"),
+        ):
+            chip = tk.Label(
+                self._filter_bar,
+                text=flbl,
+                bg=COLORS["surface"],
+                fg=COLORS["muted"],
+                font=(FONT_UI, 8, "bold"),
+                padx=self._s(7),
+                pady=self._s(2),
+                cursor="hand2",
+                highlightthickness=1,
+                highlightbackground=COLORS["border"],
+            )
+            chip.pack(side="left", padx=(self._s(4), 0))
+            chip.bind("<Button-1>", lambda _e, k=fkey: self._set_filter(k))
+            self._filter_btns[fkey] = chip
+
+        # 固定可视高度的滚动列表容器，避免大量历史记录把下方详情挤出视口
+        list_wrap = tk.Frame(
+            b2,
+            bg=COLORS["bg"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        list_wrap.pack(fill="x", pady=(0, self._s(8)))
+        self._rec_canvas = tk.Canvas(
+            list_wrap,
+            bg=COLORS["bg"],
+            highlightthickness=0,
+            bd=0,
+            height=self._s(226),
+        )
+        self._rec_vbar = tk.Scrollbar(
+            list_wrap,
+            orient="vertical",
+            command=self._rec_canvas.yview,
+            bg=COLORS["surface"],
+            troughcolor=COLORS["bg"],
+            activebackground=COLORS["border_strong"],
+            relief="flat",
+            bd=0,
+            width=self._s(8),
+        )
+        self._rec_canvas.configure(yscrollcommand=self._rec_vbar.set)
+        self._rec_vbar.pack(side="right", fill="y")
+        self._rec_canvas.pack(side="left", fill="both", expand=True)
+
+        self.records_list_frame = tk.Frame(self._rec_canvas, bg=COLORS["bg"], padx=self._s(4), pady=self._s(4))
+        self._rec_win_id = self._rec_canvas.create_window((0, 0), window=self.records_list_frame, anchor="nw")
+        self.records_list_frame.bind(
+            "<Configure>",
+            lambda _e: self._rec_canvas.configure(scrollregion=self._rec_canvas.bbox("all")),
+        )
+        self._rec_canvas.bind(
+            "<Configure>",
+            lambda e: self._rec_canvas.itemconfigure(self._rec_win_id, width=e.width),
+        )
+        self._rec_canvas.bind("<Enter>", lambda _e: self._bind_rec_wheel(True))
+        self._rec_canvas.bind("<Leave>", lambda _e: self._bind_rec_wheel(False))
+
+        # 选中记录摘要 + 精简操作栏
         self.detail_box = tk.Frame(
             b2,
             bg=COLORS["surface"],
@@ -262,7 +513,7 @@ class BattleRecordPanel(tk.Frame):
 
         self.selected_title_lbl = tk.Label(
             self.detail_box,
-            text="未选择战报记录",
+            text="未选择战报",
             bg=COLORS["surface"],
             fg=COLORS["fg"],
             font=(FONT_UI, 9, "bold"),
@@ -272,10 +523,10 @@ class BattleRecordPanel(tk.Frame):
 
         self.selected_meta_lbl = tk.Label(
             self.detail_box,
-            text="打完一场天元/极法后，可在此查看 5000万验算摘要、打开 Markdown 战报并补充轴原理。",
+            text="",
             bg=COLORS["surface"],
             fg=COLORS["muted"],
-            font=(FONT_UI, 8),
+            font=(FONT_MONO, 8),
             anchor="w",
             justify="left",
             wraplength=self._s(620),
@@ -284,29 +535,41 @@ class BattleRecordPanel(tk.Frame):
 
         act_bar = tk.Frame(self.detail_box, bg=COLORS["surface"])
         act_bar.pack(fill="x")
-        self.btn_open_dir = ModernButton(
-            act_bar, text="打开目录", command=self._on_open_selected_dir, variant="secondary"
-        )
-        self.btn_open_dir.pack(side="left", padx=(0, self._s(6)))
         self.btn_open_md = ModernButton(
-            act_bar, text="打开 MD 战报", command=self._on_open_selected_md, variant="secondary"
+            act_bar, text="打开 MD", command=self._on_open_selected_md, variant="secondary"
         )
         self.btn_open_md.pack(side="left", padx=(0, self._s(6)))
+        self.btn_backtest = ModernButton(
+            act_bar, text="回测优化器", command=self._on_backtest_selected, variant="secondary"
+        )
+        self.btn_backtest.pack(side="left", padx=(0, self._s(6)))
+        self.btn_open_dir = ModernButton(
+            act_bar, text="打开目录", command=self._on_open_selected_dir, variant="ghost"
+        )
+        self.btn_open_dir.pack(side="left", padx=(0, self._s(6)))
+        self.btn_label = ModernButton(
+            act_bar, text="打标签", command=self._on_label_selected, variant="ghost"
+        )
+        self.btn_label.pack(side="left", padx=(0, self._s(6)))
         self.btn_reanalyze = ModernButton(
-            act_bar, text="离线重算战报", command=self._on_reanalyze_selected, variant="ghost"
+            act_bar, text="重算", command=self._on_reanalyze_selected, variant="ghost"
         )
         self.btn_reanalyze.pack(side="left", padx=(0, self._s(6)))
         self.btn_copy_path = ModernButton(
-            act_bar, text="复制 MD 路径", command=self._on_copy_md_path, variant="ghost"
+            act_bar, text="复制路径", command=self._on_copy_md_path, variant="ghost"
         )
-        self.btn_copy_path.pack(side="left")
+        self.btn_copy_path.pack(side="left", padx=(0, self._s(6)))
+        self.btn_delete = ModernButton(
+            act_bar, text="删除", command=self._on_delete_selected, variant="danger_soft"
+        )
+        self.btn_delete.pack(side="right")
 
         # 轴原理与打法备注编辑器
         notes_hdr = tk.Frame(b2, bg=COLORS["card"])
         notes_hdr.pack(fill="x", pady=(0, self._s(4)))
         tk.Label(
             notes_hdr,
-            text="本场轴原理与打法补充（strategy_notes.md）：",
+            text="轴原理备注（strategy_notes.md）",
             bg=COLORS["card"],
             fg=COLORS["fg_sub"],
             font=(FONT_UI, 9, "bold"),
@@ -431,6 +694,16 @@ class BattleRecordPanel(tk.Frame):
         self.refresh(force=True)
         self._load_selected_detail(reload_notes=False)
 
+    def _on_backtest_selected(self) -> None:
+        if not self._selected_dir:
+            return
+        bt, md_p = self.recorder.backtest_record(self._selected_dir)
+        self.notes_feedback_lbl.configure(
+            text=f"回测完成({bt.get('turns_count', 0)}T) → advisor_backtest.md",
+            fg=COLORS["green_fg"],
+        )
+        _open_in_os(md_p)
+
     def _on_save_notes(self) -> None:
         if not self._selected_dir:
             messagebox.showinfo("提示", "请先选择一场战报记录。", parent=self.winfo_toplevel())
@@ -440,6 +713,94 @@ class BattleRecordPanel(tk.Frame):
         self._notes_dirty = False
         self.notes_feedback_lbl.configure(text="已保存并同步进 battle_summary.md", fg=COLORS["green_fg"])
         self.refresh(force=True)
+
+    def _on_label_selected(self) -> None:
+        if not self._selected_dir:
+            return
+        cur = next((str(r.get("label") or "") for r in self._records if r["dir"] == self._selected_dir), "")
+        val = simpledialog.askstring(
+            "战报短标签",
+            "输入短标签（留空清除，如：水土新轴 / 40%稳过）：",
+            initialvalue=cur,
+            parent=self.winfo_toplevel(),
+        )
+        if val is None:
+            return
+        self.recorder.set_record_label(self._selected_dir, val)
+        self.refresh(force=True)
+
+    def _on_delete_selected(self) -> None:
+        if not self._selected_dir:
+            return
+        rec = next((r for r in self._records if r["dir"] == self._selected_dir), None)
+        name = (rec.get("route") or rec.get("boss_name") or Path(self._selected_dir).name) if rec else Path(self._selected_dir).name
+        turns_s = f" ({rec.get('total_turns', 0)}T)" if rec else ""
+        if not messagebox.askyesno(
+            "删除战报",
+            f"确认永久删除该条战报归档？\n{name}{turns_s}",
+            parent=self.winfo_toplevel(),
+        ):
+            return
+        if self.recorder.delete_record(self._selected_dir):
+            self._selected_dir = ""
+            self._notes_dirty = False
+            self.refresh(force=True)
+
+    def _bind_rec_wheel(self, bind: bool) -> None:
+        try:
+            if bind:
+                self._rec_canvas.bind_all("<MouseWheel>", self._on_rec_wheel, add="+")
+            else:
+                self._rec_canvas.unbind_all("<MouseWheel>")
+        except tk.TclError:
+            pass
+
+    def _on_rec_wheel(self, event) -> str | None:
+        try:
+            bbox = self._rec_canvas.bbox("all")
+            if not bbox or (bbox[3] - bbox[1]) <= self._rec_canvas.winfo_height():
+                return None
+            delta = -1 if event.delta > 0 else 1
+            self._rec_canvas.yview_scroll(delta, "units")
+            return "break"
+        except tk.TclError:
+            return None
+
+    def _set_filter(self, key: str) -> None:
+        if key == self._filter_key:
+            return
+        self._filter_key = key
+        self._render_records_list(self._records)
+
+    def _filter_records(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        fk = self._filter_key
+        if fk == "all":
+            return records
+        if fk == "win":
+            return [r for r in records if r.get("result") == "win"]
+        if fk == "faa0":
+            return [r for r in records if r.get("raid_kind") == "faa0"]
+        return [r for r in records if r.get("opening_pair") == fk]
+
+    def _update_filter_chips(self, records: list[dict[str, Any]]) -> None:
+        counts = {
+            "all": len(records),
+            "win": sum(1 for r in records if r.get("result") == "win"),
+            "火风": sum(1 for r in records if r.get("opening_pair") == "火风"),
+            "水土": sum(1 for r in records if r.get("opening_pair") == "水土"),
+            "光暗": sum(1 for r in records if r.get("opening_pair") == "光暗"),
+            "faa0": sum(1 for r in records if r.get("raid_kind") == "faa0"),
+        }
+        labels = {"all": "全部", "win": "通关", "火风": "火风", "水土": "水土", "光暗": "光暗", "faa0": "极法"}
+        for k, chip in self._filter_btns.items():
+            active = k == self._filter_key
+            cnt = counts.get(k, 0)
+            chip.configure(
+                text=f"{labels[k]} {cnt}" if cnt else labels[k],
+                bg=COLORS["accent_soft"] if active else COLORS["surface"],
+                fg=COLORS["accent_text"] if active else COLORS["muted"],
+                highlightbackground=COLORS["accent_border"] if active else COLORS["border"],
+            )
 
     # ---------------- rendering & refresh ----------------
 
@@ -462,12 +823,11 @@ class BattleRecordPanel(tk.Frame):
 
     def _load_selected_detail(self, *, reload_notes: bool = True) -> None:
         if not self._selected_dir:
-            self.selected_title_lbl.configure(text="未选择战报记录")
-            self.selected_meta_lbl.configure(
-                text="打完一场天元/极法后，可在此查看 5000万验算摘要、打开 Markdown 战报并补充轴原理。"
-            )
+            self.selected_title_lbl.configure(text="未选择战报")
+            self.selected_meta_lbl.configure(text="")
             return
         rdir = Path(self._selected_dir)
+        rec_item = next((r for r in self._records if r["dir"] == self._selected_dir), None)
         rep_p = rdir / "battle_report.json"
         if rep_p.exists():
             try:
@@ -475,17 +835,23 @@ class BattleRecordPanel(tk.Frame):
                 meta = rep.get("meta") or {}
                 deck = rep.get("deck") or {}
                 t50 = rep.get("tengen_50m_summary") or {}
-                solvers = rep.get("omen_solvers") or []
-                title = f"{meta.get('boss_name', rdir.name)}  ·  raid={meta.get('raid_id', '')}  ·  {meta.get('result', '')}"
+                lbl_s = f"[{rec_item['label']}] " if (rec_item and rec_item.get("label")) else ""
+                route_s = (rec_item.get("route") if rec_item else "") or meta.get("route") or meta.get("boss_name", rdir.name)
+                res_map = {"win": "通关", "lose": "战败", "retreat": "撤退", "recording": "录制中", "in_progress": "未终局"}
+                res_s = res_map.get(str((rec_item or {}).get("result") or meta.get("result") or ""), str(meta.get("result") or ""))
+                title = f"{lbl_s}{route_s}  ·  {res_s}  ·  raid={meta.get('raid_id', '')}"
+                tot_d = sum(int(v or 0) for v in (meta.get("total_damage_by_bucket") or {}).values())
                 parts = [
-                    f"共 {meta.get('total_turns', 0)} 回合 / {meta.get('packet_count', 0)} 包 / F5 {meta.get('reload_count', 0)} 次",
-                    "含完整武器盘" if deck.get("has_weapon_grid") else "仅战内技能召唤",
-                    f"予兆类型 {len(solvers)} 种",
+                    f"{meta.get('total_turns', 0)}T / HP {(rec_item or {}).get('final_hp_pct', meta.get('final_hp_pct', 0)):.1f}%",
+                    f"总伤 {tot_d / 1e8:.2f}亿" if tot_d >= 1e8 else f"总伤 {tot_d // 10000}w",
+                    "武器盘✓" if deck.get("has_weapon_grid") else "仅战内",
                 ]
+                stage_s = (rec_item or {}).get("final_stage_tag") or meta.get("final_stage_tag")
+                if stage_s:
+                    parts.append(stage_s)
                 if t50:
                     parts.append(
-                        f"天元5000w验算: Y模型 {t50.get('yunciat_cap90m_hits', 0)}/{t50.get('yunciat_cap90m_total', 0)}"
-                        f" vs 朴素 {t50.get('naive_reset_hits', 0)}/{t50.get('naive_reset_total', 0)}"
+                        f"5000w {t50.get('yunciat_cap90m_hits', 0)}/{t50.get('yunciat_cap90m_total', 0)}"
                     )
                 if meta.get("backup_sent_at_turn") is not None:
                     parts.append(f"T{meta['backup_sent_at_turn']}({meta.get('backup_sent_at_hp_pct')}%)发码")
@@ -493,10 +859,10 @@ class BattleRecordPanel(tk.Frame):
                 self.selected_meta_lbl.configure(text=" ｜ ".join(parts))
             except Exception:  # noqa: BLE001
                 self.selected_title_lbl.configure(text=rdir.name)
-                self.selected_meta_lbl.configure(text="已发现原始包，可点击「离线重算战报」生成完整摘要。")
+                self.selected_meta_lbl.configure(text="点击「重算」生成摘要")
         else:
             self.selected_title_lbl.configure(text=rdir.name)
-            self.selected_meta_lbl.configure(text="仅存 raw_packets.jsonl，点击「离线重算战报」即可生成 JSON & MD。")
+            self.selected_meta_lbl.configure(text="正在后台生成战报…")
 
         if reload_notes and not self._notes_dirty:
             txt = self.recorder.read_notes(rdir)
@@ -504,59 +870,130 @@ class BattleRecordPanel(tk.Frame):
             self.notes_text.insert("1.0", txt)
             self.notes_feedback_lbl.configure(text="")
 
+    @staticmethod
+    def _fmt_short_time(started_at: str, folder: str) -> str:
+        s = str(started_at or "")
+        if len(s) >= 16 and s[4] == "-":
+            return f"{s[5:10]} {s[11:16]}"
+        f = str(folder or "")
+        if len(f) >= 13 and f[8] == "_":
+            return f"{f[4:6]}-{f[6:8]} {f[9:11]}:{f[11:13]}"
+        return f[:13]
+
     def _render_records_list(self, records: list[dict[str, Any]]) -> None:
+        self._update_filter_chips(records)
         for child in self.records_list_frame.winfo_children():
             child.destroy()
         self._row_frames = []
 
-        if not records:
+        visible = self._filter_records(records)
+        if not visible:
             tk.Label(
                 self.records_list_frame,
-                text="暂无高难录像记录。开启上方开关后，进入天元或极法即可自动全量录制。",
-                bg=COLORS["card"],
+                text="暂无匹配战报" if records else "暂无高难录像记录",
+                bg=COLORS["bg"],
                 fg=COLORS["muted"],
                 font=(FONT_UI, 8),
                 anchor="w",
-            ).pack(fill="x", pady=self._s(4))
+            ).pack(fill="x", padx=self._s(6), pady=self._s(8))
             return
 
-        kind_labels = {"tengen": "天元", "faa0": "极法", "other": "其他"}
-        for rec in records[:20]:
+        pair_styles = {
+            "火风": ("#2b1612", "#fb923c"),
+            "水土": ("#102133", "#60a5fa"),
+            "光暗": ("#211830", "#c084fc"),
+            "极法": (COLORS["cyan_soft"], COLORS["cyan_fg"]),
+        }
+
+        for rec in visible[:50]:
             rdir = str(rec["dir"])
             row = tk.Frame(
                 self.records_list_frame,
                 bg=COLORS["surface"],
                 padx=self._s(8),
-                pady=self._s(6),
+                pady=self._s(5),
                 highlightthickness=1,
                 highlightbackground=COLORS["border"],
                 cursor="hand2",
             )
-            row.pack(fill="x", pady=(0, self._s(4)))
+            row.pack(fill="x", pady=(0, self._s(3)))
 
-            tag = kind_labels.get(str(rec.get("raid_kind") or "other"), "其他")
-            title_txt = f"[{tag}] {rec.get('boss_name') or rec.get('folder')}"
-            deck_tag = "武器盘✓" if rec.get("has_weapon_grid") else "仅战内"
-            meta_txt = (
-                f"{rec.get('started_at') or rec.get('folder')[:15]}  ·  "
-                f"{rec.get('total_turns', 0)}T  ·  {rec.get('result', '')}  ·  {deck_tag}"
+            # 1. 状态色标
+            res = str(rec.get("result") or "")
+            f_hp = float(rec.get("final_hp_pct", 100.0))
+            if res == "win":
+                st_txt, st_bg, st_fg = "通关", COLORS["green_soft"], COLORS["green_fg"]
+            elif res == "recording":
+                st_txt, st_bg, st_fg = "录中", COLORS["red_soft"], COLORS["red_fg"]
+            elif res == "lose":
+                st_txt, st_bg, st_fg = "战败", COLORS["red_soft"], COLORS["red_fg"]
+            elif f_hp <= 40.5 and rec.get("raid_kind") == "tengen":
+                st_txt, st_bg, st_fg = "40%", COLORS["cyan_soft"], COLORS["cyan_fg"]
+            elif res == "retreat":
+                st_txt, st_bg, st_fg = "撤退", COLORS["yellow_soft"], COLORS["yellow_fg"]
+            else:
+                st_txt, st_bg, st_fg = "未终", COLORS["card_alt"], COLORS["muted"]
+
+            st_lbl = tk.Label(
+                row,
+                text=st_txt,
+                bg=st_bg,
+                fg=st_fg,
+                font=(FONT_UI, 8, "bold"),
+                width=4,
+                pady=self._s(1),
             )
+            st_lbl.pack(side="left", padx=(0, self._s(5)))
+
+            # 2. 开局龙对 / 副本色标
+            kind = str(rec.get("raid_kind") or "other")
+            op = str(rec.get("opening_pair") or "")
+            badge_k = op if (kind == "tengen" and op) else ("极法" if kind == "faa0" else "其他")
+            p_bg, p_fg = pair_styles.get(badge_k, (COLORS["card_alt"], COLORS["muted"]))
+            op_lbl = tk.Label(
+                row,
+                text=badge_k,
+                bg=p_bg,
+                fg=p_fg,
+                font=(FONT_UI, 8, "bold"),
+                width=4,
+                pady=self._s(1),
+            )
+            op_lbl.pack(side="left", padx=(0, self._s(7)))
+
+            # 3. 路线 / 自定义标签
+            route_txt = str(rec.get("route") or rec.get("boss_name") or rec.get("folder"))
+            if rec.get("label"):
+                title_txt = f"{rec['label']} · {route_txt}"
+            else:
+                title_txt = route_txt
+            if rec.get("is_trial_multi"):
+                title_txt += " [练]"
 
             t_lbl = tk.Label(
                 row, text=title_txt, bg=COLORS["surface"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold"), anchor="w"
             )
             t_lbl.pack(side="left", fill="x", expand=True)
+
+            # 4. 右侧等宽核心数据：时间 | 回合 | 终血 | 坩埚/光轮
+            tm_s = self._fmt_short_time(str(rec.get("started_at") or ""), str(rec.get("folder") or ""))
+            turns_n = int(rec.get("total_turns") or 0)
+            stage_s = str(rec.get("final_stage_tag") or "-")
+            if res == "win" and rec.get("crucible_at_40") is not None:
+                stage_s = f"40坩{rec['crucible_at_40']}"
+            meta_txt = f"{tm_s}  {turns_n:>2d}T  {f_hp:>5.1f}%  {stage_s}"
+
             m_lbl = tk.Label(
                 row, text=meta_txt, bg=COLORS["surface"], fg=COLORS["muted"], font=(FONT_MONO, 8), anchor="e"
             )
-            m_lbl.pack(side="right")
+            m_lbl.pack(side="right", padx=(self._s(6), 0))
 
-            for w in (row, t_lbl, m_lbl):
+            for w in (row, st_lbl, op_lbl, t_lbl, m_lbl):
                 w.bind("<Button-1>", lambda _e, d=rdir: self._select_record(d))
             self._row_frames.append((rdir, row, t_lbl, m_lbl))
 
-        if not self._selected_dir or not any(r["dir"] == self._selected_dir for r in records):
-            self._selected_dir = str(records[0]["dir"])
+        if not self._selected_dir or not any(r["dir"] == self._selected_dir for r in visible):
+            self._selected_dir = str(visible[0]["dir"])
             self._notes_dirty = False
             self._load_selected_detail(reload_notes=True)
         self._highlight_rows()
@@ -641,9 +1078,21 @@ class BattleRecordPanel(tk.Frame):
                 text=f"编成缓存：已收录 {dc['decks']} 套武器盘 · {dc['npcs']} 名角色详情 · {dc['jobs']} 个职业{prio_s}"
             )
 
-        recs = self.recorder.list_records(limit=20)
+        self._refresh_advisor_card(force=force)
+
+        recs = self.recorder.list_records(limit=50)
         rec_sig = tuple(
-            (r["dir"], r["total_turns"], r["packet_count"], r["result"], r["has_weapon_grid"])
+            (
+                r["dir"],
+                r["total_turns"],
+                r["packet_count"],
+                r["result"],
+                r["has_weapon_grid"],
+                r.get("route"),
+                r.get("final_hp_pct"),
+                r.get("final_stage_tag"),
+                r.get("label"),
+            )
             for r in recs
         )
         if force or rec_sig != self._last_records_sig:
@@ -652,3 +1101,169 @@ class BattleRecordPanel(tk.Frame):
             self._render_records_list(recs)
             if self._selected_dir:
                 self._load_selected_detail(reload_notes=False)
+
+    def _refresh_advisor_card(self, *, force: bool = False) -> None:
+        adv = self.recorder.get_live_advice()
+        sig = json.dumps(adv, ensure_ascii=False, sort_keys=True) if adv else ""
+        if not force and sig == self._last_advice_sig:
+            return
+        self._last_advice_sig = sig
+
+        if not adv:
+            self.adv_ougi_badge.configure(text="待机", bg=COLORS["surface"], fg=COLORS["muted"])
+            self.adv_gauges_lbl.configure(
+                text="进天元后自动跟踪：奥义/技伤 5000w 累积 · 六龙龙气 · 坩埚/光轮活性 · 六龙真玉 · FC / 000",
+                fg=COLORS["muted"],
+            )
+            self.adv_party_lbl.configure(text="")
+            self.adv_off_body.configure(text="-")
+            self.adv_on_body.configure(text="-")
+            self.adv_rec_box.configure(bg=COLORS["surface"], highlightbackground=COLORS["border"])
+            self.adv_headline_lbl.configure(
+                text="等待天元对局开始（也可在下方选中历史录像点击「回测优化器」）",
+                bg=COLORS["surface"],
+                fg=COLORS["muted"],
+            )
+            self.adv_steps_lbl.configure(text="", bg=COLORS["surface"])
+            self.adv_warn_lbl.configure(text="", bg=COLORS["surface"])
+            return
+
+        hg = adv.get("hidden_gauges") or {}
+        rec = adv.get("recommendation") or {}
+        wo = adv.get("what_if_off") or {}
+        wn = adv.get("what_if_on") or {}
+
+        ougi_mode = str(rec.get("ougi_mode") or "关奥义")
+        badge_bg = COLORS["accent_soft"] if ougi_mode == "开奥义" else COLORS["green_soft"]
+        badge_fg = COLORS["accent_text"] if ougi_mode == "开奥义" else COLORS["green_fg"]
+        pair_s = adv.get("pair") or ""
+        self.adv_ougi_badge.configure(
+            text=f"T{adv.get('turn', 1)} {pair_s} {adv.get('boss_hp_pct', 0):.1f}% · 建议{ougi_mode}",
+            bg=badge_bg,
+            fg=badge_fg,
+        )
+
+        # 第一行：隐形 5000w 槽（含距触发差值）+ 龙气 + 坩埚/光轮/真玉 + FC + 000
+        def _fw(v: int) -> str:
+            if v >= 100_000_000:
+                return f"{v / 100_000_000:.2f}亿"
+            return f"{int(round(v / 10_000))}w" if v >= 10_000 else str(int(v))
+
+        def _fg(val: int, rem: int, tag: str) -> str:
+            if val >= 50_000_000:
+                return f"{_fw(val)}(满){tag}"
+            return f"{_fw(val)}(差{_fw(rem)}){tag}"
+
+        o_p = "[停]" if hg.get("ougi_paused") else ""
+        s_p = "[停]" if hg.get("skill_paused") else ("[!灰]" if hg.get("skill_grey_zone") else "")
+        drag_s = " ".join(f"{d['elem']}{d['lv']}" for d in (adv.get("dragons") or [])) or "-"
+        phase_items = []
+        if adv.get("boss_hp_pct", 100.0) > 40.0:
+            if hg.get("route_label"):
+                phase_items.append(str(hg["route_label"]))
+            o_val = int(hg.get("ougi", 0) or 0)
+            s_val = int(hg.get("skill", 0) or 0)
+            o_rem = int(hg.get("ougi_rem", max(0, 50_000_000 - o_val)) or 0)
+            s_rem = int(hg.get("skill_rem", max(0, 50_000_000 - s_val)) or 0)
+            phase_items.append(f"奥:{_fg(o_val, o_rem, o_p)}")
+            phase_items.append(f"技:{_fg(s_val, s_rem, s_p)}")
+            phase_items.append(f"龙气:{drag_s}")
+            phase_items.append(f"坩埚:{adv.get('crucible_lv', 0)}")
+        else:
+            if adv.get("pearls"):
+                phase_items.append(f"真玉:{''.join(adv['pearls'])}({len(adv['pearls'])})")
+            if adv.get("halo_lv"):
+                phase_items.append(f"光轮:{adv['halo_lv']} 活性:{adv.get('halo_activity', 0)}/6")
+            else:
+                phase_items.append(f"坩埚:{adv.get('crucible_lv', 0)}")
+        phase_items.append(f"FC:{hg.get('fc_gauge', 0)}%")
+        phase_items.append(f"000:{hg.get('s000_state', '-')}")
+        self.adv_gauges_lbl.configure(text=" ｜ ".join(phase_items), fg=COLORS["fg"])
+
+        # 第二行：我方关键状态
+        unit_lbl = {"nia": "妮娅期", "rei": "0妈期"}.get(str(hg.get("phase_unit") or ""), "常规")
+        df = adv.get("damage_forecast") or {}
+        lethal_chars = df.get("lethal_chars") or []
+        max_dmg = int(hg.get("est_max_boss_dmg") or 0)
+        dmg_txt = (
+            f"⚠致死:{lethal_chars[0]['name'][:2]}({int(round(lethal_chars[0]['est_dmg']/10000))}w)"
+            if lethal_chars
+            else (f"预伤:~{max_dmg/10000:.1f}w" if max_dmg >= 10000 else f"预伤:{max_dmg}")
+        )
+        ch3_cd = int(hg.get("ch_s3_cd", 99) or 0)
+        if hg.get("chatra_counter_active"):
+            ch3_lbl = "牛3护"
+        elif hg.get("ch_s3_ok"):
+            ch3_lbl = "牛3✓"
+        elif ch3_cd < 99:
+            ch3_lbl = f"牛3:{ch3_cd}"
+        else:
+            ch3_lbl = ""
+        p_parts = [
+            unit_lbl,
+            f"2动{'✓' if hg.get('mc_double_strike') else '✕'}",
+            f"时龙1{'✓' if hg.get('oro_s1_active') else '✕'}",
+            *([ch3_lbl] if ch3_lbl else []),
+            f"印{hg.get('mc_crests', 0)}",
+            f"书{hg.get('zosimos_cnt', 0)}/3",
+            f"因果{hg.get('oro_karma', 0)}/4",
+            f"药:{hg.get('pot_small', 0)}绿/{hg.get('pot_large', 0)}蓝",
+            f"最低:{hg.get('min_hp_name', '-')[:2]} {hg.get('min_hp_pct', 100)}%",
+            dmg_txt,
+        ]
+        if adv.get("omen_text"):
+            p_parts.insert(0, f"予兆:{adv['omen_text']}")
+        self.adv_party_lbl.configure(text=" · ".join(p_parts))
+
+        # 双栏 What-If（含当前点 A 预计奥义/技伤与落槽）
+        is_pre40 = adv.get("boss_hp_pct", 100.0) > 40.0
+        wo_est_o = int(wo.get("est_ougi_dmg", 0) or 0)
+        wo_est_s = int(wo.get("est_skill_dmg", 0) or 0)
+        wn_est_o = int(wn.get("est_ougi_dmg", 0) or 0)
+        wn_est_s = int(wn.get("est_skill_dmg", 0) or 0)
+        if is_pre40:
+            off_dmg_line = f"本A预估: 奥{_fw(wo_est_o)} / 技{_fw(wo_est_s)} → 槽 奥{_fw(int(wo.get('proj_ougi', 0) or 0))} 技{_fw(int(wo.get('proj_skill', 0) or 0))}"
+            on_dmg_line = f"本A预估: 奥{_fw(wn_est_o)} / 技{_fw(wn_est_s)} → 槽 奥{_fw(int(wn.get('proj_ougi', 0) or 0))} 技{_fw(int(wn.get('proj_skill', 0) or 0))}"
+        else:
+            off_dmg_line = f"本A预估: 奥{_fw(wo_est_o)} / 技{_fw(wo_est_s)}"
+            on_dmg_line = f"本A预估: 奥{_fw(wn_est_o)} / 技{_fw(wn_est_s)}"
+        off_txt = (
+            f"{wo.get('clear_status', '-')}\n"
+            f"{off_dmg_line}\n"
+            f"压至 {wo.get('est_hp', 0):.1f}% → 下回合: {wo.get('next_omen', '-')}"
+        )
+        on_txt = (
+            f"{wn.get('clear_status', '-')}\n"
+            f"{on_dmg_line}\n"
+            f"压至 {wn.get('est_hp', 0):.1f}% (FC→{wn.get('est_fc_after', 0)}%) → 下回合: {wn.get('next_omen', '-')}"
+        )
+        self.adv_off_body.configure(text=off_txt)
+        self.adv_on_body.configure(text=on_txt)
+        self._adv_off_card.configure(
+            highlightbackground=COLORS["accent_border"] if ougi_mode == "关奥义" else COLORS["border"]
+        )
+        self._adv_on_card.configure(
+            highlightbackground=COLORS["accent_border"] if ougi_mode == "开奥义" else COLORS["border"]
+        )
+
+        # 主推荐条与风险预警
+        warns = rec.get("warnings") or []
+        has_red = any("🔴" in w for w in warns)
+        rec_bg = COLORS["red_soft"] if has_red else COLORS["accent_soft"]
+        rec_bd = COLORS["red_fg"] if has_red else COLORS["accent_border"]
+        self.adv_rec_box.configure(bg=rec_bg, highlightbackground=rec_bd)
+        self.adv_headline_lbl.configure(
+            text=f"[{ougi_mode}] {rec.get('headline', '')}",
+            bg=rec_bg,
+            fg=COLORS["red_fg"] if has_red else COLORS["accent_text"],
+        )
+        step_lines = " → ".join(rec.get("steps") or [])
+        reason_s = rec.get("reason") or ""
+        tips_s = " / ".join(rec.get("tips") or [])
+        detail_lines = [x for x in (step_lines, reason_s, f"提示：{tips_s}" if tips_s else "") if x]
+        self.adv_steps_lbl.configure(text="\n".join(detail_lines), bg=rec_bg)
+        self.adv_warn_lbl.configure(
+            text="\n".join(warns) if warns else "",
+            bg=rec_bg,
+            fg=COLORS["red_fg"] if has_red else COLORS["yellow"],
+        )

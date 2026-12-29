@@ -2,6 +2,27 @@
 
 本项目采用 [Semantic Versioning](https://semver.org/lang/zh-CN/)（`vMAJOR.MINOR.PATCH`）。
 
+## [1.3.2] - 2026-12-29
+
+### Added
+- **页面崩溃、浏览器错页与 GBF 版本更新弹窗自动自愈**（`core/recovery.py`、`core/session.py`、`core/engine.py`、`modules/autocollect.py`、`modules/superkey.py`、`core/config.py`、`tests/test_page_recovery.py`）：
+  - 新增统一恢复判定模块 `core/recovery.py`（`classify_gbf_popup`、`is_browser_error_url`、`is_crash_cdp_error`、`ReloadBackoff` 指数退避 `4s → 10s → 20s → 40s → 60s` 与 20s 稳定自动归零）及全局配置项 `auto_page_recovery`（默认开启）；
+  - `GbfSession` 启用 `Inspector.enable` 并监听 `Inspector.targetCrashed`，新增 `recover_crashed_page()` 通过 Browser 进程托管的 `Page.reload` / `Page.navigate` 复活已崩溃（Aw, Snap!）或断网错页目标，且在 `_pick_target` 中对落入 `chrome-error://` 的已钉住标签页保持绑定不误解绑；
+  - 主战页（`UnifiedEngine`）与后台收菜页（`AutoCollectModule`）统一识别 `chrome-error://`、502/503/504 错页与 GBF 版本更新弹窗（`アップデート` / `最新バージョン` / `ゲームの更新` / `データの更新` / `Version Update` 等，兼容无 `.prt-popup-header` 的弹窗容器），自动执行 `Page.reload(ignoreCache=True)` 或拉回原页面恢复运行；
+  - 严守安全边界：`画像認証` 弹窗最高优先级冻结绝不刷新，`メンテナンス` 维护弹窗降频记录绝不硬刷，正常手动切页仍保持静默待机。
+- **河道修车模式与堵车自发「时长继承」**（`modules/autojoin.py`、`modules/autohost.py`、`modules/superkey.py`、`ui/autohost_panel.py`、`ui/hub_window.py`、`tests/test_repair_and_timer_inherit.py`）：
+  - 新增河道堵车修车模式（与堵车自动自发严格互斥）：遇到 3 本上限先缓冲等待后台收菜腾位，仍堵车则切入最早在途本修车，后台腾位即中止修车回河道，团灭自动跳过已死本；
+  - 自动自发新增「时长继承」开关，堵车插播期间保持 SuperKey 定时倒计时连续走表并在定时到时平滑收尾当前场次。
+- **手机 SkyLeap 录像同步与天元六色之理战术顾问**（`core/mobile_sync_server.py`、`core/tengen_advisor.py`、`core/battle_telemetry.py`、`modules/battle_recorder.py`、`ui/battle_record_panel.py`、`android_skyleap/`、`start_mobile_sync.cmd`、`tools/mobile_sync_daemon.py`、`tests/test_mobile_sync_server.py`、`tests/test_battle_recorder.py`）：
+  - 新增 HTTPS 手机录像接收服务与 Android SkyLeap Xposed 伴侣模块源码，支持局域网/公网转发同步高难录像并自动生成战报；
+  - 深化高难战斗遥测解析与 `tengen_advisor` 规则回测，升级战斗录制面板展示；新增 `tools/net_bench*` 网络基准探测脚本。
+
+### Fixed
+- **修复后台收菜页遭遇网络波动后静默卡死不恢复与未就绪误校准问题**（`modules/autocollect.py`、`core/session.py`）：
+  - 自动检测浏览器错页（`chrome-error://chromewebdata/`）与 `通信エラー`（如 `F-001`）并退避拉回 `#quest/assist/unclaimed`，自愈后若短暂重定向至 `#top` / `#mypage` 自动归位，同时保留正常手动浏览静默待机；
+  - 新增 `listReady` 判定，避免未领取页尚未完成 AJAX 渲染时误判为空列表。
+- **加固 Telegram 通知、技能刷新与 Chrome 启动器**（`core/notifier.py`、`modules/skill_refresh.py`、`core/chrome_launcher.py`、`tests/test_telegram_notify.py`、`tests/test_custom_skill_refresh.py`）。
+
 ## [1.3.1] - 2026-12-27
 
 ### Added

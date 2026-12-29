@@ -32,6 +32,29 @@ from core.session import GbfSession
 __all__ = ["SkillRefreshModule"]
 
 
+def _is_zosimos_proc(scenario: list[dict[str, Any]] | None) -> bool:
+    """判断本次技能回包 scenario 是否触发了暗书主手 3 技被动「カイロクメタ」（含 I/II/III 或 status=74583）。"""
+    if not isinstance(scenario, list):
+        return False
+    for step in scenario:
+        if not isinstance(step, dict):
+            continue
+        cmd = str(step.get("cmd") or "")
+        if cmd in ("ability", "windoweffect"):
+            if "カイロクメタ" in str(step.get("name") or ""):
+                return True
+        elif cmd == "message":
+            data = step.get("data")
+            pm = data.get("player") if isinstance(data, dict) else None
+            if isinstance(pm, list):
+                for grp in pm:
+                    items = grp if isinstance(grp, list) else [grp]
+                    for it in items:
+                        if isinstance(it, dict) and str(it.get("status") or "") == "74583":
+                            return True
+    return False
+
+
 class SkillRefreshModule:
     DEFAULT_RECORD_TIMEOUT_S = 60.0
     RELOAD_DEBOUNCE_S = 0.40
@@ -50,6 +73,8 @@ class SkillRefreshModule:
         is_loop_locked: Callable[[], bool] | None = None,
         is_autojoin_active: Callable[[], bool] | None = None,
         is_autohost_active: Callable[[], bool] | None = None,
+        is_repair_active: Callable[[], bool] | None = None,
+        is_battle_recorder_active: Callable[[], bool] | None = None,
         is_event_claimed: Callable[[BattleActionEvent], bool] | None = None,
     ) -> None:
         self.session = session
@@ -63,6 +88,8 @@ class SkillRefreshModule:
         self._is_loop_locked = is_loop_locked or (lambda: False)
         self._is_autojoin_active = is_autojoin_active or (lambda: False)
         self._is_autohost_active = is_autohost_active or (lambda: False)
+        self._is_repair_active = is_repair_active or (lambda: False)
+        self._is_battle_recorder_active = is_battle_recorder_active or (lambda: False)
         self._is_event_claimed = is_event_claimed or (lambda _ev: False)
 
         self._lock = threading.Lock()
@@ -86,6 +113,14 @@ class SkillRefreshModule:
     @property
     def in_autojoin(self) -> bool:
         return bool(self.config.get("skill_refresh_in_autojoin", False))
+
+    @property
+    def fc_enabled(self) -> bool:
+        return bool(self.config.get("skill_refresh_fc_enabled", False))
+
+    @property
+    def zosimos_enabled(self) -> bool:
+        return bool(self.config.get("skill_refresh_zosimos_enabled", False))
 
     @property
     def is_recording(self) -> bool:
@@ -203,7 +238,11 @@ class SkillRefreshModule:
             return False
         if self._is_autohost_active():
             return self.in_autohost
+        if self._is_repair_active():
+            return False
         if self._is_loop_locked():
+            return True
+        if self._is_battle_recorder_active():
             return True
         if self.in_autojoin and self._is_autojoin_active() and "#raid_multi/" in cur_hash:
             return True
@@ -219,35 +258,51 @@ class SkillRefreshModule:
         return None
 
     def _on_battle_action(self, ev: BattleActionEvent) -> None:
-        if ev.kind != "ability":
+        if ev.kind not in ("ability", "fc"):
             return
 
-        # 1. 录制态最高优先：捕获当前释放的技能并自动停止录制，不借机刷新干扰
+        # 1. 录制态最高优先：仅捕获 ability，不借机刷新干扰
         if self.is_recording:
-            self._capture_skill(ev)
+            if ev.kind == "ability":
+                self._capture_skill(ev)
             return
 
-        # 2. P0 / P1 安全门控：验证码或本技能已触发 WIN 时绝不刷新
-        if self.captcha.is_active or ev.has_win:
+        # 2. P0 / P1 安全门控：验证码或本动作已触发 WIN/LOSE 时绝不刷新
+        if self.captcha.is_active or ev.has_win or ev.has_lose:
             return
 
-        # 3. 仲裁防双刷：若河道定制化刷新已对该事件执行了撤退或技能前 X 次刷新，直接让位
-        if self._is_event_claimed(ev):
+        # 3. 仲裁防双刷：若河道定制化刷新/高难录制已对该事件触发刷新，直接让位
+        if self._is_event_claimed(ev) or getattr(ev, "claimed", False):
             return
 
         cur_hash = self.session.current_hash or ""
         if not self.is_scope_active(cur_hash):
             return
 
-        eff_id, _icon_id, name = self.tracker.resolve_ability_meta(
-            ev.raid_id,
-            ev.ability_id,
-            sub_param=ev.sub_param,
-            fallback_name=ev.ability_name,
-        )
-        matched = self.find_enabled_skill(eff_id)
-        if matched is None:
-            return
+        trigger_label = ""
+        log_detail = ""
+        if ev.kind == "fc":
+            if not self.fc_enabled:
+                return
+            trigger_label = "FC"
+            log_detail = "命中固定开关「FC 刷新」(Fatal Chain)"
+        else:
+            # ev.kind == "ability"：优先判断暗书满3技触发 カイロクメタ，再匹配自定义技能表
+            if self.zosimos_enabled and _is_zosimos_proc(ev.scenario):
+                trigger_label = "暗书3技(カイロクメタ)"
+                log_detail = "命中固定开关「暗书3技刷新」(触发 カイロクメタ)"
+            else:
+                eff_id, _icon_id, name = self.tracker.resolve_ability_meta(
+                    ev.raid_id,
+                    ev.ability_id,
+                    sub_param=ev.sub_param,
+                    fallback_name=ev.ability_name,
+                )
+                matched = self.find_enabled_skill(eff_id)
+                if matched is None:
+                    return
+                trigger_label = matched.get("note") or name or eff_id
+                log_detail = f"命中特定技能「{trigger_label}」(ID:{eff_id})"
 
         now = time.monotonic()
         with self._lock:
@@ -256,16 +311,16 @@ class SkillRefreshModule:
             self._last_reload_at = now
             self.refresh_count += 1
 
+        ev.claimed = True
         d_min = int(self.config.get("skill_refresh_delay_min", 50))
         d_max = max(d_min, int(self.config.get("skill_refresh_delay_max", 150)))
         delay_ms = random.randint(max(0, d_min), max(0, d_max))
-        label = matched.get("note") or name or eff_id
         self.log.info(
             "SkillRefresh",
-            f"命中特定技能「{label}」(ID:{eff_id}) → {delay_ms}ms 后 F5 刷新",
+            f"{log_detail} → {delay_ms}ms 后 F5 刷新",
         )
         self.navigator.reload(
             expected_hash=cur_hash,
             delay_ms=delay_ms,
-            reason=f"特定技能刷新:{label}",
+            reason=f"特定技能刷新:{trigger_label}",
         )

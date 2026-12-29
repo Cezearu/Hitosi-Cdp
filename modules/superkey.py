@@ -45,10 +45,40 @@ DETECT_PAGE_JS = r"""
   const raidRe = /(^#|\/)raid/i;
   const extraRe = /^#quest\/extra(\/|$|\?)/i;
 
+  const isBrowserError = (
+    location.protocol === 'chrome-error:' ||
+    href.indexOf('chrome-error://') === 0 ||
+    !!document.querySelector('#main-frame-error, .neterror, #sub-frame-error') ||
+    (document.readyState === 'complete' &&
+      !document.querySelector('#wrapper, .contents, .cnt-global-header, #cnt-global-header') &&
+      /\b(502|503|504)\b|bad gateway|service unavailable|gateway time-?out/i.test((document.body && document.body.innerText) || ''))
+  );
+  if (isBrowserError) {
+    return JSON.stringify({
+      page: 'error', hash, href, browserError: true,
+      popupHeader: '', popupBody: '', popupBtns: [], captcha: false,
+    });
+  }
+
   const vis = el => {
     if (!el) return false;
     const s = getComputedStyle(el);
     return s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0;
+  };
+
+  const collectBtns = root => {
+    const btns = [];
+    if (!root) return btns;
+    const seenBtns = new Set();
+    for (const b of root.querySelectorAll('.btn-usual-ok, .btn-usual-close, .btn-usual-cancel, .btn-usual-text, .btn-command-forward, .prt-popup-footer [class*="btn-"]')) {
+      if (seenBtns.has(b)) continue;
+      seenBtns.add(b);
+      if (vis(b)) {
+        const t = (b.textContent || '').replace(/\s+/g, ' ').trim();
+        btns.push(t || String(b.className || '').trim().slice(0, 40));
+      }
+    }
+    return btns;
   };
 
   const findVisiblePopup = () => {
@@ -57,23 +87,26 @@ DETECT_PAGE_JS = r"""
       if (el.offsetParent !== null || el.getClientRects().length > 0) {
         if (vis(el)) {
           const root = el.closest('.popup-view-root, .pop-usual') || el.parentElement;
-          const bodyEl = root ? root.querySelector('.prt-popup-body') : null;
-          const btns = [];
-          if (root) {
-            const seenBtns = new Set();
-            for (const b of root.querySelectorAll('.btn-usual-ok, .btn-usual-close, .btn-usual-cancel, .btn-usual-text, .btn-command-forward, .prt-popup-footer [class*="btn-"]')) {
-              if (seenBtns.has(b)) continue;
-              seenBtns.add(b);
-              if (vis(b)) {
-                const t = (b.textContent || '').replace(/\s+/g, ' ').trim();
-                btns.push(t || String(b.className || '').trim().slice(0, 40));
-              }
-            }
-          }
+          const bodyEl = root ? root.querySelector('.prt-popup-body, .txt-popup-body') : null;
           return {
             header: (el.textContent || '').trim(),
             body: bodyEl ? (bodyEl.textContent || '').replace(/\s+/g, ' ').trim() : '',
-            btns,
+            btns: collectBtns(root),
+            root,
+          };
+        }
+      }
+    }
+    for (const root of document.querySelectorAll('.pop-usual.pop-show, .popup-view-root .pop-show')) {
+      if ((root.offsetParent !== null || root.getClientRects().length > 0) && vis(root)) {
+        const bodyEl = root.querySelector('.prt-popup-body, .txt-popup-body');
+        const bodyText = bodyEl ? (bodyEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+        if (bodyText) {
+          const hdrEl = root.querySelector('.prt-popup-header');
+          return {
+            header: hdrEl ? (hdrEl.textContent || '').trim() : '',
+            body: bodyText,
+            btns: collectBtns(root),
             root,
           };
         }
@@ -643,6 +676,7 @@ class SuperKeyModule:
 
         self._cursor: tuple[float, float] | None = None
         self._stop_flag = False
+        self._repair_fallback_attack = False
 
         # 定时结束「本场收尾兜底」状态：倒计时归零若仍在副本中（含 READY 界面），继续完成当前战斗后再彻底停止
         self._drain_lock = threading.Lock()
@@ -1022,11 +1056,23 @@ class SuperKeyModule:
         self.enabled = True
         self.log.info("SuperKey", f"启动监控（兜底：{'FULL' if self.mode == 'full' else '攻擊'}）")
 
+    def set_mode(self, mode: str) -> None:
+        """在不重置定时/收尾状态的前提下切换兜底模式（供修车/自发平滑切换）。"""
+        target = "full" if mode == "full" else "attack"
+        if self.mode != target:
+            self.mode = target
+            self.log.info("SuperKey", f"切换兜底模式 → {'FULL' if target == 'full' else '攻擊'}")
+
+    def set_repair_fallback(self, active: bool) -> None:
+        """开启/关闭修车无 FA 按钮自动回落点攻擊策略。"""
+        self._repair_fallback_attack = bool(active)
+
     def stop(self, reason: str = "") -> None:
         self._clear_drain_state()
         was = self.enabled
         self.enabled = False
         self._stop_flag = True
+        self._repair_fallback_attack = False
         self._bp_stop_requested = True
         ctx = self.active_battle
         if ctx is not None and ctx.state == BattleCtx.READY_TAP:
@@ -1963,6 +2009,26 @@ class SuperKeyModule:
             ctx.last_attack_at = now_m
             self.stats["attacks"] += 1
             self.log.debug("SuperKey", f"兜底：点击攻擊 @ ({px:.0f},{py:.0f})")
+            if not self.dry_run:
+                self.click(px, py)
+            return
+
+        # 修车模式兜底：优先维持 FULL，但若进战后未检测到 .btn-auto（未开启 FA 的副本），等待短暂稳定后直接点攻擊
+        if (
+            self.mode == "full"
+            and self._repair_fallback_attack
+            and not info.get("full")
+            and not info.get("attackDispatched")
+            and attack_vis
+            and ctx.waiting_since is not None
+            and (now_m - ctx.waiting_since) >= 0.8
+            and (now_m - ctx.last_attack_at) >= atk_cd
+        ):
+            atk = info["attack"]
+            px, py = self.pick_point(atk, inset=0.03, vw=info.get("vw"), vh=info.get("vh"))
+            ctx.last_attack_at = now_m
+            self.stats["attacks"] += 1
+            self.log.info("SuperKey", f"修车兜底：未检测到 FA 按钮，直接点击攻擊 @ ({px:.0f},{py:.0f})")
             if not self.dry_run:
                 self.click(px, py)
             return

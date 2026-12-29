@@ -27,3 +27,8 @@ desktop.ini
 # IDE / 编辑器目录
 .vscode/
 .idea/
+
+# Android SkyLeap 构建缓存与成品 APK
+android_skyleap/.toolchain/
+android_skyleap/build/
+android_skyleap/dist/

@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 __all__ = [
     "DEFAULT_CHROME_START_URL",
+    "DEFAULT_CHROME_DISK_CACHE_SIZE",
     "default_chrome_user_data_dir",
     "extract_cdp_port",
     "is_local_cdp_endpoint",
@@ -20,6 +21,7 @@ __all__ = [
 ]
 
 DEFAULT_CHROME_START_URL = "https://game.granbluefantasy.jp/"
+DEFAULT_CHROME_DISK_CACHE_SIZE = 1024 * 1024 * 1024  # 1 GB 专属 HTTP 磁盘缓存上限
 
 
 def default_chrome_user_data_dir() -> str:
@@ -122,6 +124,7 @@ def build_chrome_launch_command(
     user_data_dir: str = "",
     profile_dir: str = "Default",
     start_url: str = DEFAULT_CHROME_START_URL,
+    disk_cache_size: int = DEFAULT_CHROME_DISK_CACHE_SIZE,
 ) -> list[str]:
     """构造与用户快捷方式一致的 Chrome 调试启动命令行。"""
     exe = _clean_path_str(chrome_exe)
@@ -129,16 +132,21 @@ def build_chrome_launch_command(
     prof = str(profile_dir or "").strip() or "Default"
     url = str(start_url or "").strip() or DEFAULT_CHROME_START_URL
 
-    return [
+    cmd = [
         exe,
         f"--remote-debugging-port={int(port)}",
         f"--user-data-dir={data_dir}",
         f"--profile-directory={prof}",
+    ]
+    if int(disk_cache_size) > 0:
+        cmd.append(f"--disk-cache-size={int(disk_cache_size)}")
+    cmd.extend([
         "--no-first-run",
         "--no-default-browser-check",
         "--new-window",
         url,
-    ]
+    ])
+    return cmd
 
 
 def launch_chrome_process(cmd: list[str]) -> subprocess.Popen:

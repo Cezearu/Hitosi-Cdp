@@ -17,6 +17,7 @@ import json
 import os
 import random
 import re
+import shutil
 import threading
 import time
 from dataclasses import dataclass, field
@@ -32,6 +33,7 @@ from core.battle_telemetry import (
     extract_battle_party_from_start,
     should_record_raid,
 )
+from core.tengen_advisor import TengenLiveAdvisor, backtest_record_dir, render_backtest_md
 from core.battle_tracker import BattleTracker
 from core.captcha import CaptchaGuard
 from core.config import ConfigStore
@@ -77,6 +79,8 @@ def _classify_rest_packet(path: str) -> str:
         return "hiddenweapon"
     if "assist" in p and ("multiraid" in p or "raid" in p):
         return "assist"
+    if "retire" in p:
+        return "retire"
     return ""
 
 
@@ -154,8 +158,10 @@ class ActiveRecordingSession:
     finished: bool = False
     result: str = "in_progress"
     has_deck_snapshot: bool = False
+    is_trial_multi: bool = False
     last_written_kind: str = ""
     last_written_at: float = field(default_factory=time.monotonic)
+    advisor: TengenLiveAdvisor | None = None
 
 
 class BattleRecorderModule:
@@ -191,11 +197,14 @@ class BattleRecorderModule:
         self._sessions: dict[str, ActiveRecordingSession] = {}
         self._current_raid_id: str = ""
         self._last_reload_at: float = 0.0
+        self._backfilling: bool = False
         self.state_version: int = 0
 
         self.network.subscribe_api_json(self._on_api_json)
         self.network.subscribe_battle_action(self._on_battle_action)
         self.network.subscribe_ws_frame(self._on_ws_frame)
+        if hasattr(self.session, "add_hash_listener"):
+            self.session.add_hash_listener(self._on_hash_changed)
 
     # ---------------- properties ----------------
 
@@ -243,11 +252,44 @@ class BattleRecorderModule:
                 "packet_count": sess.packet_count if sess else 0,
                 "auto_reloads": sess.auto_reloads if sess else 0,
                 "has_deck_snapshot": sess.has_deck_snapshot if sess else False,
+                "is_trial_multi": sess.is_trial_multi if sess else False,
                 "record_dir": str(sess.record_dir) if sess else "",
                 "deck_cache": dc,
                 "state_version": self.state_version,
                 "deck_cache_version": self.deck_cache.version,
             }
+
+    def is_recording_current_hash(self, cur_hash: str) -> bool:
+        """判断当前页面是否处于激活中的高难录制战斗页。"""
+        if not self.enabled:
+            return False
+        h = str(cur_hash or "")
+        if "#raid" not in h or "#result" in h:
+            return False
+        with self._lock:
+            sess = self._sessions.get(self._current_raid_id) if self._current_raid_id else None
+            if sess is None or sess.finished:
+                return False
+            return not sess.raid_id or f"/{sess.raid_id}" in h
+
+    def get_live_advice(self) -> dict[str, Any] | None:
+        """返回当前录制中天元战斗的实时打法优化器建议快照（无激活天元会话时返回 None）。"""
+        with self._lock:
+            sess = self._sessions.get(self._current_raid_id) if self._current_raid_id else None
+            if sess is None or sess.advisor is None or not sess.advisor.initialized:
+                return None
+            return json.loads(json.dumps(sess.advisor.last_advice))
+
+    def backtest_record(self, record_dir: str | Path) -> tuple[dict[str, Any], Path]:
+        """对历史天元录像跑离线优化器回测，并落盘 advisor_backtest.md。"""
+        rdir = Path(record_dir)
+        bt = backtest_record_dir(rdir)
+        md = render_backtest_md(bt)
+        out_p = rdir / "advisor_backtest.md"
+        tmp = rdir / "advisor_backtest.md.tmp"
+        tmp.write_text(md, encoding="utf-8")
+        os.replace(tmp, out_p)
+        return bt, out_p
 
     # ---------------- session management ----------------
 
@@ -260,11 +302,27 @@ class BattleRecorderModule:
         chapter_name: str,
         start_raw: dict[str, Any],
     ) -> ActiveRecordingSession:
+        prev_to_finalize: ActiveRecordingSession | None = None
         with self._lock:
             existing = self._sessions.get(raid_id)
             if existing is not None:
+                # 若玩家只是临时切出又回到同一场未结束战斗，无缝恢复录制并清除撤退标记
+                if existing.finished and existing.result == "retreat":
+                    existing.finished = False
+                    existing.result = "in_progress"
+                    self._update_meta_json(existing.record_dir, {"forced_result": ""})
+                    self.state_version += 1
                 self._current_raid_id = raid_id
                 return existing
+
+            # 若上一场战斗尚未封口（如练习房中途撤退后直接开新房），先自动导出上一场战报
+            if self._current_raid_id and self._current_raid_id != raid_id:
+                old_sess = self._sessions.get(self._current_raid_id)
+                if old_sess is not None and not old_sess.finished and old_sess.packet_count > 0:
+                    old_sess.finished = True
+                    old_sess.result = "retreat"
+                    self._update_meta_json(old_sess.record_dir, {"forced_result": "retreat"})
+                    prev_to_finalize = old_sess
 
             self.records_dir.mkdir(parents=True, exist_ok=True)
             ts_tag = datetime.now(timezone.utc).astimezone(_BJ_TZ).strftime("%Y%m%d_%H%M%S")
@@ -293,6 +351,7 @@ class BattleRecorderModule:
                 )
 
             now_iso = _now_iso()
+            is_trial = bool(start_raw.get("is_trial_multi"))
             meta = {
                 "raid_id": raid_id,
                 "quest_id": quest_id,
@@ -301,6 +360,7 @@ class BattleRecorderModule:
                 "chapter_name": chapter_name,
                 "started_at": now_iso,
                 "has_deck_snapshot": has_deck,
+                "is_trial_multi": is_trial,
             }
             (rec_dir / "meta.json").write_text(
                 json.dumps(meta, ensure_ascii=False, indent=2),
@@ -316,6 +376,8 @@ class BattleRecorderModule:
                 record_dir=rec_dir,
                 started_at=now_iso,
                 has_deck_snapshot=has_deck,
+                is_trial_multi=is_trial,
+                advisor=TengenLiveAdvisor() if raid_kind == "tengen" else None,
             )
             self._sessions[raid_id] = sess
             self._current_raid_id = raid_id
@@ -326,16 +388,19 @@ class BattleRecorderModule:
                 self._sessions.pop(oldest, None)
             self.state_version += 1
 
+        if prev_to_finalize is not None:
+            self._finalize_async(prev_to_finalize.record_dir, reason="AUTO_RETREAT")
+
+        trial_note = " [练习房]" if is_trial else ""
         deck_note = "已关联武器盘/编成快照" if has_deck else "未命中武器盘缓存（将从战内提取角色技能与召唤说明）"
         self.log.info(
             "BattleRec",
-            f"开始全量录制 [{raid_kind}] {boss_name or chapter_name} (raid={raid_id}) · {deck_note}",
+            f"开始全量录制 [{raid_kind}]{trial_note} {boss_name or chapter_name} (raid={raid_id}) · {deck_note}",
         )
         return sess
 
     def _append_packet(self, sess: ActiveRecordingSession, record: dict[str, Any]) -> None:
         jsonl_path = sess.record_dir / "raw_packets.jsonl"
-        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
         with self._lock:
             sess.packet_count += 1
             record["seq"] = sess.packet_count
@@ -345,6 +410,17 @@ class BattleRecorderModule:
                 f.flush()
             sess.last_written_kind = str(record.get("kind") or "")
             sess.last_written_at = time.monotonic()
+            # 同步喂给本地实时打法优化器（纯内存毫秒计算，不阻塞抓包）
+            if sess.advisor is not None and record.get("kind") != "ws":
+                try:
+                    sess.advisor.feed_packet(
+                        str(record.get("kind") or ""),
+                        record.get("request") if isinstance(record.get("request"), dict) else None,
+                        record.get("response") if isinstance(record.get("response"), dict) else None,
+                        ts=str(record.get("ts") or ""),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             self.state_version += 1
 
     # ---------------- NetworkBus handlers ----------------
@@ -457,6 +533,46 @@ class BattleRecorderModule:
                 "response": res,
             },
         )
+        # 收到撤退包（retire）：立即封口并后台自动重算完整战报，无需人工再点重算
+        if kind == "retire":
+            with self._lock:
+                sess.finished = True
+                sess.result = "retreat"
+                self._update_meta_json(sess.record_dir, {"forced_result": "retreat"})
+                self.state_version += 1
+            self._finalize_async(sess.record_dir, reason="RETREAT")
+
+    def _on_hash_changed(self, _old_hash: str, new_hash: str) -> None:
+        """监听浏览器离开当前高难战斗页（如中途撤退回大厅/换本/结算页），自动后台封口重算战报。"""
+        if not self.enabled:
+            return
+        nh = str(new_hash or "")
+        to_finalize: tuple[Path, str] | None = None
+        with self._lock:
+            sess = self._sessions.get(self._current_raid_id) if self._current_raid_id else None
+            if sess is None or sess.finished or sess.packet_count <= 0:
+                return
+            in_same_raid = (
+                "#raid" in nh
+                and "#result" not in nh
+                and (not sess.raid_id or f"/{sess.raid_id}" in nh)
+            )
+            if in_same_raid:
+                return
+            if "#result" in nh:
+                sess.finished = True
+                to_finalize = (sess.record_dir, "RESULT_PAGE")
+            else:
+                # 离开战斗页（撤退/回大厅/进新本）：立即后台出报告；若稍后重进同 raid_id 会无缝续录
+                sess.finished = True
+                sess.result = "retreat"
+                self._update_meta_json(sess.record_dir, {"forced_result": "retreat"})
+                to_finalize = (sess.record_dir, "LEAVE_RAID")
+            self.state_version += 1
+
+        if to_finalize is not None:
+            rdir, reason = to_finalize
+            self._finalize_async(rdir, reason=reason)
 
     def _on_ws_frame(self, payload: str) -> None:
         if not self.enabled or not self.capture_ws:
@@ -540,14 +656,42 @@ class BattleRecorderModule:
 
     # ---------------- finalization, export & history ----------------
 
+    @staticmethod
+    def _update_meta_json(record_dir: Path, patch: dict[str, Any]) -> None:
+        meta_path = record_dir / "meta.json"
+        data: dict[str, Any] = {}
+        if meta_path.exists():
+            try:
+                obj = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(obj, dict):
+                    data = obj
+            except Exception:  # noqa: BLE001
+                data = {}
+        for k, v in patch.items():
+            if v == "" and k in ("forced_result", "label"):
+                data.pop(k, None)
+            else:
+                data[k] = v
+        try:
+            tmp = record_dir / "meta.json.tmp"
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, meta_path)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _finalize_async(self, record_dir: Path, *, reason: str = "") -> None:
         def _worker() -> None:
             try:
                 report = analyze_record_dir(record_dir, deck_cache=self.deck_cache)
                 meta = report.get("meta") or {}
+                if meta.get("raid_kind") == "tengen":
+                    try:
+                        self.backtest_record(record_dir)
+                    except Exception:  # noqa: BLE001
+                        pass
                 self.log.info(
                     "BattleRec",
-                    f"战报已生成({reason})：{meta.get('boss_name', '')} · "
+                    f"战报已自动生成({reason})：{meta.get('opening_pair') or meta.get('boss_name', '')} · "
                     f"{meta.get('total_turns', 0)}回合 · 结果={meta.get('result', '')} → {record_dir.name}",
                 )
                 with self._lock:
@@ -556,6 +700,73 @@ class BattleRecorderModule:
                 self.log.error("BattleRec", f"生成战报失败 ({record_dir.name}): {exc}")
 
         threading.Thread(target=_worker, name="battle-rec-export", daemon=True).start()
+
+    def _schedule_auto_backfill(self, stale_dirs: list[Path]) -> None:
+        if not stale_dirs:
+            return
+        with self._lock:
+            if self._backfilling:
+                return
+            self._backfilling = True
+
+        def _worker() -> None:
+            try:
+                updated = 0
+                for d in stale_dirs[:8]:
+                    try:
+                        rep = analyze_record_dir(d, deck_cache=self.deck_cache)
+                        if (rep.get("meta") or {}).get("raid_kind") == "tengen" and not (d / "advisor_backtest.md").exists():
+                            try:
+                                self.backtest_record(d)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        updated += 1
+                    except Exception:  # noqa: BLE001
+                        pass
+                if updated > 0:
+                    with self._lock:
+                        self.state_version += 1
+            finally:
+                with self._lock:
+                    self._backfilling = False
+
+        threading.Thread(target=_worker, name="battle-rec-backfill", daemon=True).start()
+
+    def set_record_label(self, record_dir: str | Path, label: str) -> None:
+        """为历史战报设置或清除自定义短标签（写入 meta.json）。"""
+        rdir = Path(record_dir)
+        if not rdir.exists():
+            return
+        self._update_meta_json(rdir, {"label": str(label or "").strip()[:32]})
+        with self._lock:
+            self.state_version += 1
+
+    def delete_record(self, record_dir: str | Path) -> bool:
+        """安全删除指定战报目录（严格限定在 records_dir 内部）。"""
+        try:
+            rdir = Path(record_dir).resolve()
+            root = self.records_dir.resolve()
+        except OSError:
+            return False
+        if rdir.parent != root or not rdir.is_dir():
+            return False
+        with self._lock:
+            for rid, s in list(self._sessions.items()):
+                try:
+                    if s.record_dir.resolve() == rdir:
+                        self._sessions.pop(rid, None)
+                        if self._current_raid_id == rid:
+                            self._current_raid_id = ""
+                except OSError:
+                    pass
+        try:
+            shutil.rmtree(rdir)
+        except OSError as exc:
+            self.log.error("BattleRec", f"删除战报失败 ({rdir.name}): {exc}")
+            return False
+        with self._lock:
+            self.state_version += 1
+        return True
 
     def finalize_active(self, raid_id: str | None = None) -> dict[str, Any] | None:
         """同步导出当前（或指定）录制中战斗的完整 JSON + Markdown 战报。"""
@@ -590,7 +801,7 @@ class BattleRecorderModule:
         os.replace(tmp, rdir / "strategy_notes.md")
         return self.reanalyze(rdir)
 
-    def list_records(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_records(self, limit: int = 50, *, auto_backfill: bool = True) -> list[dict[str, Any]]:
         if not self.records_dir.exists():
             return []
         dirs = sorted(
@@ -598,54 +809,166 @@ class BattleRecorderModule:
             key=lambda p: p.name,
             reverse=True,
         )[: max(1, int(limit))]
+
+        with self._lock:
+            active_dirs = {
+                str(s.record_dir)
+                for s in self._sessions.values()
+                if not s.finished
+            }
+
+        stale_dirs: list[Path] = []
         out: list[dict[str, Any]] = []
         for d in dirs:
+            raw_path = d / "raw_packets.jsonl"
             rep_path = d / "battle_report.json"
             meta_path = d / "meta.json"
+            is_active = str(d) in active_dirs
+
+            custom_label = ""
+            forced_result = ""
+            meta_hint: dict[str, Any] = {}
+            if meta_path.exists():
+                try:
+                    mh = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(mh, dict):
+                        meta_hint = mh
+                        custom_label = str(mh.get("label") or "").strip()
+                        forced_result = str(mh.get("forced_result") or "").strip()
+                except Exception:  # noqa: BLE001
+                    pass
+
+            needs_reanalyze = False
+            if not is_active:
+                if not rep_path.exists():
+                    needs_reanalyze = True
+                else:
+                    try:
+                        if raw_path.stat().st_mtime > rep_path.stat().st_mtime + 2.0:
+                            needs_reanalyze = True
+                    except OSError:
+                        pass
+            if needs_reanalyze:
+                stale_dirs.append(d)
+
             item: dict[str, Any] = {
                 "dir": str(d),
                 "folder": d.name,
-                "raid_id": "",
-                "raid_kind": "other",
-                "boss_name": d.name,
-                "started_at": "",
+                "raid_id": str(meta_hint.get("raid_id") or ""),
+                "raid_kind": str(meta_hint.get("raid_kind") or "other"),
+                "boss_name": str(meta_hint.get("boss_name") or d.name),
+                "started_at": str(meta_hint.get("started_at") or ""),
                 "total_turns": 0,
                 "packet_count": 0,
-                "result": "raw_only",
+                "result": "recording" if is_active else (forced_result or "raw_only"),
                 "has_weapon_grid": (d / "deck_snapshot.json").exists(),
+                "is_trial_multi": bool(meta_hint.get("is_trial_multi")),
                 "has_report": rep_path.exists(),
                 "has_summary_md": (d / "battle_summary.md").exists(),
+                "has_backtest": (d / "advisor_backtest.md").exists(),
+                "opening_pair": "",
+                "route": "",
+                "final_hp_pct": 100.0,
+                "crucible_at_40": None,
+                "final_stage_tag": "",
+                "total_damage": 0,
+                "label": custom_label,
+                "is_active": is_active,
             }
             if rep_path.exists():
                 try:
                     rep = json.loads(rep_path.read_text(encoding="utf-8"))
                     m = rep.get("meta") or {}
                     dk = rep.get("deck") or {}
+                    res_val = "recording" if is_active else str(m.get("result") or forced_result or "in_progress")
+                    if res_val == "in_progress" and forced_result:
+                        res_val = forced_result
+                    tot_dmg = sum(int(v or 0) for v in (m.get("total_damage_by_bucket") or {}).values())
+
+                    # 兼容旧版 battle_report.json：若 meta 缺少战局指纹，轻量从 turns 兜底提取
+                    op_pair = str(m.get("opening_pair") or "")
+                    route = str(m.get("route") or "")
+                    f_hp = m.get("final_hp_pct")
+                    c40 = m.get("crucible_at_40")
+                    stage_tag = str(m.get("final_stage_tag") or "")
+                    if (not op_pair or f_hp is None) and rep.get("turns"):
+                        turns = rep.get("turns") or []
+                        sp: list[str] = []
+                        last_c = last_h = last_p = 0
+                        for t in turns:
+                            pre = t.get("pre_state") or {}
+                            post = t.get("post_state") or {}
+                            ts = pre.get("tengen_state") or {}
+                            pr = str(ts.get("pair") or "")
+                            if pr in ("火风", "水土", "光暗") and pr not in sp:
+                                sp.append(pr)
+                            hp_pre = float(pre.get("boss_hp_pct", 100.0))
+                            hp_post = float(post.get("boss_hp_pct", hp_pre)) if post.get("boss_hp_pct") is not None else hp_pre
+                            f_hp = round(hp_post, 1)
+                            last_c = int(ts.get("crucible_lv") or 0)
+                            last_h = int(ts.get("halo_lv") or 0)
+                            last_p = len(ts.get("pearls") or [])
+                            if hp_pre <= 40.0 and c40 is None:
+                                c40 = last_c
+                        if not op_pair and sp:
+                            op_pair = sp[0]
+                        if not route and sp:
+                            route = "→".join(sp)
+                        if not stage_tag:
+                            bits = []
+                            if last_h > 0:
+                                bits.append(f"轮{last_h}")
+                            elif c40 is not None:
+                                bits.append(f"坩{c40}")
+                            elif last_c > 0:
+                                bits.append(f"坩{last_c}")
+                            if last_p > 0:
+                                bits.append(f"玉{last_p}")
+                            stage_tag = "·".join(bits)
+
+                    if not op_pair and str(m.get("raid_kind") or "") == "tengen":
+                        bn = str(m.get("boss_name") or "")
+                        if "朱" in bn or "翠" in bn:
+                            op_pair = "火风"
+                        elif "碧" in bn or "金" in bn:
+                            op_pair = "水土"
+                        elif "白" in bn or "黒" in bn:
+                            op_pair = "光暗"
+                    if not route and op_pair:
+                        route = op_pair
+
                     item.update({
-                        "raid_id": str(m.get("raid_id") or ""),
-                        "raid_kind": str(m.get("raid_kind") or "other"),
+                        "raid_id": str(m.get("raid_id") or item["raid_id"]),
+                        "raid_kind": str(m.get("raid_kind") or item["raid_kind"]),
                         "boss_name": str(m.get("boss_name") or d.name),
-                        "started_at": str(m.get("started_at") or ""),
+                        "started_at": str(m.get("started_at") or item["started_at"]),
                         "total_turns": int(m.get("total_turns") or 0),
                         "packet_count": int(m.get("packet_count") or 0),
-                        "result": str(m.get("result") or "in_progress"),
+                        "result": res_val,
                         "has_weapon_grid": bool(dk.get("has_weapon_grid")),
+                        "is_trial_multi": bool(m.get("is_trial_multi")),
+                        "opening_pair": op_pair,
+                        "route": route,
+                        "final_hp_pct": float(f_hp) if f_hp is not None else 100.0,
+                        "crucible_at_40": c40,
+                        "final_stage_tag": stage_tag,
+                        "total_damage": tot_dmg,
                     })
                 except Exception:  # noqa: BLE001
                     pass
-            elif meta_path.exists():
-                try:
-                    m = json.loads(meta_path.read_text(encoding="utf-8"))
-                    item.update({
-                        "raid_id": str(m.get("raid_id") or ""),
-                        "raid_kind": str(m.get("raid_kind") or "other"),
-                        "boss_name": str(m.get("boss_name") or d.name),
-                        "started_at": str(m.get("started_at") or ""),
-                        "has_weapon_grid": bool(m.get("has_deck_snapshot")),
-                    })
-                except Exception:  # noqa: BLE001
-                    pass
+            elif item["raid_kind"] == "tengen":
+                bn = item["boss_name"]
+                if "朱" in bn or "翠" in bn:
+                    item["opening_pair"] = "火风"
+                elif "碧" in bn or "金" in bn:
+                    item["opening_pair"] = "水土"
+                elif "白" in bn or "黒" in bn:
+                    item["opening_pair"] = "光暗"
+                item["route"] = item["opening_pair"]
             out.append(item)
+
+        if auto_backfill and stale_dirs:
+            self._schedule_auto_backfill(stale_dirs)
         return out
 
     def stop(self) -> None:

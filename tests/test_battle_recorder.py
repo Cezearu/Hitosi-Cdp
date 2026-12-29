@@ -20,10 +20,12 @@ from core.battle_telemetry import (
     classify_high_diff_raid,
     classify_tengen_omen,
     clean_gbf_text,
+    extract_tengen_boss_state,
     parse_scenario_packet,
     render_battle_summary_md,
     should_record_raid,
 )
+from core.tengen_advisor import TengenLiveAdvisor, backtest_record_dir, render_backtest_md
 from core.battle_tracker import BattleTracker
 from core.captcha import CaptchaGuard
 from core.config import ConfigStore
@@ -51,7 +53,8 @@ def _sample_start_json(
         "turn": turn,
         "timer": 1800,
         "special_skill_flag": 1,
-        "fatal_chain": 40,
+        "chain_burst_gauge": 40,
+        "fatal_chain": {"attribute": "6", "name": "フェイタルパニッシュ", "limit": 100},
         "temporary": {"small": 2, "large": 1},
         "boss": {
             "param": [
@@ -124,14 +127,81 @@ class TestBattleTelemetryPure(unittest.TestCase):
 
     def test_tengen_omen_classification(self) -> None:
         self.assertEqual(classify_tengen_omen("36回ダメージを与える")["category"], "ougi")
+        self.assertEqual(classify_tengen_omen("36ヒット")["category"], "ougi")
         self.assertEqual(classify_tengen_omen("トリプルアタックを4回発動")["category"], "ougi")
+        self.assertEqual(classify_tengen_omen("3回攻撃4回")["category"], "ougi")
         self.assertEqual(classify_tengen_omen("アビリティを5回使用")["category"], "ougi")
         self.assertEqual(classify_tengen_omen("奥義を5回発動")["category"], "skill")
+        self.assertEqual(classify_tengen_omen("奥義5回")["category"], "skill")
         self.assertEqual(classify_tengen_omen("フェイタルチェインを発動")["category"], "skill")
         self.assertEqual(classify_tengen_omen("弱体効果を10回付与")["category"], "skill")
+        self.assertEqual(classify_tengen_omen("弱体効果10回")["category"], "skill")
         self.assertEqual(classify_tengen_omen("200万以上のダメージを9回")["category"], "hp")
+        self.assertEqual(classify_tengen_omen("200万ダメ15ヒット")["code"], "HP_200W_15")
         self.assertEqual(classify_tengen_omen("2000万ダメージを与える")["category"], "ct")
+        self.assertEqual(classify_tengen_omen("20,000,000ダメージ")["category"], "ct")
+        self.assertEqual(classify_tengen_omen("25,000,000ダメージ")["category"], "post40")
+        self.assertEqual(classify_tengen_omen("40ヒット")["category"], "post40")
+        self.assertEqual(classify_tengen_omen("20,000,000奥義ダメ")["category"], "final15")
+        self.assertEqual(classify_tengen_omen("20,000,000アビダメ")["category"], "final15")
         self.assertEqual(classify_tengen_omen("トリプルアタックを18回発動")["category"], "trial40")
+        self.assertEqual(classify_tengen_omen("3回攻撃12回/奥義18回")["category"], "trial40")
+
+    def test_real_packet_fixes_dark_color_summon_ta_ougi_and_messages(self) -> None:
+        # 1. color=6 属于暗属性而非白字，空字符串 "" 才是白字；summon 伤害读 cmd=summon.list[].damage[]
+        ab_parsed = parse_scenario_packet(
+            "ability",
+            {
+                "scenario": [
+                    {"cmd": "damage", "to": "boss", "color": "6", "list": [{"value": 8_000_000, "color": "6"}]},
+                    {"cmd": "damage", "to": "boss", "color": 6, "list": [{"value": 800_000, "color": 6}]},
+                    {"cmd": "damage", "to": "boss", "color": "", "turn_end": True, "list": [{"value": 20_000}]},
+                ]
+            },
+        )
+        self.assertEqual(ab_parsed["damage_total"]["active_skill"], 8_800_000)
+        self.assertEqual(ab_parsed["damage_total"]["plain_or_dot"], 20_000)
+
+        sum_parsed = parse_scenario_packet(
+            "summon",
+            {
+                "scenario": [
+                    {"cmd": "summon", "name": "ルール・オブ・ディシス＋", "list": [{"damage": [{"value": 13_100_000, "color": "6"}]}]},
+                ]
+            },
+        )
+        self.assertEqual(sum_parsed["damage_total"]["summon"], 13_100_000)
+        self.assertEqual(sum_parsed["hits_ge_2m_total"], 1)
+
+        # 2. TA 三段只记 1 次，无伤奥义（list=None）仍记 1 次，message 弱体/驱散精确统计
+        atk_parsed = parse_scenario_packet(
+            "attack",
+            {
+                "scenario": [
+                    {"cmd": "attack", "from": "player", "num": 0, "total_attack_num": 3, "damage": {"0": [{"value": 1_000_000, "color": "6"}]}},
+                    {"cmd": "attack", "from": "player", "num": 0, "total_attack_num": 3, "damage": {"0": [{"value": 1_000_000, "color": "6"}]}},
+                    {"cmd": "attack", "from": "player", "num": 0, "total_attack_num": 3, "damage": {"0": [{"value": 1_000_000, "color": "6"}]}},
+                    {"cmd": "normal_attack_end"},
+                    {"cmd": "special_npc", "num": 5, "name": "五眼頓悟・安穏祈願", "list": None},
+                    {"cmd": "message", "data": {"boss": [[{"type": 2, "text": "攻撃DOWN"}, {"type": 2, "text": "防御DOWN"}, {"dispel": 1, "text": "障壁"}]]}},
+                ]
+            },
+        )
+        self.assertEqual(atk_parsed["attack_multi"]["ta"], 1)
+        self.assertEqual(atk_parsed["ougi_count"], 1)
+        self.assertEqual(atk_parsed["debuffs_landed"], 2)
+        self.assertEqual(atk_parsed["dispels_landed"], 1)
+
+        # 3. 天元 Boss 状态解码（龙对、龙气、坩埚、光轮活性、六龙真玉）
+        st = extract_tengen_boss_state(
+            "Lv325 天元たる六色の理",
+            {"buff": [{"status": "7637_2_9"}, {"status": "7696_5"}, {"status": "7667_1"}, {"status": "7667_6"}, {"status": "3228_4"}, {"status": "7671"}]},
+        )
+        self.assertEqual(st["halo_lv"], 9)
+        self.assertEqual(st["halo_activity"], 5)
+        self.assertEqual(st["pearls"], ["火", "暗"])
+        self.assertEqual(st["trial40_turns_left"], 4)
+        self.assertIn("防UP无效", st["crucible_perks"])
 
     def test_deck_cache_captures_party_weapons_npc_job_and_fuses_with_battle(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -236,7 +306,8 @@ class TestBattleTelemetryPure(unittest.TestCase):
                 "response": {
                     "scenario": [
                         {"cmd": "ability", "name": "コスモス1", "num": 1},
-                        {"cmd": "damage", "to": "boss", "list": [{"value": 10_000_000}, {"value": 10_000_000}, {"value": 3_000_000, "color": 6}]},
+                        {"cmd": "damage", "to": "boss", "color": "5", "list": [{"value": 10_000_000, "color": "5"}, {"value": 10_000_000, "color": "5"}]},
+                        {"cmd": "damage", "to": "boss", "color": "", "list": [{"value": 3_000_000}]},
                     ],
                     "status": {"turn": 1},
                 },
@@ -378,6 +449,610 @@ class TestBattleTelemetryPure(unittest.TestCase):
         md = render_battle_summary_md(rep)
         self.assertIn("终末540s", md)
 
+    def test_tengen_live_advisor_core_rules(self) -> None:
+        adv = TengenLiveAdvisor()
+        # 1. 40% 光轮活性 5/6 红字预警
+        start_post40 = _sample_start_json(
+            raid_id="999100",
+            quest_id="305491",
+            boss_name="Lv325 天元たる六色の理",
+            turn=25,
+            hp=1_500_000_000,
+            hpmax=6_000_000_000,
+            omens=["40ヒット"],
+        )
+        start_post40["boss"]["param"][0]["condition"]["buff"] = [
+            {"status": "7637_2_10"},
+            {"status": "7696_5"},
+        ]
+        snap = adv.feed_packet("start", {}, start_post40)
+        self.assertEqual(snap["halo_lv"], 10)
+        self.assertEqual(snap["halo_activity"], 5)
+        self.assertTrue(any("光轮活性 5/6" in w for w in snap["recommendation"]["warnings"]))
+
+        # 2. 40% 进场：按完 0妈3(白眼視 6802_1) 后虽然技能进 CD，但应识别已生效，绝不误报“不在手”
+        adv_40 = TengenLiveAdvisor()
+        start_40 = _sample_start_json(
+            raid_id="999102",
+            quest_id="305491",
+            boss_name="Lv325 天元たる六色の理",
+            turn=18,
+            hp=2_400_000_000,
+            hpmax=6_000_000_000,
+            omens=[],
+        )
+        start_40["boss"]["param"][0]["condition"]["buff"] = [{"status": "7637_1_6"}]
+        start_40["player"]["param"][3]["name"] = "レイ"
+        start_40["ability"]["4"] = {
+            "pos": 3,
+            "list": {"3": [{"ability-id": "220341", "ability-name": "白眼視", "ability-recast": 0, "class": "ico-ability"}]},
+        }
+        snap_40_before = adv_40.feed_packet("start", {}, start_40)
+        self.assertIn("开 0妈3", snap_40_before["recommendation"]["headline"])
+        snap_40_after = adv_40.feed_packet(
+            "ability",
+            {},
+            {
+                "scenario": [
+                    {"cmd": "ability", "name": "白眼視", "pos": 3},
+                    {"cmd": "condition", "to": "boss", "pos": 0, "condition": {"buff": [{"status": "7637_1_6"}], "debuff": [{"status": "6802_1"}]}},
+                ],
+                "status": {
+                    "turn": 18,
+                    "ability": {"4": {"pos": 3, "list": {"3": [{"ability-id": "220341", "ability-name": "白眼視", "ability-recast": 6, "class": "ico-ability disabled"}]}}},
+                },
+            },
+        )
+        self.assertTrue(snap_40_after["hidden_gauges"]["boss_has_hakuganshi"])
+        self.assertIn("已生效", snap_40_after["recommendation"]["headline"])
+        self.assertFalse(any("白眼视不在手" in w for w in snap_40_after["recommendation"]["warnings"]))
+
+        # 3. 40% 18TA 仅剩 4TA 且外属性龙玉仍在场：
+        #    (a) 000 黑翼就绪时提示严禁按 000 黑翼；
+        #    (b) 用过黑翼强解后不再弹出禁用黑翼警告；
+        #    (c) A 前偷跑提前解试炼且 極光の禍(7674)+極光の帳(3226) 仍在场 → 立刻拉红警报要求全员 Guard
+        adv2 = TengenLiveAdvisor()
+        start_trial = _sample_start_json(
+            raid_id="999101",
+            quest_id="305491",
+            boss_name="Lv325 天元たる六色の理",
+            turn=22,
+            hp=2_200_000_000,
+            hpmax=6_000_000_000,
+            omens=["3回攻撃4回/奥義18回"],
+        )
+        start_trial["boss"]["param"][0]["condition"]["buff"] = [
+            {"status": "7637_1_8"},
+            {"status": "7667_1"},
+            {"status": "7667_6"},
+            {"status": "7674"},
+            {"status": "3226"},
+            {"status": "3228_4"},
+        ]
+        start_trial["player"]["param"][0]["condition"]["buff"] = [{"status": "7742_12"}]
+        start_trial["summon"] = [{"id": "2040425000", "name": "トリプルゼロ", "recast": 0}]
+        snap2 = adv2.feed_packet("start", {}, start_trial)
+        self.assertIn("等待龙玉消失", snap2["recommendation"]["headline"])
+        self.assertTrue(any("严禁按 000 黑翼" in w for w in snap2["recommendation"]["warnings"]))
+        self.assertTrue(any("暗牛1偷跑" in s for s in snap2["recommendation"]["steps"]))
+
+        # 模拟已用过黑翼强解的独立会话，不再提示禁用黑翼
+        adv3 = TengenLiveAdvisor()
+        adv3.feed_packet("start", {}, start_trial)
+        adv3.feed_packet("summon", {}, {"scenario": [{"cmd": "summon", "kind": "summon_2040425000_01_b_attack", "name": "パラダイス・ロスト"}]})
+        start_trial_used = json.loads(json.dumps(start_trial))
+        start_trial_used["turn"] = 23
+        start_trial_used["player"]["param"][0]["condition"]["buff"] = [{"status": "7743_12"}]
+        snap3 = adv3.feed_packet("start", {}, start_trial_used)
+        self.assertEqual(snap3["hidden_gauges"]["s000_state"], "强解已用")
+        self.assertFalse(any("黑翼" in w for w in snap3["recommendation"]["warnings"]))
+
+        # 模拟 A 前偷跑提前解掉真玉试炼但 極光の禍(7674)/極光の帳(3226) 仍未消除
+        snap3_pre_clear = adv3.feed_packet(
+            "ability",
+            {},
+            {
+                "scenario": [
+                    {"cmd": "ability", "name": "三思九丑＋", "pos": 1},
+                    {"cmd": "special_skill_interrupt", "pos": 0},
+                    {
+                        "cmd": "condition",
+                        "to": "boss",
+                        "pos": 0,
+                        "condition": {
+                            "buff": [{"status": "7674"}, {"status": "3226"}, {"status": "7637_2_8"}, {"status": "7696_1"}],
+                            "debuff": [],
+                        },
+                    },
+                ],
+                "status": {"turn": 23},
+            },
+        )
+        self.assertTrue(snap3_pre_clear["hidden_gauges"]["aurora_bane_attack_danger"])
+        self.assertIn("Guard", snap3_pre_clear["recommendation"]["headline"])
+        self.assertTrue(any("極光の禍" in w for w in snap3_pre_clear["recommendation"]["warnings"]))
+        self.assertTrue(any("勿交 0妈3" in s for s in snap3_pre_clear["recommendation"]["steps"]))
+
+        # 4. Boss 伤害致死预测：
+        #    (a) 40% 后光轮 Lv1，0妈 3.9w 血面对 ~3.9w 普攻 → 精准拉响红色致死预测；
+        #    (b) 真玉试炼进行中仅扣 1w 白字，4w 血（35%）角色完全安全，不再误报绿药预警；
+        #    (c) 15% 后 2000w 奥义且 000 黑翼就绪 → 第一优先直接推荐黑翼强解跳过！
+        adv_dmg = TengenLiveAdvisor()
+        start_halo_low = _sample_start_json(
+            raid_id="999103",
+            quest_id="305491",
+            boss_name="Lv325 天元たる六色の理",
+            turn=24,
+            hp=1_830_000_000,
+            hpmax=6_000_000_000,
+            omens=[],
+        )
+        start_halo_low["formation"] = [0, 1, 2, 3]
+        start_halo_low["boss"]["param"][0]["condition"]["buff"] = [{"status": "7637_2_1"}]
+        start_halo_low["player"]["param"][3]["name"] = "レイ"
+        start_halo_low["player"]["param"][3]["hp"] = 39_000
+        start_halo_low["player"]["param"][3]["hpmax"] = 130_840
+        snap_lethal = adv_dmg.feed_packet("start", {}, start_halo_low)
+        self.assertTrue(any(c["name"] == "レイ" for c in snap_lethal["damage_forecast"]["lethal_chars"]))
+        self.assertTrue(any("致死预测" in w and "レイ" in w for w in snap_lethal["recommendation"]["warnings"]))
+
+        adv_safe = TengenLiveAdvisor()
+        start_trial_low = json.loads(json.dumps(start_trial))
+        start_trial_low["formation"] = [0, 1, 2, 3]
+        start_trial_low["player"]["param"][2]["name"] = "オロロジャイア"
+        start_trial_low["player"]["param"][2]["hp"] = 40_000
+        start_trial_low["player"]["param"][2]["hpmax"] = 113_660
+        snap_safe = adv_safe.feed_packet("start", {}, start_trial_low)
+        self.assertEqual(snap_safe["damage_forecast"]["max_est_dmg"], 10_000)
+        self.assertEqual(snap_safe["damage_forecast"]["lethal_chars"], [])
+        self.assertFalse(any("绿药" in w for w in snap_safe["recommendation"]["warnings"]))
+
+        adv_f15 = TengenLiveAdvisor()
+        start_f15 = _sample_start_json(
+            raid_id="999104",
+            quest_id="305491",
+            boss_name="Lv325 天元たる六色の理",
+            turn=35,
+            hp=600_000_000,
+            hpmax=6_000_000_000,
+            omens=["20,000,000奥義ダメ"],
+        )
+        start_f15["player"]["param"][0]["condition"]["buff"] = [{"status": "7742_12"}]
+        start_f15["summon"] = [{"id": "2040425000", "name": "トリプルゼロ", "recast": 0}]
+        snap_f15 = adv_f15.feed_packet("start", {}, start_f15)
+        self.assertIn("000 黑翼强解跳过", snap_f15["recommendation"]["headline"])
+
+        # 5. T1 ティコ(2.4w) 绝不误报致死；T1 黄金轴按完部分技能动态过滤；6 路线自动推断 + 6111 TA DOWN 追踪
+        adv_open = TengenLiveAdvisor()
+        start_t1 = _sample_start_json(
+            raid_id="999105",
+            quest_id="305491",
+            boss_name="Lv325 六竜の「碧」と「金」",
+            turn=1,
+            hp=6_000_000_000,
+            hpmax=6_000_000_000,
+            omens=[],
+        )
+        start_t1["formation"] = [0, 1, 2, 3]
+        start_t1["player"]["param"][0]["attr"] = 6
+        start_t1["player"]["param"][1]["name"] = "シャトラ"
+        start_t1["player"]["param"][2]["name"] = "オロロジャイア"
+        start_t1["player"]["param"][3]["name"] = "ティコ"
+        start_t1["player"]["param"][3]["hp"] = 24_000
+        start_t1["player"]["param"][3]["hpmax"] = 24_000
+        start_t1["ability"]["1"] = {
+            "pos": 0,
+            "list": {
+                "1": [{"ability-id": "204202", "ability-name": "アセンダンス・ブルー", "ability-recast": 0, "class": "ico-ability"}],
+                "2": [{"ability-id": "8000", "ability-name": "バースト・リフレイン", "ability-recast": 2, "class": "ico-ability disabled"}],
+                "3": [{"ability-id": "8001", "ability-name": "ハイチェイサー", "ability-recast": 0, "class": "ico-ability"}],
+            },
+        }
+        snap_t1 = adv_open.feed_packet("start", {}, start_t1)
+        self.assertEqual(snap_t1["damage_forecast"]["lethal_chars"], [])
+        self.assertEqual(snap_t1["hidden_gauges"]["route_label"], "水土开")
+        self.assertIn("T1 黄金轴", snap_t1["recommendation"]["headline"])
+        snap_t1_mid = adv_open.feed_packet("ability", {}, {"scenario": [{"cmd": "ability", "name": "アセンダンス・ブルー", "pos": 0}]})
+        self.assertIn("T1 黄金轴", snap_t1_mid["recommendation"]["headline"])
+        self.assertNotIn("主角1(变身)", snap_t1_mid["recommendation"]["steps"][0])
+
+        # 6. 奥义链式充能 + 3 开局 T2/T3 黄金轴 + T4 水4TA 主3/时龙石兜底
+        def _make_zosimos_start(turn: int, boss_name: str, omens: list[str], *, fc: int = 0, mc_s2_cd: int = 0, mc_s3_cd: int = 0, oro_sum_cd: int = 6) -> dict:
+            st = _sample_start_json(raid_id="999106", quest_id="305491", boss_name=boss_name, turn=turn, hp=5_800_000_000, hpmax=6_000_000_000, omens=omens)
+            st["formation"] = [0, 1, 2, 3]
+            st["chain_burst_gauge"] = fc
+            st["player"]["param"][0]["attr"] = 6
+            st["player"]["param"][0]["recast"] = 30
+            st["player"]["param"][1].update({"name": "シャトラ", "hp": 135_000, "hpmax": 149_000, "recast": 100, "condition": {"buff": [{"status": "1074"}], "debuff": []}})
+            st["player"]["param"][2].update({"name": "オロロジャイア", "hp": 94_000, "hpmax": 112_000, "recast": 93, "condition": {"buff": [{"status": "1074"}, {"status": "3418"}, {"status": "6417"}], "debuff": []}})
+            st["player"]["param"][3].update({"name": "ニーア", "hp": 105_000, "hpmax": 110_000, "recast": 81, "condition": {"buff": [{"status": "1074"}, {"status": "3418"}, {"status": "6417"}], "debuff": []}})
+            st["ability"]["1"] = {
+                "pos": 0,
+                "list": {
+                    "2": [{"ability-id": "8000", "ability-name": "バースト・リフレイン", "ability-recast": mc_s2_cd, "class": "ico-ability" if mc_s2_cd == 0 else "ico-ability disabled"}],
+                    "3": [{"ability-id": "8001", "ability-name": "ハイチェイサー", "ability-recast": mc_s3_cd, "class": "ico-ability" if mc_s3_cd == 0 else "ico-ability disabled"}],
+                },
+            }
+            st["summon"] = [{"id": "2040429000", "name": "オロロジャイア", "recast": oro_sum_cd}]
+            return st
+
+        # (a) 火风 T2：暗牛100%/时龙93%双奥/妮娅81%双奥 + 哈迪斯1074 → 链式推算 5C，省主3直开
+        adv_fw = TengenLiveAdvisor()
+        snap_fw2 = adv_fw.feed_packet("start", {}, _make_zosimos_start(2, "Lv325 六竜の「朱」と「翠」", ["奥義5回"], mc_s2_cd=1))
+        self.assertEqual(snap_fw2["recommendation"]["ougi_mode"], "开奥义")
+        self.assertIn("T2 火风黄金轴", snap_fw2["recommendation"]["headline"])
+        self.assertEqual(snap_fw2["what_if_on"]["ougis"], 5)
+
+        # (b) 水土 T2：省主3直开5C攒90%FC，如实提示 T2 无降攻天地激震 ~11.5w 时龙会触发渇望复活；T3 满豆 FC=90% → 主2双奥补满100%
+        adv_we = TengenLiveAdvisor()
+        snap_we2 = adv_we.feed_packet("start", {}, _make_zosimos_start(2, "Lv325 六竜の「碧」と「金」", ["フェイタルチェイン"], mc_s2_cd=1))
+        self.assertEqual(snap_we2["recommendation"]["ougi_mode"], "开奥义")
+        self.assertIn("T2 水土黄金轴", snap_we2["recommendation"]["headline"])
+        self.assertIn("渇望", snap_we2["recommendation"]["headline"])
+        self.assertTrue(any(c["name"] == "オロロジャイア" and c["est_dmg"] >= 110_000 for c in snap_we2["damage_forecast"]["lethal_chars"]))
+
+        snap_we3 = adv_we.feed_packet("start", {}, _make_zosimos_start(3, "Lv325 六竜の「碧」と「金」", ["20,000,000ダメージ"], fc=90, mc_s2_cd=0))
+        self.assertEqual(snap_we3["recommendation"]["ougi_mode"], "开奥义")
+        self.assertIn("T3 黄金轴", snap_we3["recommendation"]["headline"])
+
+        # (c) T4/T5 水4TA 妮娅复活无 6417：有主3优先交主3，且按完主3获得全队 6107 后立刻消警；主3 CD 且时龙石就绪交时龙石
+        st_4ta = _make_zosimos_start(4, "Lv325 六竜の「碧」と「金」", ["3回攻撃4回"], fc=100, mc_s3_cd=0, oro_sum_cd=3)
+        st_4ta["player"]["param"][3]["condition"]["buff"] = [{"status": "6415_13"}]
+        snap_4ta_s3 = adv_we.feed_packet("start", {}, st_4ta)
+        self.assertIn("交主3全队2动", snap_4ta_s3["recommendation"]["headline"])
+        snap_4ta_after_s3 = adv_we.feed_packet(
+            "ability",
+            {},
+            {
+                "scenario": [
+                    {"cmd": "ability", "name": "ハイチェイサー", "pos": 0},
+                    {"cmd": "condition", "to": "player", "pos": 0, "condition": {"buff": [{"status": "6107"}], "debuff": []}},
+                    {"cmd": "condition", "to": "player", "pos": 1, "condition": {"buff": [{"status": "6107"}], "debuff": []}},
+                    {"cmd": "condition", "to": "player", "pos": 2, "condition": {"buff": [{"status": "6107"}], "debuff": []}},
+                    {"cmd": "condition", "to": "player", "pos": 3, "condition": {"buff": [{"status": "6107"}, {"status": "6415_13"}], "debuff": []}},
+                ],
+                "status": {"turn": 4},
+            },
+        )
+        self.assertIn("水4TA：关奥义平 A 白送", snap_4ta_after_s3["recommendation"]["headline"])
+        self.assertFalse(any("妮娅当前无" in w for w in snap_4ta_after_s3["recommendation"]["warnings"]))
+
+        st_4ta_oro = _make_zosimos_start(7, "Lv325 六竜の「碧」と「金」", ["3回攻撃4回"], fc=100, mc_s3_cd=4, oro_sum_cd=0)
+        st_4ta_oro["player"]["param"][3]["condition"]["buff"] = [{"status": "6415_13"}]
+        snap_4ta_oro = adv_we.feed_packet("start", {}, st_4ta_oro)
+        self.assertIn("召时龙石主角2动", snap_4ta_oro["recommendation"]["headline"])
+
+        # (d) 切第 2 阶段自动补全 6 路线 + 光5技 6111 TA DOWN 追踪预警
+        st_stage2 = _make_zosimos_start(9, "Lv325 六竜の「白」と「黒」", ["3回攻撃4回"], fc=100)
+        adv_we.feed_packet("start", {}, st_stage2)
+        snap_ta_down = adv_we.feed_packet(
+            "attack",
+            {},
+            {
+                "scenario": [
+                    {"cmd": "message", "data": {"player": [[{"pos": 2, "status": "6111", "text": "トリプルアタック確率DOWN(累積)"}]]}},
+                ],
+                "status": {"turn": 10, "special_skill_indicate": [{"interrupt_display_text": ["3回攻撃4回"]}]},
+            },
+        )
+        self.assertEqual(snap_ta_down["hidden_gauges"]["route_label"], "水土→光暗→火风")
+        self.assertEqual(snap_ta_down["hidden_gauges"]["ta_down_stacks"].get("オロロジャイア"), 1)
+        self.assertTrue(any("TA DOWN(6111)" in w for w in snap_ta_down["recommendation"]["warnings"]))
+
+        # (e) T11 风5奥义全链路验证：召萨列尔实时同步 CA -> 按主角4刷主角2不误报致死 -> 按主角2后仍强提示关0妈1 -> 关0妈1后确认 5/5 奥就绪
+        adv_5o = TengenLiveAdvisor()
+        st_5o = _make_zosimos_start(11, "Lv325 六竜の「朱」と「翠」", ["奥義5回"], fc=0, mc_s2_cd=3, mc_s3_cd=4)
+        st_5o["boss"]["param"][0]["hp"] = 4_333_800_000
+        st_5o["boss"]["param"][0]["condition"]["buff"] = [{"status": "7636_1_1"}, {"status": "7636_4_3"}, {"status": "7637_1_1"}]
+        st_5o["player"]["param"][0].update({"recast": 30, "condition": {"buff": [{"status": "6107"}, {"status": "653210"}], "debuff": []}})
+        st_5o["player"]["param"][1].update({"recast": 100, "condition": {"buff": [], "debuff": []}})
+        st_5o["player"]["param"][2].update({"hp": 96_000, "recast": 100, "condition": {"buff": [{"status": "7928_4"}], "debuff": []}})
+        st_5o["player"]["param"][3].update({"name": "レイ", "hp": 129_000, "hpmax": 129_000, "recast": 50, "condition": {"buff": [], "debuff": []}})
+        st_5o["ability"]["1"]["list"]["4"] = [{"ability-id": "8002", "ability-name": "エーテル・ゼノグロシア", "ability-recast": 0, "class": "ico-ability"}]
+        st_5o["ability"]["3"] = {"pos": 2, "list": {"3": [{"ability-id": "240711", "ability-name": "ヴィンケレ・カルクルス", "ability-recast": 0, "class": "ico-ability"}]}}
+        st_5o["summon"] = [{"id": "2040328000", "name": "サリエル", "recast": 0}]
+        snap_5o_0 = adv_5o.feed_packet("start", {}, st_5o)
+        self.assertIn("召萨列尔", snap_5o_0["recommendation"]["headline"])
+        self.assertTrue(any("务必先关 0妈1" in w for w in snap_5o_0["recommendation"]["warnings"]))
+
+        # 召萨列尔：0妈 CA 50% -> 80% 实时同步
+        snap_5o_sar = adv_5o.feed_packet(
+            "summon",
+            {},
+            {
+                "scenario": [
+                    {"cmd": "summon", "name": "刑死の鎌"},
+                    {"cmd": "recast", "to": "player", "pos": 1, "value": 100},
+                    {"cmd": "recast", "to": "player", "pos": 2, "value": 100},
+                    {"cmd": "recast", "to": "player", "pos": 3, "value": 80},
+                ],
+                "status": {"turn": 11, "summon": [{"recast": 9}]},
+            },
+        )
+        self.assertEqual(adv_5o.party[3]["ca"], 80)
+        self.assertEqual(snap_5o_sar["damage_forecast"]["lethal_chars"], [])
+
+        # 按主角4刷新主角2：绝不误判资源不足或弹出致死红警！
+        snap_5o_s4 = adv_5o.feed_packet(
+            "ability",
+            {},
+            {
+                "scenario": [{"cmd": "ability", "name": "エーテル・ゼノグロシア", "pos": 0}],
+                "status": {
+                    "turn": 11,
+                    "ability": {
+                        "1": {
+                            "pos": 0,
+                            "list": {
+                                "2": [{"ability-id": "8000", "ability-name": "バースト・リフレイン", "ability-recast": 0, "class": "ico-ability"}],
+                                "4": [{"ability-id": "8002", "ability-name": "エーテル・ゼノグロシア", "ability-recast": 12, "class": "ico-ability disabled"}],
+                            },
+                        }
+                    },
+                },
+            },
+        )
+        self.assertEqual(snap_5o_s4["recommendation"]["ougi_mode"], "开奥义")
+        self.assertEqual(snap_5o_s4["damage_forecast"]["lethal_chars"], [])
+        self.assertTrue(any("务必先关 0妈1" in w for w in snap_5o_s4["recommendation"]["warnings"]))
+
+        # 按主角2挂上 1540+6410 双奥：依然强提醒关 0妈1，显示主角双奥已挂✓ 且 0妈可达 120%
+        snap_5o_s2 = adv_5o.feed_packet(
+            "ability",
+            {},
+            {
+                "scenario": [
+                    {"cmd": "ability", "name": "バースト・リフレイン", "pos": 0},
+                    {"cmd": "condition", "to": "player", "pos": 0, "condition": {"buff": [{"status": "6107"}, {"status": "1540"}, {"status": "6410"}], "debuff": []}},
+                ],
+                "status": {
+                    "turn": 11,
+                    "ability": {"1": {"pos": 0, "list": {"2": [{"ability-id": "8000", "ability-name": "バースト・リフレイン", "ability-recast": 6, "class": "ico-ability disabled"}]}}},
+                },
+            },
+        )
+        self.assertIn("主角双奥已挂✓", snap_5o_s2["recommendation"]["headline"])
+        self.assertIn("务必先关 0妈1", snap_5o_s2["recommendation"]["headline"])
+        self.assertTrue(any("120%" in w and "0妈1" in w for w in snap_5o_s2["recommendation"]["warnings"]))
+
+        # 关掉 0妈1（主角移除 6107）：红警消失，直接确认 5/5 奥就绪！
+        snap_5o_unlinked = adv_5o.feed_packet(
+            "ability",
+            {},
+            {
+                "scenario": [
+                    {"cmd": "ability", "name": "阿頼耶識＋", "pos": 3},
+                    {"cmd": "condition", "to": "player", "pos": 0, "condition": {"buff": [{"status": "1540"}, {"status": "6410"}], "debuff": []}},
+                ],
+                "status": {"turn": 11},
+            },
+        )
+        self.assertIn("5/5 奥已就绪", snap_5o_unlinked["recommendation"]["headline"])
+        self.assertFalse(any("5奥义提醒" in w for w in snap_5o_unlinked["recommendation"]["warnings"]))
+
+        # (f) 水土临近切 80%(84.8%) 土Lv1 + 满FC + 暗牛3就绪 → 主动推荐开暗牛3钓鱼连发土FC 清零！
+        adv_fc_bait = TengenLiveAdvisor()
+        st_fc_bait = _make_zosimos_start(7, "Lv325 六竜の「碧」と「金」", ["フェイタルチェイン"], fc=100, mc_s2_cd=2)
+        st_fc_bait["boss"]["param"][0]["hp"] = 5_088_000_000  # 84.8%
+        st_fc_bait["boss"]["param"][0]["condition"]["buff"] = [{"status": "7636_3_1"}, {"status": "7637_1_1"}]
+        st_fc_bait["ability"]["2"] = {"pos": 1, "list": {"3": [{"ability-id": "245921", "ability-name": "猛夢丑", "ability-recast": 0, "class": "ico-ability"}]}}
+        snap_fc_bait = adv_fc_bait.feed_packet("start", {}, st_fc_bait)
+        self.assertIn("开暗牛3", snap_fc_bait["recommendation"]["headline"])
+        self.assertIn("钓鱼下回合连发土FC", snap_fc_bait["recommendation"]["headline"])
+
+        # (g) 血量特动 0 人满奥 + 主角2 CD → 不再误推开奥义；0妈期 2 奥即可触发战术骗 光5技能
+        adv_hp0 = TengenLiveAdvisor()
+        st_hp0 = _make_zosimos_start(17, "Lv325 六竜の「白」と「黒」", ["200万ダメ15ヒット"], fc=73, mc_s2_cd=3)
+        st_hp0["boss"]["param"][0]["hp"] = 2_880_000_000  # 48.0%
+        st_hp0["boss"]["param"][0]["condition"]["buff"] = [{"status": "7636_5_2"}, {"status": "7637_1_5"}]
+        st_hp0["player"]["param"][0]["condition"]["buff"] = [{"status": "6107"}]
+        st_hp0["player"]["param"][1]["recast"] = 51
+        st_hp0["player"]["param"][2]["recast"] = 47
+        st_hp0["player"]["param"][3].update({"name": "レイ", "recast": 100})
+        snap_hp0 = adv_hp0.feed_packet("start", {}, st_hp0)
+        self.assertEqual(snap_hp0["recommendation"]["ougi_mode"], "关奥义")
+
+        adv_bait2 = TengenLiveAdvisor()
+        adv_bait2.y_ougi = 38_000_000
+        st_bait2 = _make_zosimos_start(15, "Lv325 六竜の「白」と「黒」", ["20,000,000ダメージ"], fc=50, mc_s2_cd=3)
+        st_bait2["boss"]["param"][0]["hp"] = 3_270_000_000  # 54.5%（不跨 50% 血量线）
+        st_bait2["boss"]["param"][0]["condition"]["buff"] = [{"status": "7636_5_2"}, {"status": "7637_1_5"}]
+        st_bait2["player"]["param"][0]["condition"]["buff"] = [{"status": "6107"}]
+        st_bait2["player"]["param"][1]["recast"] = 100
+        st_bait2["player"]["param"][2]["recast"] = 100
+        st_bait2["player"]["param"][3].update({"name": "レイ", "recast": 100})
+        snap_bait2 = adv_bait2.feed_packet("start", {}, st_bait2)
+        self.assertEqual(snap_bait2["recommendation"]["ougi_mode"], "开奥义")
+        self.assertIn("骗出白送 光5技能", snap_bait2["recommendation"]["headline"])
+
+        # (h) 40% 真玉试炼回合末随机 6111 标明来源（非光5技），1层降级为温和提示，≥2层才弹黄警
+        adv_t40 = TengenLiveAdvisor()
+        st_t40 = _make_zosimos_start(21, "Lv325 天元たる六色の理", ["3回攻撃14回/奥義18回"], fc=60, mc_s2_cd=0)
+        st_t40["boss"]["param"][0]["hp"] = 2_319_000_000  # 38.65%
+        st_t40["boss"]["param"][0]["condition"]["buff"] = [
+            {"status": "7637_1_6"}, {"status": "7667_1"}, {"status": "7667_6"}, {"status": "3228_5"},
+        ]
+        st_t40["player"]["param"][0]["condition"]["buff"] = [{"status": "6107"}, {"status": "653210"}]
+        st_t40["player"]["param"][3].update({"name": "レイ", "recast": 36, "condition": {"buff": [], "debuff": []}})
+        adv_t40.feed_packet("start", {}, st_t40)
+        snap_t40_1 = adv_t40.feed_packet(
+            "attack",
+            {},
+            {
+                "scenario": [
+                    {"cmd": "message", "data": {"player": [[{"pos": 2, "status": "6111", "text": "トリプルアタック確率DOWN(累積)"}]]}},
+                ],
+                "status": {"turn": 22, "special_skill_indicate": [{"interrupt_display_text": ["3回攻撃10回/奥義18回"]}]},
+            },
+        )
+        self.assertEqual(snap_t40_1["hidden_gauges"]["ta_down_sources"].get("オロロジャイア"), ["40%真玉试炼随机弱体"])
+        self.assertFalse(any("光5技" in w for w in snap_t40_1["recommendation"]["warnings"]))
+        self.assertFalse(any("TA DOWN(6111)" in w for w in snap_t40_1["recommendation"]["warnings"]))
+        self.assertTrue(any("40%真玉试炼随机弱体" in t for t in snap_t40_1["recommendation"]["tips"]))
+
+        snap_t40_2 = adv_t40.feed_packet(
+            "attack",
+            {},
+            {
+                "scenario": [
+                    {"cmd": "message", "data": {"player": [[{"pos": 2, "status": "6111", "text": "トリプルアタック確率DOWN(累積)"}]]}},
+                ],
+                "status": {"turn": 23, "special_skill_indicate": [{"interrupt_display_text": ["3回攻撃6回/奥義18回"]}]},
+            },
+        )
+        self.assertTrue(any("40%真玉试炼随机弱体" in w and "(-20%)" in w for w in snap_t40_2["recommendation"]["warnings"]))
+
+        # (i) 时龙保留妮娅双奥(3418)进入火风5奥义：主2+牛1+时2(双奥)=5/5 明确提示无需解绑0妈1，不再误把0妈算进6/5
+        adv_dbl = TengenLiveAdvisor()
+        st_dbl = _make_zosimos_start(15, "Lv325 六竜の「朱」と「翠」", ["奥義5回"], fc=90, mc_s2_cd=0)
+        st_dbl["boss"]["param"][0]["hp"] = 3_516_000_000  # 58.6%
+        st_dbl["boss"]["param"][0]["condition"]["buff"] = [{"status": "7636_1_1"}, {"status": "7636_4_1"}, {"status": "7637_1_5"}]
+        st_dbl["player"]["param"][0]["condition"]["buff"] = [{"status": "6107"}, {"status": "653210"}]
+        st_dbl["player"]["param"][1]["recast"] = 100
+        st_dbl["player"]["param"][2].update({"recast": 100, "condition": {"buff": [{"status": "3418"}, {"status": "7928_4"}], "debuff": []}})
+        st_dbl["player"]["param"][3].update({"name": "レイ", "recast": 76, "condition": {"buff": [], "debuff": []}})
+        snap_dbl = adv_dbl.feed_packet("start", {}, st_dbl)
+        self.assertIn("5/5", snap_dbl["recommendation"]["headline"])
+        self.assertIn("无需解绑0妈1", snap_dbl["recommendation"]["headline"])
+        self.assertIn("时2(双奥)", snap_dbl["recommendation"]["headline"])
+        self.assertNotIn("0妈1(", snap_dbl["recommendation"]["headline"])
+        self.assertFalse(any("5奥义提醒" in w for w in snap_dbl["recommendation"]["warnings"]))
+
+        # (j) 15% 锁血 FC 前解后（omen_state == "ended" & fc_gauge == 0）绝不误报 15% 后硬吃 FC 致死红警；26% 未满 FC 提前提醒攒 FC
+        adv_f15_fc = TengenLiveAdvisor()
+        st_26 = _make_zosimos_start(27, "Lv325 天元たる六色の理", [], fc=83, mc_s2_cd=0)
+        st_26["boss"]["param"][0]["hp"] = 1_560_000_000  # 26.0%
+        st_26["boss"]["param"][0]["condition"]["buff"] = [{"status": "7637_2_6"}]
+        st_26["player"]["param"][0]["condition"]["buff"] = [{"status": "6107"}]
+        st_26["player"]["param"][1]["recast"] = 100
+        st_26["player"]["param"][2]["recast"] = 100
+        st_26["player"]["param"][3].update({"name": "レイ", "recast": 100})
+        snap_26 = adv_f15_fc.feed_packet("start", {}, st_26)
+        self.assertEqual(snap_26["recommendation"]["ougi_mode"], "开奥义")
+        self.assertTrue(any("临近 15% 锁血" in w for w in snap_26["recommendation"]["warnings"]))
+
+        st_15_fc = _make_zosimos_start(29, "Lv325 天元たる六色の理", ["フェイタルチェイン"], fc=100, mc_s2_cd=2)
+        st_15_fc["boss"]["param"][0]["hp"] = 900_000_000  # 15.0%
+        st_15_fc["boss"]["param"][0]["condition"]["buff"] = [{"status": "7637_2_6"}]
+        st_15_fc["player"]["param"][0]["condition"]["buff"] = [{"status": "6107"}]
+        st_15_fc["player"]["param"][3].update({"name": "レイ", "recast": 100})
+        adv_f15_fc.feed_packet("start", {}, st_15_fc)
+        snap_15_after_fc = adv_f15_fc.feed_packet(
+            "fc",
+            {},
+            {
+                "scenario": [{"cmd": "special_skill_interrupt", "to": "boss"}],
+                "status": {"turn": 29, "fatal_chain": {"chain_burst_gauge": 0}},
+            },
+        )
+        self.assertIn("已解除", snap_15_after_fc["recommendation"]["headline"])
+        self.assertEqual(snap_15_after_fc["damage_forecast"]["lethal_chars"], [])
+
+        # (k) T1 暖机包含暗牛3；T3 满豆即使 FC=0% 且 000 白翼羽<12 仍固定推荐开主2双奥开奥义；已挂 1540 关奥义防浪费拦截
+        self.assertIn("暗牛3(猛夢丑)", snap_t1["recommendation"]["steps"][0])
+
+        adv_t3_0fc = TengenLiveAdvisor()
+        st_t3_0fc = _make_zosimos_start(3, "Lv325 六竜の「白」と「黒」", ["20,000,000ダメージ"], fc=0, mc_s2_cd=0)
+        st_t3_0fc["player"]["param"][0]["condition"]["buff"] = [{"status": "7743_6"}, {"status": "653210"}]
+        snap_t3_0fc = adv_t3_0fc.feed_packet("start", {}, st_t3_0fc)
+        self.assertEqual(snap_t3_0fc["recommendation"]["ougi_mode"], "开奥义")
+        self.assertIn("T3 黄金轴", snap_t3_0fc["recommendation"]["headline"])
+        self.assertIn("6/12", snap_t3_0fc["recommendation"]["headline"])
+
+        # T4 暗10DB 剩余4DB 时已按主2挂上 1540 且缺 000 羽毛 → 强制提醒固定开奥义防过期浪费
+        adv_1540 = TengenLiveAdvisor()
+        st_1540 = _make_zosimos_start(4, "Lv325 六竜の「白」と「黒」", ["弱体効果4回"], fc=90, mc_s2_cd=12)
+        st_1540["player"]["param"][0]["condition"]["buff"] = [{"status": "1540"}, {"status": "6410"}, {"status": "7743_8"}, {"status": "653210"}]
+        snap_1540 = adv_1540.feed_packet("start", {}, st_1540)
+        self.assertEqual(snap_1540["recommendation"]["ougi_mode"], "开奥义")
+        self.assertTrue(any("奥义焕发(1540)" in w for w in snap_1540["recommendation"]["warnings"]))
+
+        # (l) 光暗段 90% 血量特动 光Lv1 + FC=90% → 不再无谓建议开奥义骗光5技能；满豆2000w 关奥义可选暗牛3稳血线
+        adv_ld_hp = TengenLiveAdvisor()
+        st_ld_hp = _make_zosimos_start(5, "Lv325 六竜の「白」と「黒」", ["200万ダメ9ヒット"], fc=90, mc_s2_cd=6)
+        st_ld_hp["boss"]["param"][0]["hp"] = 5_304_000_000  # 88.4%
+        st_ld_hp["boss"]["param"][0]["condition"]["buff"] = [{"status": "7636_5_1"}, {"status": "7636_6_1"}, {"status": "7637_1_1"}]
+        st_ld_hp["player"]["param"][0]["condition"]["buff"] = [{"status": "7743_12"}, {"status": "653210"}]
+        snap_ld_hp = adv_ld_hp.feed_packet("start", {}, st_ld_hp)
+        self.assertEqual(snap_ld_hp["recommendation"]["ougi_mode"], "关奥义")
+
+        adv_ct_ch3 = TengenLiveAdvisor()
+        st_ct_ch3 = _make_zosimos_start(9, "Lv325 六竜の「朱」と「翠」", ["20,000,000ダメージ"], fc=90, mc_s2_cd=6)
+        st_ct_ch3["boss"]["param"][0]["hp"] = 4_794_000_000  # 79.9%
+        st_ct_ch3["boss"]["param"][0]["condition"]["buff"] = [{"status": "7636_1_1"}, {"status": "7636_4_1"}, {"status": "7637_1_2"}]
+        st_ct_ch3["player"]["param"][2]["hp"] = 50_000  # 44% HP
+        st_ct_ch3["ability"]["2"] = {"pos": 1, "list": {"3": [{"ability-id": "245921", "ability-name": "猛夢丑", "ability-recast": 0, "class": "ico-ability"}]}}
+        snap_ct_ch3 = adv_ct_ch3.feed_packet("start", {}, st_ct_ch3)
+        self.assertEqual(snap_ct_ch3["recommendation"]["ougi_mode"], "关奥义")
+        self.assertTrue(any("暗牛3(猛夢丑" in s for s in snap_ct_ch3["recommendation"]["steps"]))
+
+        # (m) 激进 000 黑翼：火风 61.5% 临近切60% 风Lv2 无资源 → 主动推荐交 000 黑翼强解清零压进 60%；水土无FC 土Lv3 亦主动推荐黑翼
+        adv_blk = TengenLiveAdvisor()
+        st_blk = _make_zosimos_start(13, "Lv325 六竜の「朱」と「翠」", ["奥義5回"], fc=100, mc_s2_cd=6)
+        st_blk["boss"]["param"][0]["hp"] = 3_690_000_000  # 61.5%
+        st_blk["boss"]["param"][0]["condition"]["buff"] = [{"status": "7636_4_2"}, {"status": "7637_1_2"}]
+        st_blk["player"]["param"][0]["condition"]["buff"] = [{"status": "6107"}, {"status": "7742_12"}, {"status": "653210"}]
+        st_blk["player"]["param"][1]["recast"] = 50
+        st_blk["player"]["param"][2].update({"recast": 50, "condition": {"buff": [{"status": "7928_4"}], "debuff": []}})
+        st_blk["player"]["param"][3].update({"name": "レイ", "recast": 50, "condition": {"buff": [], "debuff": []}})
+        st_blk["summon"] = [{"id": "2040425000", "name": "トリプルゼロ", "recast": 0}]
+        snap_blk = adv_blk.feed_packet("start", {}, st_blk)
+        self.assertIn("000 黑翼强解", snap_blk["recommendation"]["headline"])
+
+        # (n) T2 火风开暗牛3后缺奥义(85/75/75)：优先召萨列尔补满5C，绝不浪费一次性主角4大招
+        adv_fw_sar = TengenLiveAdvisor()
+        st_fw_sar = _make_zosimos_start(2, "Lv325 六竜の「朱」と「翠」", ["奥義5回"], fc=0, mc_s2_cd=1)
+        st_fw_sar["player"]["param"][1]["recast"] = 85
+        st_fw_sar["player"]["param"][2]["recast"] = 75
+        st_fw_sar["player"]["param"][3]["recast"] = 75
+        st_fw_sar["ability"]["1"]["list"]["4"] = [{"ability-id": "8002", "ability-name": "エーテル・ゼノグロシア", "ability-recast": 0, "class": "ico-ability"}]
+        st_fw_sar["summon"] = [{"id": "2040328000", "name": "サリエル", "recast": 0}]
+        snap_fw_sar = adv_fw_sar.feed_packet("start", {}, st_fw_sar)
+        self.assertIn("召萨列尔", snap_fw_sar["recommendation"]["headline"])
+        self.assertNotIn("用主角4", snap_fw_sar["recommendation"]["headline"])
+
+        # (o) 即时差值与攻击伤害预估 + 双哈迪斯(ルール・オブ・ディシス＋)续杯提醒 + 路线感知暗牛3留存/真空期预警/后40高光轮保命
+        adv_live = TengenLiveAdvisor()
+        st_live = _make_zosimos_start(4, "Lv325 六竜の「白」と「黒」", ["20,000,000ダメージ"], fc=100, mc_s2_cd=10)
+        st_live["boss"]["param"][0]["hp"] = 5_400_000_000  # 90.0%
+        st_live["boss"]["param"][0]["condition"]["buff"] = [{"status": "7636_5_1"}, {"status": "7636_6_1"}, {"status": "7637_1_1"}]
+        st_live["player"]["param"][1]["recast"] = 12  # 暗牛刚被拉出奥义
+        st_live["player"]["param"][2]["recast"] = 100  # 时龙满奥义用于校验开奥义预估伤害
+        for p in st_live["player"]["param"]:
+            p["condition"]["buff"] = [b for b in p["condition"]["buff"] if b.get("status") != "1074"]
+        st_live["ability"]["2"] = {"pos": 1, "list": {"3": [{"ability-id": "245921", "ability-name": "猛夢丑", "ability-recast": 0, "class": "ico-ability"}]}}
+        st_live["summon"] = [{"id": "2040090000", "name": "ハデス", "recast": 4}]
+        st_live["supporter"] = {"id": "2040090000", "name": "ハデス", "recast": 0}
+        snap_live = adv_live.feed_packet("start", {}, st_live)
+        hg_live = snap_live["hidden_gauges"]
+        self.assertEqual(hg_live["ougi_rem"], 50_000_000)
+        self.assertEqual(hg_live["skill_rem"], 50_000_000)
+        self.assertGreaterEqual(snap_live["what_if_off"]["est_skill_dmg"], 60_000_000)
+        self.assertGreater(snap_live["what_if_on"]["est_ougi_dmg"], 0)
+        # 光暗满豆血量健康时应提示留存暗牛3，而非无脑交掉
+        self.assertTrue(any("暗牛3留存" in t for t in snap_live["recommendation"]["tips"]))
+        # 无 1074 且友召哈迪斯就绪 → 轻量提醒 友召哈迪斯(ルール・オブ・ディシス＋)
+        self.assertTrue(any("友召哈迪斯(ルール・オブ・ディシス＋)" in t and "T6卡96%" in t for t in snap_live["recommendation"]["tips"]))
+
+        # 暗牛3 CD 真空期硬吃土FC → 明确黄色真空期 Guard 预警
+        adv_vac = TengenLiveAdvisor()
+        st_vac = _make_zosimos_start(16, "Lv325 六竜の「碧」と「金」", ["フェイタルチェイン"], fc=0, mc_s2_cd=6)
+        st_vac["boss"]["param"][0]["hp"] = 2_724_000_000  # 45.4%
+        st_vac["boss"]["param"][0]["condition"]["buff"] = [{"status": "7636_3_2"}, {"status": "7636_2_1"}, {"status": "7637_1_3"}]
+        st_vac["ability"]["2"] = {"pos": 1, "list": {"3": [{"ability-id": "245921", "ability-name": "猛夢丑", "ability-recast": 4, "class": "ico-ability"}]}}
+        snap_vac = adv_vac.feed_packet("start", {}, st_vac)
+        self.assertTrue(any("暗牛3(猛夢丑) CD:4 真空期" in w for w in snap_vac["recommendation"]["warnings"]))
+
+        # 40%~15% 高光轮(Lv6) 且时龙残血 + 暗牛3就绪 + 活性<5 → 主动推荐暗牛3保后排0伤
+        adv_p40_ch3 = TengenLiveAdvisor()
+        st_p40_ch3 = _make_zosimos_start(26, "Lv325 天元たる六色の理", ["40ヒット"], fc=50, mc_s2_cd=6)
+        st_p40_ch3["boss"]["param"][0]["hp"] = 1_700_000_000  # 28.3%
+        st_p40_ch3["boss"]["param"][0]["condition"]["buff"] = [{"status": "7637_2_6"}, {"status": "7696_2"}]
+        st_p40_ch3["player"]["param"][2]["hp"] = 48_000
+        st_p40_ch3["ability"]["2"] = {"pos": 1, "list": {"3": [{"ability-id": "245921", "ability-name": "猛夢丑", "ability-recast": 0, "class": "ico-ability"}]}}
+        snap_p40_ch3 = adv_p40_ch3.feed_packet("start", {}, st_p40_ch3)
+        self.assertTrue(any("暗牛3(猛夢丑" in s for s in snap_p40_ch3["recommendation"]["steps"]))
+
 
 class TestBattleRecorderModuleAndUI(unittest.TestCase):
     def setUp(self) -> None:
@@ -480,6 +1155,53 @@ class TestBattleRecorderModuleAndUI(unittest.TestCase):
         md_content = (Path(recs[0]["dir"]) / "battle_summary.md").read_text(encoding="utf-8")
         self.assertIn("自发Solo前40%，40后发码收尾", md_content)
 
+    def test_auto_finalize_on_retreat_leave_resume_and_archive_management(self) -> None:
+        self.cfg.set("br_enabled", True)
+        self.sess.update_location(hash_str="#raid_multi/777020")
+        start_we = _sample_start_json(
+            raid_id="777020",
+            quest_id="305491",
+            boss_name="Lv325 六竜の「碧」と「金」",
+        )
+        self.rec._on_api_json(ApiJsonEvent(  # noqa: SLF001
+            url="https://game.granbluefantasy.jp/rest/multiraid/start.json",
+            path="/rest/multiraid/start.json",
+            request_data=None,
+            response_data=start_we,
+        ))
+        # 中途撤退返回大厅（hash 离开战斗页）→ 自动后台封口并生成 battle_report.json / battle_summary.md / advisor_backtest.md
+        self.sess.update_location(hash_str="#quest/index")
+        rdir = Path(self.rec.list_records(auto_backfill=False)[0]["dir"])
+        import time as _t
+        for _ in range(40):
+            if (rdir / "battle_report.json").exists() and (rdir / "advisor_backtest.md").exists():
+                break
+            _t.sleep(0.05)
+        self.assertTrue((rdir / "battle_report.json").exists())
+        self.assertTrue((rdir / "battle_summary.md").exists())
+        self.assertTrue((rdir / "advisor_backtest.md").exists())
+
+        recs = self.rec.list_records(auto_backfill=False)
+        self.assertEqual(recs[0]["result"], "retreat")
+        self.assertEqual(recs[0]["opening_pair"], "水土")
+        self.assertEqual(recs[0]["route"], "水土")
+
+        # 若玩家只是切出去看一眼又重新进回同一场 raid_id → 无缝恢复录制
+        self.sess.update_location(hash_str="#raid_multi/777020")
+        self.rec._on_api_json(ApiJsonEvent(  # noqa: SLF001
+            url="https://game.granbluefantasy.jp/rest/multiraid/start.json",
+            path="/rest/multiraid/start.json",
+            request_data=None,
+            response_data=start_we,
+        ))
+        self.assertTrue(self.rec.get_live_status()["recording"])
+
+        # 支持打短标签与安全删除归档
+        self.rec.set_record_label(rdir, "水土新轴测试")
+        self.assertEqual(self.rec.list_records(auto_backfill=False)[0]["label"], "水土新轴测试")
+        self.assertTrue(self.rec.delete_record(rdir))
+        self.assertEqual(self.rec.list_records(auto_backfill=False), [])
+
     def test_battle_record_panel_ui_smoke(self) -> None:
         from ui.battle_record_panel import BattleRecordPanel
 
@@ -500,6 +1222,10 @@ class TestBattleRecorderModuleAndUI(unittest.TestCase):
             panel.pack(fill="both", expand=True)
             root.update_idletasks()
             self.assertEqual(len(panel._records), 1)  # noqa: SLF001
+            self.assertIsNotNone(self.rec.get_live_advice())
+            bt, bt_md = self.rec.backtest_record(panel._selected_dir)  # noqa: SLF001
+            self.assertGreaterEqual(bt["turns_count"], 1)
+            self.assertTrue(bt_md.exists())
             panel.notes_text.delete("1.0", "end")
             panel.notes_text.insert("1.0", "面板保存的轴原理说明")
             panel._on_save_notes()  # noqa: SLF001

@@ -223,6 +223,7 @@ class AutoHostModule:
 
         # 保存进入自动自发前的 SuperKey 状态（含定时倒计时暂停标记）
         self._saved_sk_state: dict[str, Any] | None = None
+        self._timer_expired_stop: bool = False
         self._paused_run_mode: str = ""
         self._paused_quest_id: str = ""
         self._paused_raid_id: str = ""
@@ -310,6 +311,10 @@ class AutoHostModule:
             self._check_river_slot_freed = check_river_slot_freed
         if wake_autocollect is not None:
             self._wake_autocollect = wake_autocollect
+
+    @property
+    def inherit_sk_timer(self) -> bool:
+        return bool(self.config.get("autohost_inherit_sk_timer", False))
 
     @property
     def assist_url(self) -> str:
@@ -962,31 +967,42 @@ class AutoHostModule:
     # ---------------- start / stop / jam-trigger lifecycle ----------------
 
     def _save_and_prepare_superkey(self, target_mode: str, *, reason: str) -> None:
+        inherit = self.inherit_sk_timer
         with self._lock:
             if self._saved_sk_state is None:
                 rem, already_paused = self.superkey.timer_remaining_s()
                 timer_paused_by_us = False
                 if rem is not None and not already_paused:
-                    self.superkey.pause_timer(reason)
-                    timer_paused_by_us = True
+                    if not inherit:
+                        self.superkey.pause_timer(reason)
+                        timer_paused_by_us = True
+                    else:
+                        self.log.info(
+                            "AutoHost",
+                            f"已开启时长继承：SuperKey 倒计时继续走表（剩余 {int(max(0.0, rem) // 60):02d}:{int(max(0.0, rem) % 60):02d}）",
+                        )
                 self._saved_sk_state = {
                     "was_enabled": bool(self.superkey.enabled),
                     "prev_mode": str(self.superkey.mode or "attack"),
                     "timer_paused_by_us": timer_paused_by_us,
                 }
         mode = "attack" if target_mode == "attack" else "full"
-        if not self.superkey.enabled or self.superkey.mode != mode:
+        if not self.superkey.enabled:
             self.superkey.start(mode)
+        elif self.superkey.mode != mode:
+            self.superkey.set_mode(mode)
 
     def _save_superkey_for_revisit(self, *, reason: str) -> None:
-        """回访团灭未结自发房时冻结 SuperKey 倒计时并暂时停用常规战斗点击，避免误触 READY/选召页 OK。"""
+        """回访团灭未结自发房时冻结 SuperKey 倒计时（未开启时长继承时）并暂时停用常规战斗点击，避免误触 READY/选召页 OK。"""
+        inherit = self.inherit_sk_timer
         with self._lock:
             if self._saved_sk_state is None:
                 rem, already_paused = self.superkey.timer_remaining_s()
                 timer_paused_by_us = False
                 if rem is not None and not already_paused:
-                    self.superkey.pause_timer(reason)
-                    timer_paused_by_us = True
+                    if not inherit:
+                        self.superkey.pause_timer(reason)
+                        timer_paused_by_us = True
                 self._saved_sk_state = {
                     "was_enabled": bool(self.superkey.enabled),
                     "prev_mode": str(self.superkey.mode or "attack"),
@@ -994,6 +1010,37 @@ class AutoHostModule:
                 }
         if self.superkey.enabled:
             self.superkey.stop(reason)
+
+    def handle_sk_timer_expired(self, reason: str = "定时到") -> tuple[bool, bool]:
+        """时长继承开启后 SuperKey 倒计时归零的协调入口。
+
+        返回 (是否由自动自发接管处理, 是否已立即停止)：
+          - 若当前正在自发战斗中（或刚点选召页 OK 进战），保持 SuperKey 本场收尾并标记 _timer_expired_stop，
+            本场结束后立即停止自发与 SuperKey（不再续打无限/队列自发，也不跳回河道）；
+          - 若尚未进战（跳转/选召/场间/回访/结算等阶段），立即停止自发与 SuperKey。
+        """
+        with self._lock:
+            if not self.is_active:
+                return False, False
+            cur_phase = self.phase
+
+        if cur_phase in ("battle", "supporter") and self.superkey.enabled:
+            stopped_now = self.superkey.request_graceful_stop(reason)
+            if not stopped_now:
+                with self._lock:
+                    self._timer_expired_stop = True
+                    self.status_text = "定时到 · 等待本场自发结束"
+                    self._bump_version_unlocked()
+                self.log.info(
+                    "AutoHost",
+                    f"SuperKey {reason}（时长继承）→ 等待当前自发战斗结束后停止（不再续打或回河道）",
+                )
+                return True, False
+
+        self.stop(f"SuperKey {reason}", restore_superkey=False, cancel_nav=True)
+        if self.superkey.enabled:
+            self.superkey.stop(reason)
+        return True, True
 
     def _restore_superkey_after_run(self, *, stop_only: bool = False, reason: str = "") -> None:
         with self._lock:
@@ -1091,6 +1138,7 @@ class AutoHostModule:
                 self._backup_running = False
                 self._backup_last_try_at = 0.0
                 self.last_pause_reason = ""
+                self._timer_expired_stop = False
                 self._paused_run_mode = ""
                 self._paused_quest_id = ""
                 self._paused_raid_id = ""
@@ -1117,6 +1165,7 @@ class AutoHostModule:
                 self.active_raid_id = cur_rid
                 self.phase = "battle"
                 self.last_pause_reason = ""
+                self._timer_expired_stop = False
                 self._paused_run_mode = ""
                 self._paused_quest_id = ""
                 self._paused_raid_id = ""
@@ -1241,6 +1290,7 @@ class AutoHostModule:
             self._wiped_since = None
             self._settling_raid_id = ""
             self._backup_running = False
+            self._timer_expired_stop = False
             self._revisiting_wiped_jam = True
             self._revisit_backup_attempted = False
             self._revisit_assist_disallowed = False
@@ -1267,6 +1317,16 @@ class AutoHostModule:
         with self._lock:
             self._wiped_jam_quest_id = qid
             self._wiped_jam_raid_id = rid
+            timer_expired = self._timer_expired_stop
+        if timer_expired:
+            self.log.info(
+                "AutoHost",
+                f"堵车插播自发 [{lbl}] 团灭且 SuperKey 定时已到 → 停止自动自发与 SuperKey（不再回河道）",
+            )
+            self.stop("SuperKey 定时到（本场团灭）", restore_superkey=False, cancel_nav=True)
+            if self.superkey.enabled:
+                self.superkey.stop("定时到·本场自发团灭")
+            return
         self.log.warn(
             "AutoHost",
             f"堵车插播自发 [{lbl}] 团灭（raid={rid or '-'}, 来源={source}）→ 先返回河道继续抢本，下次插播将回访检查/补发救援（允许接受失败结局）",
@@ -1278,6 +1338,7 @@ class AutoHostModule:
             self._run_gen += 1
             self.run_mode = mode
             self.single_target_qid = only_quest_id
+            self._timer_expired_stop = False
             self.last_pause_reason = ""
             self._paused_run_mode = ""
             self._paused_quest_id = ""
@@ -1394,6 +1455,15 @@ class AutoHostModule:
 
         self._record_completed_raid(qid, eff_rid, source=f"周回接管:{source}")
 
+        with self._lock:
+            timer_expired = self._timer_expired_stop
+        if timer_expired:
+            self.log.info("AutoHost", f"本场自发已收尾（{source}），SuperKey 定时已到 → 停止自动自发与 SuperKey")
+            self.stop("SuperKey 定时到", restore_superkey=False, cancel_nav=False)
+            if self.superkey.enabled:
+                self.superkey.stop("定时到·本场自发已结束")
+            return ""
+
         if mode == "jam":
             cur_item = self.get_item(qid) if qid else None
             if (
@@ -1418,11 +1488,6 @@ class AutoHostModule:
                         "AutoHost",
                         f"无限插播 [{lbl}] 第 {runs} 场完成，河道尚无真实空位（{slot_note}）→ 由周回助手继续下一场",
                     )
-                    if self._wake_autocollect is not None:
-                        try:
-                            self._wake_autocollect("无限插播换场查空位")
-                        except Exception:  # noqa: BLE001
-                            pass
                     return self._prepare_same_quest_continuation(cur_item, cur_host_url, run_gen=run_gen)
                 ret_reason = (
                     f"{source} · {slot_note}"
@@ -1511,6 +1576,9 @@ class AutoHostModule:
             self._paused_run_mode = ""
             self._paused_quest_id = ""
             self._paused_raid_id = ""
+            self._timer_expired_stop = False
+            if not restore_superkey:
+                self._saved_sk_state = None
             self.status_text = "待机中"
             self._bump_version_unlocked()
 
@@ -1623,7 +1691,14 @@ class AutoHostModule:
             only_qid = self.single_target_qid
             active_qid = self.active_quest_id
             run_gen = self._run_gen
+            timer_expired = self._timer_expired_stop
         if not mode:
+            return
+        if timer_expired:
+            self.log.info("AutoHost", f"本场自发已收尾（{reason}），SuperKey 定时已到 → 停止自动自发与 SuperKey")
+            self.stop("SuperKey 定时到", restore_superkey=False, cancel_nav=True)
+            if self.superkey.enabled:
+                self.superkey.stop("定时到·本场自发已结束")
             return
 
         # 河道堵车插播模式：
@@ -1653,11 +1728,6 @@ class AutoHostModule:
                         "AutoHost",
                         f"无限插播 [{lbl}] 第 {runs} 场完成，河道尚无真实空位（{slot_note}）→ 原地连打下一场",
                     )
-                    if self._wake_autocollect is not None:
-                        try:
-                            self._wake_autocollect("无限插播换场查空位")
-                        except Exception:  # noqa: BLE001
-                            pass
                     self._schedule_next_launch(cur_item, run_gen=run_gen)
                     return
                 ret_reason = (

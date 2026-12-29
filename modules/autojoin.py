@@ -135,7 +135,8 @@ class AutoJoinModule:
     DOM_MISMATCH_THRESHOLD = 15
     CUSTOM_RELOAD_DEBOUNCE_S = 0.40
     MAX_CUSTOM_RAIDS = 30
-    TRAFFIC_JAM_SETTLE_GOAL = 3
+    TRAFFIC_JAM_SETTLE_GOAL = 1
+    REPAIR_WIPE_CONFIRM_S = 6.0
     MAX_LOCKOUT_BUFFER_S = 15.0
 
     def __init__(
@@ -203,6 +204,14 @@ class AutoJoinModule:
         self._jam_watch_post_finished_ids: set[str] = set()
         self._jam_watch_nonhost_settled_ids: set[str] = set()
         self._wake_autocollect: Callable[[str], None] | None = None
+        self._get_unclaimed_count_fn: Callable[[], int] = lambda: 0
+
+        # 河道修车模式状态（与堵车自动自发互斥）
+        self.repair_active: bool = False
+        self.repair_raid_id: str = ""
+        self._repair_wiped_ids: dict[str, float] = {}
+        self._repair_saved_sk_state: dict[str, Any] | None = None
+        self._repair_jam_due_at: float | None = None
 
         # 原地补豆闭环状态
         self._bp_refill_running = False
@@ -235,6 +244,7 @@ class AutoJoinModule:
             "fast_reloads": 0,
             "custom_reloads": 0,
             "custom_retreats": 0,
+            "repairs": 0,
         }
 
         self.config.subscribe(self._on_config_changed)
@@ -257,6 +267,10 @@ class AutoJoinModule:
     @property
     def fast_refresh_enabled(self) -> bool:
         return bool(self.config.get("autojoin_fast_refresh", False))
+
+    @property
+    def repair_mode_enabled(self) -> bool:
+        return bool(self.config.get("autojoin_repair_mode", False))
 
     @property
     def is_refilling_bp(self) -> bool:
@@ -299,6 +313,15 @@ class AutoJoinModule:
     def set_autocollect_wake_hook(self, fn: Callable[[str], None] | None) -> None:
         self._wake_autocollect = fn
 
+    def set_unclaimed_count_getter(self, fn: Callable[[], int] | None) -> None:
+        self._get_unclaimed_count_fn = fn or (lambda: 0)
+
+    def _get_unclaimed_count(self) -> int:
+        try:
+            return max(0, int(self._get_unclaimed_count_fn() or 0))
+        except Exception:  # noqa: BLE001
+            return 0
+
     @property
     def is_in_traffic_jam(self) -> bool:
         with self._lock:
@@ -317,6 +340,8 @@ class AutoJoinModule:
             self._active_assist_raids.pop(k, None)
         for k in [k for k, ts in self._finished_assist_ids.items() if now - ts > self.FINISHED_ASSIST_TTL_S]:
             self._finished_assist_ids.pop(k, None)
+        for k in [k for k, ts in self._repair_wiped_ids.items() if now - ts > self.ACTIVE_ASSIST_TTL_S]:
+            self._repair_wiped_ids.pop(k, None)
 
     def _remember_pending_assist_join(self, raid_id: str) -> None:
         rid = str(raid_id or "").strip()
@@ -351,6 +376,7 @@ class AutoJoinModule:
             was_in_snapshot = rid in self._jam_watch_snapshot
             self._active_assist_raids.pop(rid, None)
             self._pending_assist_join_ids.pop(rid, None)
+            self._repair_wiped_ids.pop(rid, None)
             self._finished_assist_ids[rid] = now
             if self._jam_watch_tracked_count < 3:
                 if stage == "result" or was_in_snapshot:
@@ -390,23 +416,27 @@ class AutoJoinModule:
         need_clear = max(1, snap_cnt - 2) if snap_cnt >= 3 else 1
         return snap_cnt, need_clear
 
-    def is_jam_slot_freed(self, *, unclaimed_count: int = 0) -> tuple[bool, str]:
-        """判定堵车后是否已至少释放 1 个真实参战坑位（且未触发 5 未领取上限）。"""
+    def _is_jam_slot_freed_unlocked(self, *, unclaimed_count: int = 0) -> tuple[bool, str]:
+        """无锁内部版：调用方必须已持有 self._lock。"""
         if unclaimed_count >= 5:
             return False, f"未领取已满 {unclaimed_count}/5，等待收菜清出空位"
         now = time.monotonic()
+        self._prune_assist_sets_unlocked(now)
+        if self._jam_watch_tracked_count >= 3:
+            remaining = len(self._jam_watch_snapshot.intersection(self._active_assist_raids.keys()))
+            if remaining <= 2:
+                freed = max(1, 3 - remaining)
+                return True, f"活跃参战降至 {remaining}/3（已释放≥{freed}个真坑位）"
+            return False, f"真实参战仍满（快照剩 {remaining} 场待结，原记录 {self._jam_watch_tracked_count} 场）"
+        settled_cnt = len(self._jam_watch_post_finished_ids)
+        if settled_cnt >= 1:
+            return True, f"堵车后已确认结算 {settled_cnt} 场"
+        return False, "等待收菜确认空位（0/1）"
+
+    def is_jam_slot_freed(self, *, unclaimed_count: int = 0) -> tuple[bool, str]:
+        """判定堵车后是否已至少释放 1 个真实参战坑位（且未触发 5 未领取上限）。"""
         with self._lock:
-            self._prune_assist_sets_unlocked(now)
-            if self._jam_watch_tracked_count >= 3:
-                remaining = len(self._jam_watch_snapshot.intersection(self._active_assist_raids.keys()))
-                if remaining <= 2:
-                    freed = max(1, 3 - remaining)
-                    return True, f"活跃参战降至 {remaining}/3（已释放≥{freed}个真坑位）"
-                return False, f"真实参战仍满（快照剩 {remaining} 场待结，原记录 {self._jam_watch_tracked_count} 场）"
-            settled_cnt = len(self._jam_watch_post_finished_ids)
-            if settled_cnt >= 1:
-                return True, f"堵车后已确认结算 {settled_cnt} 场"
-            return False, "等待收菜确认空位（0/1）"
+            return self._is_jam_slot_freed_unlocked(unclaimed_count=unclaimed_count)
 
     def reconcile_empty_unclaimed(self) -> int:
         """当后台收菜在稳定渲染后确认未领取列表为空时，裁剪超过 GBF 3 本硬上限的陈旧幽灵记录。
@@ -442,6 +472,109 @@ class AutoJoinModule:
             self._prune_assist_sets_unlocked(now)
             return len(self._active_assist_raids)
 
+    # ---------------- 河道修车模式（堵车时切回最早未团灭在途本维持 FA/点攻击） ----------------
+
+    def _pick_repair_candidate_unlocked(self, now: float) -> str:
+        """从本机活跃参战池中按参战先后挑最早且尚未团灭的 raid_id；无可用候选返回空串。"""
+        self._prune_assist_sets_unlocked(now)
+        ordered = sorted(self._active_assist_raids.items(), key=lambda kv: kv[1])
+        for rid, _ts in ordered:
+            if rid not in self._repair_wiped_ids and rid not in self._finished_assist_ids:
+                return rid
+        return ""
+
+    def _enter_repair_mode(self, raid_id: str) -> None:
+        rid = str(raid_id or "").strip()
+        if not rid:
+            return
+        with self._lock:
+            self._traffic_jam_since = None
+            self._traffic_jam_url = ""
+            self._traffic_jam_settled_ids.clear()
+            self._repair_jam_due_at = None
+            self.repair_active = True
+            self.repair_raid_id = rid
+            self.cycle_active = True
+            self.cycle_raid_id = rid
+            self.cycle_phase = "raid"
+            self.auto_return_pending = True
+            self._error_reloaded = False
+            self._wiped_since = None
+            self._last_battle_sig = None
+            self._fast_refresh_lock = False
+            self._fast_refresh_gen += 1
+            self._battle_ended_ev.clear()
+            self._returning_battle_raid_id = ""
+            if self._repair_saved_sk_state is None:
+                self._repair_saved_sk_state = {
+                    "was_enabled": bool(self.superkey.enabled),
+                    "prev_mode": str(self.superkey.mode or "attack"),
+                }
+        self._mark_raid_owned(rid)
+        self._touch_heartbeat()
+        self.stats["repairs"] = self.stats.get("repairs", 0) + 1
+
+        # 修车期间临时接管 SuperKey 为 FULL + 无 FA 按钮回落点攻击（不冻结倒计时）
+        self.superkey.set_repair_fallback(True)
+        if not self.superkey.enabled:
+            self.superkey.start("full")
+        elif self.superkey.mode != "full":
+            self.superkey.set_mode("full")
+
+        target_url = f"{self.session.origin}/#raid_multi/{rid}"
+        self.log.info("AutoJoin", f"修车模式启动：切入最早在途副本 #{rid}（维持 FA / 无 FA 回落点攻擊）")
+        self.navigator.cancel_pending()
+        self.navigator.jump_now(target_url, reason=f"AutoJoin:修车进入:{rid}")
+
+    def _exit_repair_mode(
+        self,
+        *,
+        reason: str = "",
+        mark_wiped: bool = False,
+        return_to_assist: bool = False,
+    ) -> None:
+        now = time.monotonic()
+        with self._lock:
+            was_repair = self.repair_active
+            rid = self.repair_raid_id
+            saved = self._repair_saved_sk_state
+            self.repair_active = False
+            self.repair_raid_id = ""
+            self._repair_saved_sk_state = None
+            self._repair_jam_due_at = None
+            if mark_wiped and rid:
+                self._repair_wiped_ids[rid] = now
+
+        if not was_repair and saved is None:
+            return
+
+        self.superkey.set_repair_fallback(False)
+        if saved is not None:
+            if saved.get("was_enabled"):
+                if self.superkey.enabled:
+                    prev_mode = str(saved.get("prev_mode") or "attack")
+                    if self.superkey.mode != prev_mode:
+                        self.superkey.set_mode(prev_mode)
+            else:
+                if self.superkey.enabled:
+                    self.superkey.stop(f"修车结束:{reason or '完成'}")
+
+        if reason:
+            tag = "团灭记账" if mark_wiped else "结束"
+            self.log.info("AutoJoin", f"修车模式{tag}（#{rid or '-'}，{reason}）")
+
+        if return_to_assist:
+            self._clear_cycle()
+            self.auto_return_pending = False
+            self.stats["returned"] += 1
+            self.navigator.cancel_pending()
+            self.navigator.jump_now(self.assist_url, reason=f"AutoJoin:修车回河道:{reason or '完成'}")
+
+    def exit_repair_if_active(self, reason: str = "") -> None:
+        """供外部（如 SuperKey 定时到停机）安全退出修车态，避免残留修车接管。"""
+        if self.repair_active or self._repair_saved_sk_state is not None:
+            self._exit_repair_mode(reason=reason, mark_wiped=False, return_to_assist=False)
+
     def _is_yielded(self) -> bool:
         return bool(self._is_loop_locked() or self._is_autohost_active())
 
@@ -459,6 +592,7 @@ class AutoJoinModule:
     # ---------------- state reset (禁用即重置) ----------------
 
     def reset_all_state(self, *, reason: str = "") -> None:
+        self._exit_repair_mode(reason="", mark_wiped=False, return_to_assist=False)
         with self._lock:
             self.auto_return_pending = False
             self.cycle_active = False
@@ -475,6 +609,8 @@ class AutoJoinModule:
             self._traffic_jam_url = ""
             self._traffic_jam_since = None
             self._traffic_jam_settled_ids.clear()
+            self._repair_jam_due_at = None
+            self._repair_wiped_ids.clear()
             self._jam_timestamps.clear()
             self._bp_refill_retry_after = 0.0
             self._last_returned_raid_id = ""
@@ -507,6 +643,8 @@ class AutoJoinModule:
     def _on_config_changed(self, key: str, value: Any) -> None:
         if key == "autojoin_enabled" and not value:
             self.reset_all_state(reason="总开关关闭")
+        elif key == "autojoin_repair_mode" and not value:
+            self._exit_repair_mode(reason="修车开关已关闭", mark_wiped=False, return_to_assist=False)
         elif key == "autojoin_raid_configs" and isinstance(value, list):
             self.tracker.preload_quest_bindings(value)
 
@@ -540,12 +678,15 @@ class AutoJoinModule:
                 self._traffic_jam_url = ""
                 self._traffic_jam_since = None
                 self._traffic_jam_settled_ids.clear()
+                self._repair_jam_due_at = None
 
         if not self.enabled:
             return
 
         # 回到河道 → 正常收口
         if "#quest/assist" in new_hash:
+            if self.repair_active:
+                self._exit_repair_mode(reason="已回到河道", mark_wiped=False, return_to_assist=False)
             if self.cycle_active or self.auto_return_pending:
                 self.log.debug("AutoJoin", "已回到河道，本轮循环正常结束")
             self.auto_return_pending = False
@@ -695,14 +836,25 @@ class AutoJoinModule:
             self._claim_event(ev)
             self._handle_battle_win(source=f"WIN:{ev.kind}")
             return
-        # P1.5: 收到团灭信号（cmd="lose"）→ 立即中止挂起的 DOM 速刷裁决避免撞车（具体 F5/应援/回河道由 SuperKey「自动胜利信」独立接管）
+        # P1.5: 收到团灭信号（cmd="lose"）→ 立即中止挂起的 DOM 速刷裁决避免撞车；
+        # 若正处于修车模式，标记该本已团灭并退出本次修车（未开自动胜利信时直接回河道，开了则由自动胜利信发信后回河道）
         if ev.has_lose:
             with self._lock:
                 self._fast_refresh_lock = True
                 self._fast_refresh_gen += 1
                 self._battle_ended_ev.set()
+                in_repair = self.repair_active
+                rep_rid = self.repair_raid_id
+            if in_repair and (not ev.raid_id or not rep_rid or str(ev.raid_id) == rep_rid):
+                self._exit_repair_mode(
+                    reason=f"团灭({ev.kind})",
+                    mark_wiped=True,
+                    return_to_assist=(not self.superkey.auto_cheer_enabled),
+                )
             return
-        # P2 ~ P4: 河道定制化刷新与撤退仲裁
+        # P2 ~ P4: 河道定制化刷新与撤退仲裁（修车期间屏蔽定制撤退、Q召刷与技能刷新）
+        if self.repair_active:
+            return
         self._handle_custom_battle_action(ev)
 
     def _handle_custom_battle_action(self, ev: BattleActionEvent) -> None:
@@ -987,17 +1139,36 @@ class AutoJoinModule:
         jam_early_return = False
         jam_count = 0
         jam_goal = self.TRAFFIC_JAM_SETTLE_GOAL
+        repair_abort_reason = ""
+        unclaimed_cnt = self._get_unclaimed_count()
+
         with self._lock:
             self._external_finished_ids[raid_id] = now
             stale = [k for k, ts in self._external_finished_ids.items() if now - ts > 90.0]
             for k in stale:
                 self._external_finished_ids.pop(k, None)
 
-            # 堵车等待期间（不受 autojoin_auto_return 开关限制，与 180s 堵车超时保持一致）：
-            # 若本地快照 >= 3 场，严格等待快照内全部真实占坑场次均已结算（免疫堵车前已死旧未领取干扰）；
-            # 若本地快照 < 3 场，退回按 raidId 去重满 3 场即提前结束等待回河道。
+            # 0. 修车途中若当前修车本已死，或另外的在途本结束释放出参战空位 → 立刻中止修车回河道抢新本
             if (
-                stage == "result"
+                self.repair_active
+                and self.enabled
+                and not self.captcha.is_active
+                and not self._is_yielded()
+            ):
+                if self.repair_raid_id and raid_id == self.repair_raid_id:
+                    repair_abort_reason = f"后台收菜确认修车本已结束:{stage}"
+                elif stage == "result":
+                    freed, note = self._is_jam_slot_freed_unlocked(unclaimed_count=unclaimed_cnt)
+                    if freed:
+                        repair_abort_reason = f"后台收菜已腾出空位({note})"
+
+            # 1. 堵车等待期间（不受 autojoin_auto_return 开关限制，与 180s 堵车超时保持一致）：
+            # 只要释放出 ≥1 个真实参战空位（且未领取 < 5），立即提前结束堵车回河道继续刷！
+            # - 若快照 >= 3 场：需清 need_clear = max(1, tracked_count - 2) 场快照内本（例如 3/3 只需清 1 场，5 场含2旧死本需清 3 场）；
+            # - 若快照 < 3 场：堵车后结算 1 场（stage=='result'）即释放空位提前回河道。
+            if (
+                not repair_abort_reason
+                and stage == "result"
                 and self._traffic_jam_since is not None
                 and self.enabled
                 and not self.captcha.is_active
@@ -1005,22 +1176,37 @@ class AutoJoinModule:
                 and "#quest/supporter_raid" in (self.session.current_hash or "")
             ):
                 if self._jam_watch_tracked_count >= 3:
+                    jam_goal = max(1, self._jam_watch_tracked_count - 2)
+                    remaining = len(self._jam_watch_snapshot.intersection(self._active_assist_raids.keys()))
                     if raid_id in self._jam_watch_snapshot:
-                        jam_goal = self._jam_watch_tracked_count
                         jam_count = len(self._jam_watch_nonhost_settled_ids)
-                        if jam_count >= jam_goal:
+                        if (jam_count >= jam_goal or remaining <= 2) and unclaimed_cnt < 5:
                             self._traffic_jam_since = None
                             self._traffic_jam_url = ""
                             self._traffic_jam_settled_ids.clear()
+                            self._repair_jam_due_at = None
                             jam_early_return = True
-                elif raid_id not in self._traffic_jam_settled_ids:
-                    self._traffic_jam_settled_ids.add(raid_id)
-                    jam_count = len(self._traffic_jam_settled_ids)
-                    if jam_count >= self.TRAFFIC_JAM_SETTLE_GOAL:
+                    elif remaining <= 2 and unclaimed_cnt < 5:
+                        jam_count = jam_goal
                         self._traffic_jam_since = None
                         self._traffic_jam_url = ""
                         self._traffic_jam_settled_ids.clear()
+                        self._repair_jam_due_at = None
                         jam_early_return = True
+                elif raid_id not in self._traffic_jam_settled_ids:
+                    self._traffic_jam_settled_ids.add(raid_id)
+                    jam_count = len(self._traffic_jam_settled_ids)
+                    jam_goal = self.TRAFFIC_JAM_SETTLE_GOAL
+                    if jam_count >= jam_goal and unclaimed_cnt < 5:
+                        self._traffic_jam_since = None
+                        self._traffic_jam_url = ""
+                        self._traffic_jam_settled_ids.clear()
+                        self._repair_jam_due_at = None
+                        jam_early_return = True
+
+        if repair_abort_reason:
+            self._exit_repair_mode(reason=repair_abort_reason, mark_wiped=False, return_to_assist=True)
+            return
 
         if jam_early_return:
             self._clear_cycle()
@@ -1028,9 +1214,9 @@ class AutoJoinModule:
             self.stats["returned"] += 1
             self.log.info(
                 "AutoJoin",
-                f"堵车等待期间后台收菜已累计结算 {jam_count}/{jam_goal} 场 → 提前结束堵车等待，返回河道继续刷",
+                f"堵车等待期间后台收菜已释放参战空位（已结算 {jam_count}/{jam_goal} 场）→ 提前结束堵车等待，返回河道继续刷",
             )
-            self.navigator.jump_now(self.assist_url, reason="AutoJoin:堵车期间收菜满3场提前回河道")
+            self.navigator.jump_now(self.assist_url, reason="AutoJoin:堵车期间收菜释放空位提前回河道")
             return
         if jam_count > 0:
             self.log.info(
@@ -1090,7 +1276,7 @@ class AutoJoinModule:
             self._handle_battle_win(source=f"api_ended:{ev.path}")
 
     def _handle_battle_win(self, *, source: str) -> None:
-        if not self.enabled or not self.auto_return_enabled:
+        if not self.enabled or (not self.auto_return_enabled and not self.repair_active):
             return
         if self.captcha.is_active:
             return
@@ -1105,6 +1291,9 @@ class AutoJoinModule:
             self.auto_return_pending = False
             self._clear_cycle()
             return
+
+        if self.repair_active:
+            self._exit_repair_mode(reason=f"Boss已击败({source})", mark_wiped=False, return_to_assist=False)
 
         cur_id = self.extract_raid_id(cur_hash)
         # 若河道已开启且处于多人战斗页，即使由用户手动点进也认领本场战斗的回河道动作
@@ -1421,7 +1610,11 @@ class AutoJoinModule:
         res_num_id = self.extract_result_raid_id(cur_hash)
         if res_num_id:
             self._mark_assist_raid_finished(res_num_id, stage="main_result")
-        if not self.auto_return_enabled or self._result_return_pending or self.navigator.is_navigating:
+        if self.repair_active and (not res_num_id or not self.repair_raid_id or res_num_id == self.repair_raid_id):
+            self._exit_repair_mode(reason="进入结算页", mark_wiped=False, return_to_assist=False)
+        if (not self.auto_return_enabled and not res_num_id) or self._result_return_pending or self.navigator.is_navigating:
+            return
+        if not self.auto_return_enabled:
             return
         m = _RESULT_ID_RE.search(cur_hash)
         res_id = m.group(1) if m else ""
@@ -1704,7 +1897,7 @@ class AutoJoinModule:
                     jam_elapsed = now - self._traffic_jam_since
             if is_new_jam:
                 snap_cnt, need_clear = self.begin_jam_slot_watch()
-                # 滑动时间窗内堵车达到阈值且开启了「河道堵车触发自动自发」：立即插播自发（保留堵车计数不清空）
+                # 1) 滑动时间窗内堵车达到阈值且开启了「河道堵车触发自动自发」：立即插播自发（保留堵车计数不清空）
                 if (
                     bool(self.config.get("autohost_jam_trigger_enabled", False))
                     and jam_win_cnt >= jam_threshold
@@ -1716,25 +1909,78 @@ class AutoJoinModule:
                             self._traffic_jam_since = None
                             self._traffic_jam_url = ""
                             self._traffic_jam_settled_ids.clear()
+                            self._repair_jam_due_at = None
                         self._clear_cycle()
                         self.auto_return_pending = False
                         return
+                # 2) 河道修车模式（与堵车自动自发互斥）：先缓冲等待几秒给收菜自然腾位，仍堵车再切入最早未团灭在途本
+                if self.repair_mode_enabled and not self._is_yielded():
+                    with self._lock:
+                        cand_rid = self._pick_repair_candidate_unlocked(now)
+                        delay_s = max(0, int(self.config.get("aj_repair_jam_delay_s", 8)))
+                        if cand_rid:
+                            self._repair_jam_due_at = now + delay_s
+                        else:
+                            self._repair_jam_due_at = None
+                    if cand_rid:
+                        if delay_s <= 0:
+                            self._enter_repair_mode(cand_rid)
+                            return
+                        self.log.warn(
+                            "AutoJoin",
+                            f"检测到堵车（修车模式）：先缓冲 {delay_s}s 等待后台收菜腾位，仍堵车将自动切入在途本 #{cand_rid} 修车",
+                        )
+                        return
+                    self.log.warn(
+                        "AutoJoin",
+                        f"检测到堵车（修车模式）：活跃在途本均已团灭或无追踪记录 → 回落普通堵车等待 {jam_timeout}s（或等后台收菜释放空位）",
+                    )
+                    return
+
                 snap_hint = f"（当前追踪活跃 {snap_cnt} 场，需清 {need_clear} 场释放空位）" if snap_cnt >= 3 else ""
                 self.log.warn(
                     "AutoJoin",
                     f"检测到同时参战上限弹窗（堵车，{window_min}分内第 {jam_win_cnt} 次）{snap_hint}，启动 {jam_timeout}s 回归倒计时"
-                    f"（期间后台收菜累计结算 {snap_cnt if snap_cnt >= 3 else self.TRAFFIC_JAM_SETTLE_GOAL} 场将提前回河道）",
+                    f"（期间后台收菜释放空位将提前回河道）",
                 )
-            elif jam_elapsed >= jam_timeout:
-                with self._lock:
-                    self._traffic_jam_since = None
-                    self._traffic_jam_url = ""
-                    self._traffic_jam_settled_ids.clear()
-                self._clear_cycle()
-                self.auto_return_pending = False
-                self.stats["rescues"] += 1
-                self.log.warn("AutoJoin", f"堵车超时 {jam_timeout}s 仍未进本 → 自动返回河道")
-                self.navigator.jump_now(self.assist_url, reason="AutoJoin:堵车超时")
+            else:
+                # 修车缓冲期到期裁决：期间若收菜已腾出空位则直接回河道，否则切入最早未团灭在途本
+                due_at = self._repair_jam_due_at
+                if self.repair_mode_enabled and due_at is not None and now >= due_at and not self._is_yielded():
+                    unclaimed_cnt = self._get_unclaimed_count()
+                    with self._lock:
+                        self._repair_jam_due_at = None
+                        freed, note = self._is_jam_slot_freed_unlocked(unclaimed_count=unclaimed_cnt)
+                        cand_rid = "" if freed else self._pick_repair_candidate_unlocked(now)
+                    if freed:
+                        with self._lock:
+                            self._traffic_jam_since = None
+                            self._traffic_jam_url = ""
+                            self._traffic_jam_settled_ids.clear()
+                        self._clear_cycle()
+                        self.auto_return_pending = False
+                        self.stats["returned"] += 1
+                        self.log.info("AutoJoin", f"修车缓冲期内已释放参战空位（{note}）→ 直接回河道继续抢本")
+                        self.navigator.jump_now(self.assist_url, reason="AutoJoin:修车缓冲期腾位回河道")
+                        return
+                    if cand_rid:
+                        self._enter_repair_mode(cand_rid)
+                        return
+                    self.log.warn(
+                        "AutoJoin",
+                        f"修车缓冲期结束，当前已无未团灭在途本可修 → 回落普通堵车等待 {jam_timeout}s（或等后台收菜释放空位）",
+                    )
+                if jam_elapsed >= jam_timeout:
+                    with self._lock:
+                        self._traffic_jam_since = None
+                        self._traffic_jam_url = ""
+                        self._traffic_jam_settled_ids.clear()
+                        self._repair_jam_due_at = None
+                    self._clear_cycle()
+                    self.auto_return_pending = False
+                    self.stats["rescues"] += 1
+                    self.log.warn("AutoJoin", f"堵车超时 {jam_timeout}s 仍未进本 → 自动返回河道")
+                    self.navigator.jump_now(self.assist_url, reason="AutoJoin:堵车超时")
         elif popup:
             # 记录未识别选人页弹窗（方便 Debug 抓取新关键词）
             self.log.debug("AutoJoin", f"选人页未分类弹窗: header={popup!r} body={body[:60]!r}")
@@ -1789,12 +2035,28 @@ class AutoJoinModule:
         if (popup or body) and any(kw in body or kw in popup for kw in _RAID_ENDED_KEYWORDS):
             if cur_id:
                 self._mark_assist_raid_finished(cur_id, stage="main_popup_ended")
+            if self.repair_active:
+                self._exit_repair_mode(reason=f"战斗页结束弹窗:{popup}", mark_wiped=False, return_to_assist=True)
+                return
             if now - self._last_popup_act_at >= 1.5:
                 self._last_popup_act_at = now
                 if self.auto_return_enabled:
                     self.log.info("AutoJoin", f"战斗页弹窗提示已结束（{popup}）→ 缓冲返回河道")
                     self._schedule_battle_return(cur_id=cur_id or self.cycle_raid_id, source="战斗页结束弹窗")
             return
+
+        # ①.2 修车模式团灭弹窗保护（コンティニュー 大红续关 / 参戦メンバーの応援 应援窗）
+        if self.repair_active:
+            if "コンティニュー" in popup:
+                self._exit_repair_mode(reason="出现大红续关弹窗(团灭)", mark_wiped=True, return_to_assist=True)
+                return
+            if "参戦メンバーの応援" in popup or ("応援" in popup and "応援しました" in body):
+                self._exit_repair_mode(
+                    reason="出现应援弹窗(团灭)",
+                    mark_wiped=True,
+                    return_to_assist=(not self.superkey.auto_cheer_enabled),
+                )
+                return
 
         # ①.5 应援弹窗由 SuperKey「自动胜利信」独立接管（开启时让位避免重复跳回）
         if self.superkey.auto_cheer_enabled and (
@@ -1822,13 +2084,21 @@ class AutoJoinModule:
 
         timeout_s = max(5, int(self.config.get("aj_cycle_raid_timeout", 120)))
 
-        # ② 团灭检测：1号位角色 HP 持续为 0 超过 timeout_s
+        # ② 团灭检测：1号位角色 HP 持续为 0 超过阈值（修车模式 6s 快速确认，常规模式沿用 timeout_s）
         char0_hp = info.get("char0Hp")
+        wipe_limit_s = self.REPAIR_WIPE_CONFIRM_S if self.repair_active else timeout_s
         if char0_hp == 0:
             if self._wiped_since is None:
                 self._wiped_since = now
-                self.log.debug("AutoJoin", f"char0 HP=0，开始团灭倒计时 {timeout_s}s")
-            elif (now - self._wiped_since) >= timeout_s:
+                self.log.debug("AutoJoin", f"char0 HP=0，开始团灭倒计时 {wipe_limit_s}s")
+            elif (now - self._wiped_since) >= wipe_limit_s:
+                if self.repair_active:
+                    self._exit_repair_mode(
+                        reason=f"char0 HP=0 持续 {wipe_limit_s:.0f}s（团灭）",
+                        mark_wiped=True,
+                        return_to_assist=True,
+                    )
+                    return
                 if self.auto_return_enabled:
                     self.log.warn("AutoJoin", f"char0 HP=0 持续 {timeout_s}s（判定团灭）→ 返回河道")
                     self._clear_cycle()
@@ -1840,15 +2110,19 @@ class AutoJoinModule:
             self._wiped_since = None
 
         # ③ 河道速刷模式：A 出去（attack + cancel 同时 display-off）→ 判胜/判结算 → 仍存活则 F5 刷新跳过动画
-        #    注：若本场配置了定制化撤退（retreatTurns>0 或 minHonor>0），则由 _handle_custom_battle_action
-        #    收到 normal_attack_result.json 后统一裁决（P2 撤退 / P4 快速 F5），绝不在回包到达前抢跑刷新。
+        #    注：常规模式下若本场配置了定制化撤退，则由 _handle_custom_battle_action 统一裁决；
+        #    修车模式下屏蔽定制撤退，但仍保留河道速刷 F5 跳过动画。
         attack_dispatched = bool(info.get("attackDispatched"))
         eff_raid_id = cur_id or self.cycle_raid_id
         raid_st = self.tracker.get_raid(eff_raid_id) if eff_raid_id else None
         custom_cfg = self._resolve_raid_config(eff_raid_id, raid_st.quest_id if raid_st else "") if eff_raid_id else None
-        has_custom_retreat = bool(
-            custom_cfg
-            and (int(custom_cfg.get("retreatTurns", 0) or 0) > 0 or int(custom_cfg.get("minHonor", 0) or 0) > 0)
+        has_custom_retreat = (
+            False
+            if self.repair_active
+            else bool(
+                custom_cfg
+                and (int(custom_cfg.get("retreatTurns", 0) or 0) > 0 or int(custom_cfg.get("minHonor", 0) or 0) > 0)
+            )
         )
         if not attack_dispatched:
             self._fast_refresh_lock = False

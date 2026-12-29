@@ -33,11 +33,13 @@ __all__ = [
     "TENGEN_QUEST_IDS",
     "FAA0_QUEST_IDS",
     "DAMAGE_BUCKETS",
+    "TENGEN_DRAGON_NAMES",
     "STRATEGY_NOTES_TEMPLATE",
     "clean_gbf_text",
     "classify_high_diff_raid",
     "should_record_raid",
     "classify_tengen_omen",
+    "extract_tengen_boss_state",
     "DeckCache",
     "extract_battle_party_from_start",
     "merge_deck_with_battle",
@@ -50,6 +52,15 @@ __all__ = [
 
 TENGEN_QUEST_IDS: frozenset[str] = frozenset({"305491"})
 FAA0_QUEST_IDS: frozenset[str] = frozenset({"305581"})
+
+TENGEN_DRAGON_NAMES: dict[str, str] = {
+    "1": "火",
+    "2": "水",
+    "3": "土",
+    "4": "风",
+    "5": "光",
+    "6": "暗",
+}
 
 DAMAGE_BUCKETS: tuple[str, ...] = (
     "normal",
@@ -65,9 +76,9 @@ DAMAGE_BUCKETS: tuple[str, ...] = (
 
 SKILL_ICON_TYPE_LABELS: dict[str, str] = {
     "1": "红(攻击/伤害)",
-    "2": "黄(强化)",
-    "3": "蓝(弱体)",
-    "4": "绿(回复)",
+    "2": "绿(回复)",
+    "3": "黄(强化)",
+    "4": "蓝(弱体)",
     "5": "紫(场地)",
 }
 
@@ -198,54 +209,144 @@ def should_record_raid(
 
 
 def classify_tengen_omen(omen_text: str) -> dict[str, str]:
-    """将天元予兆日文文本归类到具体触发侧（ougi / skill / hp / ct / trial40 / final15 / unknown）。"""
+    """将天元予兆日文文本归类到具体触发侧（ougi / skill / hp / ct / trial40 / post40 / final15 / unknown）。"""
     txt = str(omen_text or "").strip()
     if not txt:
         return {"category": "none", "code": "", "label": ""}
+    norm = txt.replace(",", "")
 
-    # 1. 40% 真玉试炼（18次TA / 18次奥义）
-    if "18回" in txt and ("トリプルアタック" in txt or "奥義" in txt):
+    # 1. 40% 真玉试炼（18次TA / 18次奥义，含中途递减态 如 3回攻撃12回/奥義18回）
+    if ("3回攻撃" in txt or "トリプルアタック" in txt) and "奥義" in txt and "/" in txt:
+        return {"category": "trial40", "code": "TRIAL_18", "label": "40%真玉试炼(18次)"}
+    if "18回" in txt and ("3回攻撃" in txt or "トリプルアタック" in txt or "奥義" in txt):
         return {"category": "trial40", "code": "TRIAL_18", "label": "40%真玉试炼(18次)"}
 
-    # 2. 90/70/50% 血量特动（200万伤害×N）与 15% 斩杀段 200万×10
-    if "200万" in txt:
-        m = re.search(r"(\d+)\s*回", txt)
+    # 2. 90/70/50% 血量特动（200万伤害×9/12/15）与 15% 斩杀段 200万×10
+    if "200万" in norm:
+        m = re.search(r"(\d+)\s*(?:回|ヒット)", norm)
         cnt = m.group(1) if m else "N"
         return {"category": "hp", "code": f"HP_200W_{cnt}", "label": f"200万×{cnt}"}
 
-    # 3. 15% 斩杀连发常见予兆
-    if "2000万" in txt and "奥義" in txt:
+    # 3. 15% 斩杀段 2000万奥义 / 2000万技伤
+    if ("2000万" in norm or "20000000" in norm) and "奥義" in norm:
         return {"category": "final15", "code": "FINAL_CA_2000W", "label": "奥义2000万"}
-    if "2000万" in txt and "アビリティ" in txt:
+    if ("2000万" in norm or "20000000" in norm) and ("アビ" in norm or "アビリティ" in norm):
         return {"category": "final15", "code": "FINAL_SKILL_2000W", "label": "技伤2000万"}
-    if "ディスペル" in txt:
-        return {"category": "final15", "code": "OMEN_DISPEL", "label": "驱散予兆"}
 
-    # 4. 奥义侧 5000w 试炼（火 36Hit / 水 4TA / 光 5技能）
-    if "36回" in txt or "36 hit" in txt.lower():
+    # 4. 40%~15% 常规三选一满豆（2500万 / 40Hit / 3驱散）
+    if "2500万" in norm or "25000000" in norm:
+        return {"category": "post40", "code": "POST40_2500W", "label": "40后·2500万"}
+    if "40ヒット" in norm or "40回" in norm:
+        return {"category": "post40", "code": "POST40_40HIT", "label": "40后·40Hit"}
+    if "ディスペル" in norm:
+        return {"category": "post40", "code": "OMEN_DISPEL", "label": "40后·3驱散"}
+
+    # 5. 奥义侧 5000w 试炼（火 36Hit / 水 4TA / 光 5技能）
+    if "36ヒット" in norm or "36回" in norm or "36 hit" in norm.lower():
         return {"category": "ougi", "code": "OUGI_36HITS", "label": "奥义侧·火36Hit"}
-    if "トリプルアタック" in txt and "4回" in txt:
+    if ("3回攻撃" in norm or "トリプルアタック" in norm) and "4回" in norm:
         return {"category": "ougi", "code": "OUGI_4TA", "label": "奥义侧·水4TA"}
-    if "アビリティ" in txt and "5回" in txt:
+    if ("アビリティ" in norm or "アビ" in norm) and "5回" in norm:
         return {"category": "ougi", "code": "OUGI_5SKILLS", "label": "奥义侧·光5技能"}
 
-    # 5. 技伤侧 5000w 试炼（风 5奥义 / 土 FC / 暗 10DB）
-    if "奥義" in txt and "5回" in txt:
+    # 6. 技伤侧 5000w 试炼（风 5奥义 / 土 FC / 暗 10DB）
+    if "奥義" in norm and "5回" in norm:
         return {"category": "skill", "code": "SKILL_5OUGI", "label": "技伤侧·风5奥义"}
-    if "フェイタルチェイン" in txt or "FC" in txt.upper():
+    if "フェイタルチェイン" in norm or "FC" in norm.upper():
         return {"category": "skill", "code": "SKILL_FC", "label": "技伤侧·土FC"}
-    if "弱体効果" in txt and "10" in txt:
+    if "弱体効果" in norm and "10" in norm:
         return {"category": "skill", "code": "SKILL_10DB", "label": "技伤侧·暗10DB"}
 
-    # 6. 满豆特动（2000万伤害）
-    if "2000万" in txt:
+    # 7. 前 60% 满豆特动（20,000,000ダメージ / 2000万ダメージ）
+    if "2000万" in norm or "20000000" in norm:
         return {"category": "ct", "code": "CT_2000W", "label": "满豆·2000万"}
 
-    # 7. 其他（40% 进场特动、15% FC/终末、解除不可等）
-    if "解除不可" in txt or "ガード" in txt:
+    # 8. 其他（40% 进场特动、15% FC/终末、解除不可等）
+    if "解除不可" in norm or "ガード" in norm:
         return {"category": "uncancelable", "code": "UNCANCELABLE", "label": "不可解除特动"}
 
     return {"category": "other", "code": "OTHER", "label": txt[:24]}
+
+
+def extract_tengen_boss_state(boss_name: str, boss_cond: dict[str, Any] | None) -> dict[str, Any]:
+    """从天元 Boss 名称与 condition.buff 解码龙对、单龙龙气、坩埚/光轮、光轮活性与六龙真玉。"""
+    bn = str(boss_name or "")
+    pair_code = ""
+    if "朱" in bn and "翠" in bn:
+        pair_code = "火风"
+    elif "碧" in bn and "金" in bn:
+        pair_code = "水土"
+    elif "白" in bn and "黒" in bn:
+        pair_code = "光暗"
+    elif "天元" in bn:
+        pair_code = "天元本体"
+
+    dragons: dict[str, int] = {}
+    barriers: list[str] = []
+    crucible_lv = 0
+    halo_lv = 0
+    halo_activity = 0
+    pearls: list[str] = []
+    trial40_turns_left = 0
+    crucible_perks: list[str] = []
+    has_aurora_bane = False
+    has_aurora_veil = False
+
+    buffs = (boss_cond or {}).get("buff") if isinstance(boss_cond, dict) else []
+    for b in buffs or []:
+        st = str(b.get("status") or "") if isinstance(b, dict) else str(b or "")
+        if not st:
+            continue
+        if st.startswith("7636_"):
+            parts = st.split("_")
+            if len(parts) >= 3:
+                el = TENGEN_DRAGON_NAMES.get(parts[1], parts[1])
+                dragons[el] = max(dragons.get(el, 0), _safe_int(parts[2], 0))
+        elif st.startswith("7637_1_"):
+            crucible_lv = max(crucible_lv, _safe_int(st.split("_")[-1], 0))
+        elif st.startswith("7637_2_"):
+            halo_lv = max(halo_lv, _safe_int(st.split("_")[-1], 0))
+        elif st.startswith("7696_"):
+            halo_activity = max(halo_activity, _safe_int(st.split("_")[-1], 0))
+        elif st.startswith("7667_"):
+            el = TENGEN_DRAGON_NAMES.get(st.split("_")[-1], st.split("_")[-1])
+            if el not in pearls:
+                pearls.append(el)
+        elif st.startswith("3228_"):
+            trial40_turns_left = max(trial40_turns_left, _safe_int(st.split("_")[-1], 0))
+        elif st in ("3214", "3215", "3216", "3217", "3218", "3219"):
+            idx = str(int(st) - 3213)
+            el = TENGEN_DRAGON_NAMES.get(idx, idx)
+            if el not in barriers:
+                barriers.append(el)
+        elif st == "7674":
+            has_aurora_bane = True
+        elif st == "3226":
+            has_aurora_veil = True
+        elif st == "6360_5":
+            crucible_perks.append("无视减免")
+        elif st == "3128":
+            crucible_perks.append("天命眼")
+        elif st == "7670":
+            crucible_perks.append("弱体抵抗")
+        elif st == "7671":
+            crucible_perks.append("防UP无效")
+        elif st == "6107_1":
+            crucible_perks.append("再攻击")
+
+    return {
+        "pair": pair_code,
+        "dragons": dragons,
+        "barriers": barriers,
+        "crucible_lv": crucible_lv,
+        "halo_lv": halo_lv,
+        "halo_activity": halo_activity,
+        "pearls": pearls,
+        "trial40_turns_left": trial40_turns_left,
+        "has_aurora_bane": has_aurora_bane,
+        "has_aurora_veil": has_aurora_veil,
+        "crucible_perks": crucible_perks,
+    }
 
 
 # ==============================================================================
@@ -1051,12 +1152,18 @@ def _empty_bucket_map() -> dict[str, int]:
 
 
 def _is_plain_hit(item: dict[str, Any], step: dict[str, Any]) -> bool:
-    for obj in (item, step):
-        col = obj.get("color")
-        attr = obj.get("attr")
-        if col in (6, "6", "plain") or attr in (6, "6", "plain"):
-            return True
+    """判定是否为无属性白字/DoT伤害。GBF 实包 color 1~6 为火水土风光暗，98 为破坏追击，白字为 "" / 0 / None / "plain"。"""
     if str(step.get("type") or "").lower() in ("plain", "slip", "dot"):
+        return True
+    for obj in (item, step):
+        if str(obj.get("attr") or "").lower() == "plain":
+            return True
+    has_item_col = "color" in item and item.get("color") is not None
+    if has_item_col:
+        return item.get("color") in ("", 0, "0", "plain")
+    if "color" in step:
+        return step.get("color") in (None, "", 0, "0", "plain")
+    if step.get("turn_end"):
         return True
     return False
 
@@ -1147,7 +1254,10 @@ def parse_scenario_packet(
     latest_boss_cond: dict[str, list[dict[str, Any]]] | None = None
     latest_player_conds: dict[int, dict[str, Any]] = {}
     latest_unique_gauge: dict[str, Any] | None = None
+    latest_fc_gauge: int | None = None
     debuff_events_count = 0
+    debuffs_landed = 0
+    dispels_landed = 0
 
     def _add_dmg(
         bucket: str,
@@ -1228,6 +1338,22 @@ def parse_scenario_packet(
             # 部分弱体落地会发出 kind=debuff 效果步
             if "debuff" in str(step.get("kind") or "").lower():
                 debuff_events_count += 1
+        elif cmd == "message":
+            bm = (step.get("data") or {}).get("boss") if isinstance(step.get("data"), dict) else None
+            if bm:
+                groups = bm if isinstance(bm, list) else [bm]
+                for grp in groups:
+                    items = grp if isinstance(grp, list) else [grp]
+                    for it in items:
+                        if not isinstance(it, dict):
+                            continue
+                        if it.get("type") == 2 and not it.get("miss"):
+                            debuffs_landed += 1
+                        if it.get("dispel"):
+                            dispels_landed += 1
+        elif cmd == "chain_burst_gauge":
+            if step.get("value") is not None:
+                latest_fc_gauge = _safe_int(step.get("value"), 0)
         elif cmd == "attack":
             if str(step.get("from") or "") == "player":
                 cnum = _safe_int(step.get("num"), -1)
@@ -1248,11 +1374,11 @@ def parse_scenario_packet(
                             normal_plain_bonus += val
                         _add_dmg("normal", val, is_hit=True, char_num=cnum)
 
-                # SA / DA / TA 判定（仅计非反击/非特效的正常连击）
+                # SA / DA / TA 判定（仅在紧邻 normal_attack_end 的末段计 1 次，避免 TA 拆 3 步被乘 3）
                 if not in_boss_turn and not step.get("effect"):
                     t_num = _safe_int(step.get("total_attack_num"), 0)
                     next_cmd = str(scenario[idx + 1].get("cmd") or "") if (idx + 1 < len(scenario) and isinstance(scenario[idx + 1], dict)) else ""
-                    if t_num in (1, 2, 3) and (next_cmd == "normal_attack_end" or t_num == 3):
+                    if t_num in (1, 2, 3) and next_cmd == "normal_attack_end":
                         if t_num == 1:
                             attack_multi["sa"] += 1
                         elif t_num == 2:
@@ -1270,10 +1396,34 @@ def parse_scenario_packet(
                                     boss_damage_to_players += _safe_int(it.get("value"), 0)
         elif cmd in ("special", "special_npc"):
             cnum = _safe_int(step.get("num"), -1)
+            # 无伤奥义（如 0 妈五眼顿悟 list=None）同样计 1 次奥义
+            ougi_count += 1
+            tot_list = step.get("total")
+            counted_from_total = False
+            if isinstance(tot_list, list) and tot_list:
+                for seg in tot_list:
+                    if not isinstance(seg, dict):
+                        continue
+                    sp = seg.get("split")
+                    if isinstance(sp, list) and sp:
+                        val = _safe_int("".join(str(x) for x in sp), 0)
+                        if val > 0:
+                            counted_from_total = True
+                            _add_dmg("ougi", val, is_hit=True, char_num=cnum)
+            if not counted_from_total:
+                s_list = step.get("list")
+                if isinstance(s_list, list):
+                    for seg in s_list:
+                        if not isinstance(seg, dict):
+                            continue
+                        for d_item in seg.get("damage") or []:
+                            if not isinstance(d_item, dict):
+                                continue
+                            val = _safe_int(d_item.get("value"), 0)
+                            _add_dmg("ougi", val, is_hit=True, char_num=cnum)
+        elif cmd == "summon":
             s_list = step.get("list")
             if isinstance(s_list, list):
-                ougi_count += 1
-                # GBF 奥义 total[] 为多段拆分显示，list[].damage[] 为每段实伤
                 for seg in s_list:
                     if not isinstance(seg, dict):
                         continue
@@ -1281,7 +1431,9 @@ def parse_scenario_packet(
                         if not isinstance(d_item, dict):
                             continue
                         val = _safe_int(d_item.get("value"), 0)
-                        _add_dmg("ougi", val, is_hit=True, char_num=cnum)
+                        if val > 0:
+                            bkt = "plain_or_dot" if _is_plain_hit(d_item, step) else "summon"
+                            _add_dmg(bkt, val, is_hit=True, plain_origin="active")
         elif cmd == "chain_cutin":
             cn = _safe_int(step.get("chain_num"), 0)
             if cn > chain_count:
@@ -1388,6 +1540,8 @@ def parse_scenario_packet(
         "boss_damage_to_players": boss_damage_to_players,
         "contribution_delta": contribution_delta,
         "debuff_events_count": debuff_events_count,
+        "debuffs_landed": debuffs_landed,
+        "dispels_landed": dispels_landed,
         "latest_boss_hp": latest_boss_hp,
         "latest_boss_hpmax": latest_boss_hpmax,
         "latest_boss_cond": latest_boss_cond,
@@ -1402,7 +1556,23 @@ def parse_scenario_packet(
         "status_unique_time_limit_s": unique_time_limit_s,
         "status_summon_recasts": summon_recasts,
         "status_supporter_recast": sup_recast,
-        "status_fatal_chain": _safe_int(status.get("fatal_chain") or status.get("special_gauge"), -1),
+        "status_fatal_chain": (
+            latest_fc_gauge
+            if latest_fc_gauge is not None
+            else (
+                _safe_int(status.get("chain_burst_gauge"), -1)
+                if status.get("chain_burst_gauge") is not None
+                else (
+                    _safe_int(status.get("special_gauge"), -1)
+                    if status.get("special_gauge") is not None
+                    else (
+                        _safe_int(status.get("fatal_chain"), -1)
+                        if isinstance(status.get("fatal_chain"), (int, float, str))
+                        else -1
+                    )
+                )
+            )
+        ),
     }
 
 
@@ -1514,14 +1684,17 @@ def _simulate_tengen_50m(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
             pred_n = "ct_or_none"
 
         next_actual = ""
+        next_hp_pct = 100.0
         if idx + 1 < len(turns):
-            nxt_omen = str((turns[idx + 1].get("pre_state") or {}).get("omen_text") or "")
+            nxt_pre = turns[idx + 1].get("pre_state") or {}
+            next_hp_pct = _safe_float(nxt_pre.get("boss_hp_pct"), 100.0)
+            nxt_omen = str(nxt_pre.get("omen_text") or "")
             next_actual = classify_tengen_omen(nxt_omen)["category"]
 
-        # 下一回合若非血量/40%特动，比对模型预测命中情况
+        # 下一回合若仍在 >40% 且非血量/40%特动，比对模型预测命中情况
         y_match: bool | None = None
         n_match: bool | None = None
-        if next_actual in ("ougi", "skill", "ct", "none"):
+        if next_hp_pct > 40.0 and next_actual in ("ougi", "skill", "ct", "none"):
             norm_actual = next_actual if next_actual in ("ougi", "skill") else "ct_or_none"
             y_match = (pred_y == norm_actual)
             n_match = (pred_n == norm_actual)
@@ -1576,7 +1749,11 @@ def _summarize_omen_solvers(turns: list[dict[str, Any]]) -> list[dict[str, Any]]
             "hits_ge_2m": metrics.get("hits_ge_2m_total", 0),
             "ta_count": (metrics.get("attack_multi") or {}).get("ta", 0),
             "ougi_count": metrics.get("ougi_count", 0),
-            "debuffs_new": len(metrics.get("boss_debuffs_added") or []),
+            "debuffs_new": max(
+                int(metrics.get("debuffs_landed") or 0),
+                len(metrics.get("boss_debuffs_added") or []),
+            ),
+            "dispels": int(metrics.get("dispels_landed") or 0),
             "total_damage": sum((metrics.get("damage") or {}).values()),
         })
 
@@ -1647,26 +1824,43 @@ def _extract_start_snapshot(start_raw: dict[str, Any], my_uid: str = "") -> dict
     members = start_raw.get("multi_raid_member_info")
     member_count = len(members) if isinstance(members, list) else 1
 
+    b_name = clean_gbf_text(
+        b0.get("monster")
+        or (b0.get("name") or {}).get("ja")
+        if isinstance(b0.get("name"), dict)
+        else b0.get("monster")
+    )
+    b_cond = _extract_conditions(b0.get("condition"), my_uid=my_uid)
+    fc_val = 0
+    if start_raw.get("chain_burst_gauge") is not None:
+        fc_val = _safe_int(start_raw.get("chain_burst_gauge"), 0)
+    elif start_raw.get("special_gauge") is not None:
+        fc_val = _safe_int(start_raw.get("special_gauge"), 0)
+    elif isinstance(start_raw.get("fatal_chain"), (int, float, str)):
+        fc_val = _safe_int(start_raw.get("fatal_chain"), 0)
+
     return {
         "turn": _safe_int(start_raw.get("turn"), 1),
         "timer": _safe_int(start_raw.get("timer"), 0),
-        "boss_name": clean_gbf_text(b0.get("monster") or (b0.get("name") or {}).get("ja") if isinstance(b0.get("name"), dict) else b0.get("monster")),
+        "boss_name": b_name,
         "boss_hp": hp,
         "boss_hpmax": hpmax,
         "boss_hp_pct": hp_pct,
         "boss_ct": _safe_int(b0.get("recast"), 0),
         "boss_ct_max": _safe_int(b0.get("recastmax"), 0),
-        "boss_condition": _extract_conditions(b0.get("condition"), my_uid=my_uid),
+        "boss_condition": b_cond,
+        "tengen_state": extract_tengen_boss_state(b_name, b_cond),
         "omen_list": omens,
         "omen_text": " | ".join(omens),
         "unique_gauge": {"id": str(ug.get("id") or ""), "value": ug.get("value")} if ug else None,
         "unique_time_limit_s": _safe_float(ug_tl.get("rest_time"), 0.0) if ug_tl and ug_tl.get("rest_time") is not None else None,
         "formation": formation,
         "party_status": party_status,
-        "fatal_chain": _safe_int(start_raw.get("fatal_chain") or start_raw.get("special_gauge"), 0),
+        "fatal_chain": fc_val,
         "special_skill_flag": _safe_int(start_raw.get("special_skill_flag"), 1),
         "potions": potions,
         "fellow": member_count,
+        "is_trial_multi": bool(start_raw.get("is_trial_multi")),
     }
 
 
@@ -1696,6 +1890,7 @@ def build_battle_report(
     cached_deck: dict[str, Any] | None = None,
     strategy_notes: str = "",
     chapter_name: str = "",
+    forced_result: str = "",
 ) -> dict[str, Any]:
     """将整场无损 raw_packets 聚合为完整的结构化高难战斗报告。"""
     if not packets:
@@ -1720,6 +1915,7 @@ def build_battle_report(
     backup_sent_at_hp_pct: float | None = None
     max_fellow = 1
     reload_count = 0
+    is_trial_multi = False
 
     first_battle_party: dict[str, Any] = {"formation": [], "characters": [], "battle_summons": []}
     extra_abilities_by_pos: dict[int, list[dict[str, Any]]] = {}
@@ -1785,6 +1981,8 @@ def build_battle_report(
                 "contribution_delta": 0.0,
                 "boss_debuffs_added": [],
                 "debuff_events_count": 0,
+                "debuffs_landed": 0,
+                "dispels_landed": 0,
             },
             "post_state": {
                 "omen_interrupted": False,
@@ -1853,6 +2051,8 @@ def build_battle_report(
             snap = _extract_start_snapshot(res)
             if snap["boss_name"] and not boss_name:
                 boss_name = snap["boss_name"]
+            if snap.get("is_trial_multi"):
+                is_trial_multi = True
             if snap["fellow"] > max_fellow:
                 max_fellow = snap["fellow"]
 
@@ -1860,8 +2060,14 @@ def build_battle_report(
             if not first_battle_party["characters"]:
                 first_battle_party = b_party
                 for s in b_party.get("battle_summons") or []:
-                    if s.get("id") and s.get("name"):
-                        summon_name_map[s["id"]] = s["name"]
+                    if s.get("name"):
+                        if s.get("id"):
+                            summon_name_map[s["id"]] = s["name"]
+                        slot_k = str(s.get("slot") or "")
+                        if slot_k == "supporter":
+                            summon_name_map["supporter"] = s["name"]
+                        elif slot_k.startswith("slot"):
+                            summon_name_map[slot_k[4:]] = s["name"]
             _register_abilities(_parse_ability_dict(res.get("ability")))
 
             is_reload = cur_turn is not None
@@ -1964,7 +2170,7 @@ def build_battle_report(
                 "kind": "ougi_toggle",
                 "ts": ts,
                 "value": flag,
-                "summary": "开奥义" if flag else "关奥义",
+                "summary": "开奥义" if flag == 0 else "关奥义",
             })
             continue
 
@@ -2026,12 +2232,14 @@ def build_battle_report(
                 aid = str(req.get("ability_id") or "").strip()
                 sub_p = req.get("ability_sub_param")
                 cnum = _safe_int(req.get("ability_character_num"), -1)
-                aname = ability_name_map.get(aid) or ""
-                if not aname:
-                    for stp in res.get("scenario") or []:
-                        if isinstance(stp, dict) and stp.get("cmd") == "ability" and stp.get("name"):
-                            aname = clean_gbf_text(stp.get("name"))
-                            break
+                aim_raw = req.get("ability_aim_num")
+                # 优先取 scenario 里真实发动名（如 アセンダンス・ブルー / ザ・ファイナル・アブスティエンス）
+                sc_aname = ""
+                for stp in res.get("scenario") or []:
+                    if isinstance(stp, dict) and stp.get("cmd") == "ability" and stp.get("name"):
+                        sc_aname = clean_gbf_text(stp.get("name"))
+                        break
+                aname = sc_aname or ability_name_map.get(aid) or ""
                 sub_name = ""
                 if isinstance(sub_p, list) and sub_p and aid in sub_abilities:
                     sub_hit = sub_abilities[aid].get(str(sub_p[0]))
@@ -2041,38 +2249,67 @@ def build_battle_report(
                 chars = first_battle_party.get("characters") or []
                 if 0 <= cnum < len(chars):
                     cname = chars[cnum].get("name") or f"P{cnum + 1}"
-                label_ab = f"{aname or aid}" + (f"[{sub_name}]" if sub_name else "")
+                aim_s = ""
+                if aim_raw is not None and str(aim_raw) != "":
+                    aim_idx = _safe_int(aim_raw, -1)
+                    if 0 <= aim_idx < len(chars):
+                        aim_s = f"->{chars[aim_idx].get('name') or f'P{aim_idx + 1}'}"
+                    elif aim_idx >= 0:
+                        aim_s = f"->P{aim_idx + 1}"
+                label_ab = f"{aname or aid}" + (f"[{sub_name}]" if sub_name else "") + aim_s
                 action_rec.update({
                     "ability_id": aid,
                     "ability_name": aname,
                     "character_num": cnum,
                     "character_name": cname,
                     "sub_param": sub_p,
+                    "aim_num": aim_raw,
                     "summary": f"{cname}:{label_ab}" if cname else label_ab,
                 })
             elif kind == "summon":
                 sid = str(req.get("summon_id") or "").strip()
                 is_q = bool(req.get("is_quick_summon"))
                 sname = summon_name_map.get(sid) or sid or "召唤"
+                call_name = ""
+                for stp in res.get("scenario") or []:
+                    if isinstance(stp, dict) and stp.get("cmd") == "summon" and stp.get("name"):
+                        call_name = clean_gbf_text(stp.get("name"))
+                        break
+                wing_tag = ""
+                if sname == "トリプルゼロ":
+                    if "アイン" in call_name:
+                        wing_tag = "(白翼)"
+                    elif "パラダイス" in call_name:
+                        wing_tag = "(黑翼强解)"
                 action_rec.update({
                     "summon_id": sid,
                     "summon_name": sname,
+                    "call_name": call_name,
                     "is_quick_summon": is_q,
-                    "summary": f"{'Q召:' if is_q else '召:'}{sname}",
+                    "summary": f"{'Q召:' if is_q else '召:'}{sname}{wing_tag}",
                 })
             elif kind == "fc":
                 action_rec["summary"] = "FC(FatalChain)"
             elif kind in ("temporary", "event_temporary", "recovery"):
-                iid = str(req.get("item_id") or kind)
+                iid = str(req.get("item_id") or "").strip()
                 cnum = req.get("character_num")
-                item_label = {"1": "绿药", "2": "蓝药"}.get(iid, f"道具{iid}")
+                chars = first_battle_party.get("characters") or []
                 if cnum is not None and str(cnum) != "":
-                    item_label += f"(->P{_safe_int(cnum, 0) + 1})"
+                    ci = _safe_int(cnum, -1)
+                    target_name = chars[ci].get("name") if 0 <= ci < len(chars) else f"P{ci + 1}"
+                    item_label = f"绿药(->{target_name})"
+                elif iid == "1":
+                    item_label = "绿药"
+                elif iid == "2" or kind == "temporary":
+                    item_label = "蓝药(全队)"
+                else:
+                    item_label = f"道具{iid or kind}"
                 action_rec["summary"] = item_label
             elif kind == "attack":
-                ougi_flag = cur_state.get("special_skill_flag", 1)
+                ougi_flag = _safe_int(req.get("lock"), cur_state.get("special_skill_flag", 1))
+                cur_state["special_skill_flag"] = ougi_flag
                 action_rec["summary"] = (
-                    f"A({'奥义ON' if ougi_flag else '奥义OFF'}"
+                    f"A({'奥义ON' if ougi_flag == 0 else '奥义OFF'}"
                     f" {parsed['ougi_count']}奥/{parsed['attack_multi']['ta']}TA"
                     f" {_fmt_wan(sum(parsed['damage_total'].values()))})"
                 )
@@ -2099,6 +2336,8 @@ def build_battle_report(
             cm["boss_damage_to_players"] += parsed["boss_damage_to_players"]
             cm["contribution_delta"] += parsed["contribution_delta"]
             cm["debuff_events_count"] += parsed["debuff_events_count"]
+            cm["debuffs_landed"] += parsed["debuffs_landed"]
+            cm["dispels_landed"] += parsed["dispels_landed"]
 
             # 予兆解除 / 特动发动状态推进（关键：攻击前解除后，同回合后续动作切为 ended → after_omen_end！）
             if parsed["omen_interrupted"]:
@@ -2196,6 +2435,60 @@ def build_battle_report(
     for t in turns:
         _merge_add_dict(total_damage_all, (t.get("combat_metrics") or {}).get("damage") or {})
 
+    # 若包内未出现 win/lose，结合撤退包或外部封口原因标为 retreat
+    if result == "in_progress":
+        if any(str(p.get("kind") or "") == "retire" for p in packets):
+            result = "retreat"
+        elif forced_result in ("retreat", "win", "lose"):
+            result = forced_result
+
+    # 提炼高辨识度战局指纹（开局龙对 / 路线 / 终态血量 / 40%坩埚 / 终态短标）
+    seen_pairs: list[str] = []
+    crucible_at_40: int | None = None
+    final_hp_pct: float = 100.0
+    final_crucible_lv: int = 0
+    final_halo_lv: int = 0
+    final_pearls_cnt: int = 0
+    for t in turns:
+        pre = t.get("pre_state") or {}
+        post = t.get("post_state") or {}
+        ts = pre.get("tengen_state") or {}
+        pr = str(ts.get("pair") or "")
+        if pr in ("火风", "水土", "光暗") and pr not in seen_pairs:
+            seen_pairs.append(pr)
+        hp_pre = float(pre.get("boss_hp_pct", 100.0))
+        hp_post = float(post.get("boss_hp_pct", hp_pre)) if post.get("boss_hp_pct") is not None else hp_pre
+        final_hp_pct = round(hp_post, 1)
+        c_lv = int(ts.get("crucible_lv") or 0)
+        h_lv = int(ts.get("halo_lv") or 0)
+        p_cnt = len(ts.get("pearls") or [])
+        if hp_pre <= 40.0 and crucible_at_40 is None:
+            crucible_at_40 = c_lv
+        final_crucible_lv = c_lv
+        final_halo_lv = h_lv
+        final_pearls_cnt = p_cnt
+
+    if not seen_pairs and raid_kind == "tengen":
+        bn = boss_name or ""
+        if "朱" in bn or "翠" in bn:
+            seen_pairs.append("火风")
+        elif "碧" in bn or "金" in bn:
+            seen_pairs.append("水土")
+        elif "白" in bn or "黒" in bn:
+            seen_pairs.append("光暗")
+    opening_pair = seen_pairs[0] if seen_pairs else ""
+    route = "→".join(seen_pairs) if seen_pairs else ""
+    stage_bits: list[str] = []
+    if final_halo_lv > 0:
+        stage_bits.append(f"轮{final_halo_lv}")
+    elif crucible_at_40 is not None:
+        stage_bits.append(f"坩{crucible_at_40}")
+    elif final_crucible_lv > 0:
+        stage_bits.append(f"坩{final_crucible_lv}")
+    if final_pearls_cnt > 0:
+        stage_bits.append(f"玉{final_pearls_cnt}")
+    final_stage_tag = "·".join(stage_bits)
+
     return {
         "schema_version": 1,
         "meta": {
@@ -2210,11 +2503,20 @@ def build_battle_report(
             "total_turns": len(turns),
             "packet_count": len(packets),
             "reload_count": reload_count,
+            "is_trial_multi": is_trial_multi,
             "max_fellow": max_fellow,
             "is_solo_start": backup_sent_at_turn is None and max_fellow <= 1,
             "backup_sent_at_turn": backup_sent_at_turn,
             "backup_sent_at_hp_pct": backup_sent_at_hp_pct,
             "total_damage_by_bucket": total_damage_all,
+            "opening_pair": opening_pair,
+            "route": route,
+            "final_hp_pct": final_hp_pct,
+            "crucible_at_40": crucible_at_40,
+            "final_crucible_lv": final_crucible_lv,
+            "final_halo_lv": final_halo_lv,
+            "final_pearls_cnt": final_pearls_cnt,
+            "final_stage_tag": final_stage_tag,
         },
         "deck": deck_merged,
         "strategy_notes": strategy_notes,
@@ -2239,7 +2541,8 @@ def render_battle_summary_md(report: dict[str, Any]) -> str:
     lines.append(f"# 高难战斗全量复盘：{title_boss} (`raid_id={meta.get('raid_id', '')}`)")
     lines.append("")
     lines.append("## 1. 对局概览")
-    lines.append(f"- **副本类型**：`{raid_kind}` | `quest_id={meta.get('quest_id', '')}`")
+    trial_tag = " · `[练习房]`" if meta.get("is_trial_multi") else ""
+    lines.append(f"- **副本类型**：`{raid_kind}` | `quest_id={meta.get('quest_id', '')}`{trial_tag}")
     lines.append(f"- **时间**：{meta.get('started_at', '')} → {meta.get('ended_at', '')}")
     lines.append(
         f"- **结果 / 回合 / 刷新**：`{meta.get('result', '')}` | 共 **{meta.get('total_turns', 0)}** 回合"
@@ -2349,8 +2652,8 @@ def render_battle_summary_md(report: dict[str, Any]) -> str:
     # 5. 逐回合总览表
     lines.append("## 5. 逐回合详细记录")
     if raid_kind == "tengen":
-        lines.append("| T | HP% | 予兆 & 解除 | 动作序列 | 普攻 / 奥义 / 技伤(主+自+末) / 白字 | Hit(≥200w) / TA / DB | 解除后增量(奥/技) | 5000w状态(Y模型 奥/技) |")
-        lines.append("|---:|---:|---|---|---|---|---|---|")
+        lines.append("| T | HP% / 龙气坩埚 | 予兆 & 解除 | 动作序列 | 普攻 / 奥义 / 技伤(主+自+末) / 白字 | Hit(≥200w) / TA / DB / 驱 | 解除后增量(奥/技) | 5000w状态(Y模型 奥/技) |")
+        lines.append("|---:|---|---|---|---|---|---|---|")
     else:
         lines.append("| T | HP% | 终末条/槽 | 予兆 & 解除 | 动作序列 | 普攻 / 奥义 / 技伤(主+自+末) / 白字 | Hit(≥200w) / TA / DB |")
         lines.append("|---:|---:|---|---|---|---|---|")
@@ -2379,13 +2682,31 @@ def render_battle_summary_md(report: dict[str, Any]) -> str:
             f"{_fmt_wan(d.get('active_skill', 0))}+{_fmt_wan(d.get('auto_skill', 0))}+{_fmt_wan(d.get('eot_or_counter_skill', 0))} / "
             f"{_fmt_wan(d.get('plain_or_dot', 0))}"
         )
+        db_cnt = max(int(cm.get("debuffs_landed") or 0), len(cm.get("boss_debuffs_added") or []))
+        disp_cnt = int(cm.get("dispels_landed") or 0)
         hit_cell = (
             f"{cm.get('hits_total', 0)}({cm.get('hits_ge_2m_total', 0)}) / "
             f"{(cm.get('attack_multi') or {}).get('ta', 0)}TA / "
-            f"{len(cm.get('boss_debuffs_added') or [])}DB"
+            f"{db_cnt}DB"
+            + (f" / {disp_cnt}驱" if raid_kind == "tengen" else "")
         )
 
         if raid_kind == "tengen":
+            ts = pre.get("tengen_state") or {}
+            st_parts = [f"{pre.get('boss_hp_pct', 0):.1f}%"]
+            if ts.get("pair"):
+                st_parts.append(str(ts["pair"]))
+            if ts.get("dragons"):
+                st_parts.append("".join(f"{k}{v}" for k, v in ts["dragons"].items()))
+            if ts.get("crucible_lv"):
+                st_parts.append(f"坩{ts['crucible_lv']}")
+            if ts.get("halo_lv"):
+                act_s = f"活{ts.get('halo_activity', 0)}/6" if ts.get("halo_activity") else ""
+                st_parts.append(f"轮{ts['halo_lv']}{act_s}")
+            if ts.get("pearls"):
+                st_parts.append(f"玉{len(ts['pearls'])}")
+            hp_cell = " ".join(st_parts)
+
             after_cell = f"{_fmt_wan(da.get('ougi', 0))} / {_fmt_wan(_skill_dmg_sum(da))}"
             ti = t.get("tengen_50m") or {}
             if ti.get("active_phase"):
@@ -2399,7 +2720,7 @@ def render_battle_summary_md(report: dict[str, Any]) -> str:
             else:
                 t50_cell = "40%后"
             lines.append(
-                f"| {t.get('turn')} | {pre.get('boss_hp_pct', 0):.1f}% | {omen_cell} | {acts} | {dmg_cell} | {hit_cell} | {after_cell} | {t50_cell} |"
+                f"| {t.get('turn')} | {hp_cell} | {omen_cell} | {acts} | {dmg_cell} | {hit_cell} | {after_cell} | {t50_cell} |"
             )
         else:
             tl = pre.get("unique_time_limit_s")
@@ -2454,11 +2775,13 @@ def analyze_record_dir(
 
     meta_hint_path = rdir / "meta.json"
     chapter_name = ""
+    forced_result = ""
     if meta_hint_path.exists():
         try:
             mh = json.loads(meta_hint_path.read_text(encoding="utf-8"))
             if isinstance(mh, dict):
                 chapter_name = str(mh.get("chapter_name") or "")
+                forced_result = str(mh.get("forced_result") or "")
         except Exception:  # noqa: BLE001
             pass
 
@@ -2483,6 +2806,7 @@ def analyze_record_dir(
         cached_deck=cached_deck,
         strategy_notes=notes_txt,
         chapter_name=chapter_name,
+        forced_result=forced_result,
     )
     report_path = rdir / "battle_report.json"
     tmp_r = rdir / "battle_report.json.tmp"

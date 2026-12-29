@@ -26,9 +26,15 @@ from core.chrome_launcher import (
 from core.config import ConfigStore
 from core.image_cache import ImageCache
 from core.logger import LogBus
+from core.mobile_sync_server import (
+    MobileSyncServer,
+    load_fallback_workspace_auth,
+    resolve_default_tls_paths,
+)
 from core.navigator import Navigator
 from core.network_bus import ApiJsonEvent, BattleStartEvent, NetworkBus
 from core.raid_db import RaidCatalog
+from core.recovery import ReloadBackoff, classify_gbf_popup, is_browser_error_url, is_crash_cdp_error
 from core.session import GbfSession
 from modules.artifact import ArtifactEnhanceModule
 from modules.autocollect import AutoCollectModule
@@ -249,6 +255,51 @@ class UnifiedEngine:
             is_autohost_active=lambda: self.autohost.is_holding_battle(self.session.current_hash),
             on_jam_trigger=self.autohost.trigger_from_river_jam,
         )
+        self.battle_recorder = BattleRecorderModule(
+            data_dir / "battle_records",
+            data_dir / "deck_cache.json",
+            self.session,
+            self.network,
+            self.navigator,
+            config,
+            logger,
+            self.captcha,
+            self.battle_tracker,
+            is_event_claimed=self.autojoin.was_event_claimed,
+        )
+        ms_cert = str(config.get("mobile_sync_tls_cert", "") or "")
+        ms_key = str(config.get("mobile_sync_tls_key", "") or "")
+        if not ms_cert or not ms_key:
+            d_cert, d_key = resolve_default_tls_paths(data_dir.parent)
+            ms_cert = ms_cert or d_cert
+            ms_key = ms_key or d_key
+        fb_user, fb_pass = load_fallback_workspace_auth(data_dir.parent)
+
+        def _on_mobile_ingested(_res: dict[str, Any]) -> None:
+            with self.battle_recorder._lock:
+                self.battle_recorder.state_version += 1
+
+        def _mobile_sync_log(level: str, msg: str) -> None:
+            if level == "error":
+                logger.error("MobileSync", msg)
+            elif level == "warn":
+                logger.warn("MobileSync", msg)
+            else:
+                logger.info("MobileSync", msg)
+
+        self.mobile_sync = MobileSyncServer(
+            self.battle_recorder.records_dir,
+            self.battle_recorder.deck_cache,
+            bind=str(config.get("mobile_sync_bind", "0.0.0.0") or "0.0.0.0"),
+            port=int(config.get("mobile_sync_port", 8098) or 8098),
+            tls_cert=ms_cert,
+            tls_key=ms_key,
+            token=str(config.get("mobile_sync_token", "") or ""),
+            basic_user=fb_user,
+            basic_pass=fb_pass,
+            on_ingested=_on_mobile_ingested,
+            log_fn=_mobile_sync_log,
+        )
         self.skill_refresh = SkillRefreshModule(
             self.session,
             self.network,
@@ -261,18 +312,10 @@ class UnifiedEngine:
             is_loop_locked=lambda: self.loop.is_locked_active,
             is_autojoin_active=lambda: self.autojoin.enabled,
             is_autohost_active=lambda: self.autohost.is_active,
-            is_event_claimed=self.autojoin.was_event_claimed,
-        )
-        self.battle_recorder = BattleRecorderModule(
-            data_dir / "battle_records",
-            data_dir / "deck_cache.json",
-            self.session,
-            self.network,
-            self.navigator,
-            config,
-            logger,
-            self.captcha,
-            self.battle_tracker,
+            is_repair_active=lambda: self.autojoin.repair_active,
+            is_battle_recorder_active=lambda: self.battle_recorder.is_recording_current_hash(
+                self.session.current_hash
+            ),
             is_event_claimed=self.autojoin.was_event_claimed,
         )
         def _on_external_raid_finished(raid_id: str, stage: str = "unclaimed") -> None:
@@ -289,8 +332,9 @@ class UnifiedEngine:
         )
         # 堵车精准坑位联动：堵车瞬间唤醒收菜、堵车/无限插播期间加速查菜、无限自发直到空出 ≥1 个真坑位再回河道
         self.autojoin.set_autocollect_wake_hook(self.autocollect.request_immediate_refresh)
+        self.autojoin.set_unclaimed_count_getter(lambda: self.autocollect.unclaimed_count)
         self.autocollect.set_fast_poll_checker(
-            lambda: self.autojoin.is_in_traffic_jam or self.autohost.is_waiting_river_slot
+            lambda: self.autojoin.is_in_traffic_jam or self.autojoin.repair_active or self.autohost.is_waiting_river_slot
         )
         self.autocollect.set_unclaimed_empty_callback(self.autojoin.reconcile_empty_unclaimed)
         self.autohost.set_river_slot_hooks(
@@ -363,6 +407,9 @@ class UnifiedEngine:
         self._last_err_log = 0.0
         self._last_popup_sig: tuple[str, str, str, str] | None = None
         self._last_popup_log_at: float = 0.0
+        self._recovery_backoff = ReloadBackoff()
+        self.recovery_stats = {"crashes": 0, "browser_errors": 0, "version_updates": 0}
+        self._last_maint_log_at: float = 0.0
 
     # ---------------- target routing (多标签页角色隔离) ----------------
 
@@ -406,6 +453,20 @@ class UnifiedEngine:
             self.superkey.stop("画像認証打断")
         if self.artifact.enhancing:
             self.artifact.stop_enhance("画像認証打断")
+
+    def handle_sk_timer_expired(self, reason: str = "定时到") -> bool:
+        """统一处理 SuperKey 定时归零（兼容自动自发「时长继承」与河道修车态收口）。
+
+        返回 True 表示已立即停止，False 表示进入本场收尾等待。
+        """
+        self.superkey.clear_timer()
+        handled_ah, stopped_now = self.autohost.handle_sk_timer_expired(reason)
+        if handled_ah:
+            return stopped_now
+        stopped_now = self.superkey.request_graceful_stop(reason)
+        if stopped_now and self.autojoin.repair_active:
+            self.autojoin.exit_repair_if_active(reason)
+        return stopped_now
 
     def _capture_main_screenshot(self) -> tuple[bytes, str, str] | None:
         """抓取主战斗页当前截图（仅随验证码告警发送，便于用户查看后手动处理）。"""
@@ -652,6 +713,8 @@ class UnifiedEngine:
         self.network.start()
         self.autocollect.start()
         self.artifact.start()
+        if bool(self.config.get("mobile_sync_enabled", True)):
+            self.mobile_sync.start()
         self._thread = threading.Thread(target=self._loop, name="unified-engine", daemon=True)
         self._thread.start()
         self.log.info("Core", "一体化 CDP 引擎已启动，等待连接 Chrome GBF 页面…")
@@ -779,6 +842,7 @@ class UnifiedEngine:
 
     def stop(self) -> None:
         self._running = False
+        self.mobile_sync.stop()
         self.battle_recorder.stop()
         self.autohost.stop("程序退出", restore_superkey=False)
         self.superkey.stop("程序退出")
@@ -1081,8 +1145,74 @@ class UnifiedEngine:
             return 0.12
         return 0.35
 
+    def _auto_recovery_enabled(self) -> bool:
+        return bool(self.config.get("auto_page_recovery", True))
+
+    def _last_healthy_gbf_url(self) -> str:
+        for cand in (self.last_url, self.session.current_url):
+            u = str(cand or "").strip()
+            if u and "granbluefantasy" in u.lower() and not is_browser_error_url(u):
+                return u
+        return ""
+
+    def _recover_main_page(
+        self,
+        reason: str,
+        *,
+        ignore_cache: bool = False,
+        use_session_crash_recovery: bool = True,
+        kind: str = "crashes",
+    ) -> bool:
+        """主战页崩溃 / 浏览器错页 / 版本更新弹窗的统一退避自愈入口。"""
+        if not self._auto_recovery_enabled() or self.captcha.is_active:
+            return False
+        now = time.monotonic()
+        if not self._recovery_backoff.can_attempt(now):
+            return False
+
+        attempt = self._recovery_backoff.record_attempt(now)
+        self.navigator.cancel_pending()
+        self.superkey.reset_cursor()
+        fallback = self._last_healthy_gbf_url()
+
+        ok = False
+        if use_session_crash_recovery:
+            ok = self.session.recover_crashed_page(
+                fallback_url=fallback,
+                ignore_cache=ignore_cache,
+                reason=f"{reason} (第 {attempt} 次)",
+            )
+        else:
+            try:
+                client = self.session.ensure_connected()
+                if kind == "browser_errors" and attempt >= 2 and fallback:
+                    client.call("Page.navigate", {"url": fallback}, timeout=8.0)
+                    self.log.warn("Core", f"检测到主页面异常（{reason}）→ 导航回原页面恢复 (第 {attempt} 次): {fallback}")
+                else:
+                    client.call("Page.reload", {"ignoreCache": bool(ignore_cache)}, timeout=8.0)
+                    self.log.warn(
+                        "Core",
+                        f"检测到主页面异常（{reason}）→ 自动刷新恢复"
+                        f"{' (ignoreCache)' if ignore_cache else ''} (第 {attempt} 次)",
+                    )
+                ok = True
+            except (CdpError, OSError) as exc:
+                self.log.warn("Core", f"主页面自动刷新失败（{reason}）: {exc}")
+                ok = self.session.recover_crashed_page(
+                    fallback_url=fallback,
+                    ignore_cache=ignore_cache,
+                    reason=f"{reason}:兜底复活 (第 {attempt} 次)",
+                )
+
+        if ok:
+            self.recovery_stats[kind] = self.recovery_stats.get(kind, 0) + 1
+        return ok
+
     def _step(self) -> None:
         if self._rebinding:
+            return
+        if self.session.crashed:
+            self._recover_main_page("渲染进程崩溃", use_session_crash_recovery=True, kind="crashes")
             return
         self.session.ensure_connected()
 
@@ -1094,13 +1224,14 @@ class UnifiedEngine:
         page = str(info.get("page", "other"))
         h = str(info.get("hash", "") or "")
         href = str(info.get("href", "") or "")
+        is_browser_err = bool(info.get("browserError", False)) or page == "error" or is_browser_error_url(href)
 
         self.last_page = page
         self.last_hash = h
-        if href:
+        if href and not is_browser_err:
             self.last_url = href
             self.session.update_location(url=href)
-        else:
+        elif not is_browser_err:
             self.session.update_location(hash_str=h)
 
         # 全页面弹窗收集（测试阶段自动落盘记录所有弹窗标题、按钮与正文，方便后续按类型定制策略）
@@ -1118,6 +1249,37 @@ class UnifiedEngine:
         )
         if blocked:
             return
+
+        # 浏览器错页自愈（如 chrome-error:// / 502 / 503 网关错页）
+        if is_browser_err:
+            self._recover_main_page(
+                f"浏览器错页:{href or page}",
+                ignore_cache=False,
+                use_session_crash_recovery=False,
+                kind="browser_errors",
+            )
+            return
+
+        # GBF 版本更新弹窗自愈（忽略缓存 F5 加载最新客户端资源；维护弹窗绝不硬刷）
+        pop_hdr = str(info.get("popupHeader", "") or "")
+        pop_body = str(info.get("popupBody", "") or "")
+        pop_kind = classify_gbf_popup(pop_hdr, pop_body)
+        if pop_kind == "version_update":
+            self._recover_main_page(
+                f"版本更新弹窗:{pop_hdr or pop_body[:24]}",
+                ignore_cache=True,
+                use_session_crash_recovery=False,
+                kind="version_updates",
+            )
+            return
+        if pop_kind == "maintenance":
+            now = time.monotonic()
+            if now - self._last_maint_log_at >= 60.0:
+                self._last_maint_log_at = now
+                self.log.warn("Core", f"检测到游戏维护提示（{pop_hdr or pop_body[:30]}），暂缓自动刷新")
+            return
+
+        self._recovery_backoff.note_healthy()
 
         # AutoJoin 正在独立执行 Extra 自动补豆闭环时，暂停常规点击避免干扰
         if self.autojoin.is_refilling_bp:
@@ -1167,13 +1329,20 @@ class UnifiedEngine:
                 msg = str(exc)[:140] or exc.__class__.__name__
                 if self.session.connected:
                     self._eval_fails += 1
-                    if self._eval_fails >= self.MAX_CONSECUTIVE_EVAL_FAILS:
-                        self.log.warn("Core", f"连续 {self._eval_fails} 次页面探测失败（{msg}），重置连接…")
-                        self.session.close()
-                        self.superkey.reset_cursor()
+                    crash_hit = self.session.crashed or (self._eval_fails >= 3 and is_crash_cdp_error(exc))
+                    if crash_hit or self._eval_fails >= self.MAX_CONSECUTIVE_EVAL_FAILS:
+                        recovered = self._recover_main_page(
+                            f"页面无响应/崩溃:{msg}",
+                            use_session_crash_recovery=True,
+                            kind="crashes",
+                        )
+                        if not recovered:
+                            self.log.warn("Core", f"连续 {self._eval_fails} 次页面探测失败（{msg}），重置连接…")
+                            self.session.close()
+                            self.superkey.reset_cursor()
                         self._eval_fails = 0
                         self._last_err_log = time.monotonic()
-                        time.sleep(0.5)
+                        time.sleep(0.8 if recovered else 0.5)
                     else:
                         if time.monotonic() - self._last_err_log > 8.0:
                             self._last_err_log = time.monotonic()
@@ -1182,6 +1351,14 @@ class UnifiedEngine:
                 else:
                     self.last_page = "disconnected"
                     self.superkey.reset_cursor()
+                    if self.session.crashed or is_crash_cdp_error(exc):
+                        if self._recover_main_page(
+                            f"目标页疑似崩溃:{msg}",
+                            use_session_crash_recovery=True,
+                            kind="crashes",
+                        ):
+                            time.sleep(1.0)
+                            continue
                     if time.monotonic() - self._last_err_log > 15.0:
                         self._last_err_log = time.monotonic()
                         self.log.warn("Core", f"等待连接 Chrome GBF 页面：{msg}")

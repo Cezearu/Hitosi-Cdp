@@ -2,4 +2,4 @@
 
 APP_NAME = "ウインザート"
 APP_SUBTITLE = "Hitosi CDP GBF Assist Tool"
-__version__ = "1.3.1"
+__version__ = "1.3.2"
