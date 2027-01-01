@@ -114,6 +114,10 @@ PARAM_DEFS: list[ParamDef] = [
              desc="自动启动并绑定主战页后，在后台新建并绑定收菜页（#quest/assist/unclaimed）"),
     ParamDef("auto_page_recovery", "连接与调试", "崩溃/错页/版本更新自动刷新恢复", "bool", True,
              desc="检测到页面渲染崩溃、浏览器断网错页或 GBF 版本更新弹窗时自动刷新恢复（验证码与维护页绝不误刷）"),
+    ParamDef("auto_campaign_news_scan", "连接与调试", "空闲自动零点击巡检游戏公告", "bool", True,
+             desc="游戏连续空闲达到设定时长且存在待查减半日程时，自动跳 #news/1/1 与对应详情页抽取减半表并跳回原页"),
+    ParamDef("campaign_news_idle_min", "连接与调试", "公告巡检空闲等待时长", "int", 60, 1, 720, "分",
+             desc="触发自动公告巡检前游戏需连续空闲的最短分钟数（默认 60 分钟 = 1 小时）"),
     ParamDef("chrome_exe_path", "连接与调试", "Chrome 可执行文件路径", "str", "",
              desc="留空自动检测系统 Chrome（如 C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe）"),
     ParamDef("chrome_user_data_dir", "连接与调试", "Chrome 用户数据目录", "str", str(Path.home() / "GBFAgent"),
@@ -316,6 +320,7 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "hub_geometry": "820x600",
     "hub_compact_mode": False,
     "hub_normal_width": 880,
+    "raid_catalog_multi_open": True,
     # 周回助手
     "loop_enabled": False,
     "loop_target_url": "",
@@ -332,6 +337,7 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "skill_refresh_in_autojoin": False,
     "skill_refresh_fc_enabled": False,
     "skill_refresh_zosimos_enabled": False,
+    "skill_refresh_chatra_s1_enabled": True,
     "skill_refresh_list": [],
     # 河道加入（Phase 3）
     "autojoin_enabled": False,
@@ -371,6 +377,14 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "br_auto_reload_after_attack": True,
     "br_auto_reload_after_skill": False,
     "br_capture_ws": True,
+    # 天元 Phase 3 全自动执行器
+    "tengen_anchor_deck_id": "",
+    "tengen_anchor_deck_name": "",
+    "tengen_anchor_signature": {},
+    "tengen_auto_backup_40": False,
+    "tengen_auto_fast_queue": True,
+    "tengen_auto_notify_pause": True,
+    "tengen_practice_loop": False,
 }
 
 
@@ -434,19 +448,24 @@ class ConfigStore:
             if key == "skill_refresh_list":
                 if isinstance(value, list):
                     out = []
-                    seen: set[str] = set()
+                    seen: set[tuple[str, str]] = set()
+                    mc_slot_ids = {"8000", "8001", "8002"}
                     for item in value:
                         if not isinstance(item, dict):
                             continue
                         aid = str(item.get("ability_id") or "").strip()
-                        if not aid or aid in seen:
+                        if not aid:
                             continue
-                        seen.add(aid)
+                        icon_id = str(item.get("icon_id") or "").strip()
                         name = str(item.get("name") or "").strip()
+                        dedup_key = (aid, icon_id or name) if aid in mc_slot_ids else (aid, "")
+                        if dedup_key in seen:
+                            continue
+                        seen.add(dedup_key)
                         note = str(item.get("note") or "").strip() or name or aid
                         out.append({
                             "ability_id": aid,
-                            "icon_id": str(item.get("icon_id") or "").strip(),
+                            "icon_id": icon_id,
                             "name": name,
                             "note": note,
                             "enabled": bool(item.get("enabled", True)),

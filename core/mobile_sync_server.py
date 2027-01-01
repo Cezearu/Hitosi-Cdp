@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs, quote, urlparse
 
 from core.battle_telemetry import (
     STRATEGY_NOTES_TEMPLATE,
@@ -47,6 +48,37 @@ _BJ_TZ = timezone(timedelta(hours=8))
 _SAFE_FS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _SAFE_RAID_ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
 _MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB
+_MAX_REMOTE_BODY_BYTES = 1 * 1024 * 1024  # 1 MB
+
+_PWA_MANIFEST_JSON = json.dumps(
+    {
+        "name": "Hitosi CDP 远程控制台",
+        "short_name": "Hitosi CDP",
+        "description": "Granblue Fantasy PC 端 Hitosi CDP 远程监视与控制台",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "orientation": "portrait",
+        "background_color": "#090a0d",
+        "theme_color": "#090a0d",
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+    },
+    ensure_ascii=False,
+).encode("utf-8")
+
+_PWA_SW_JS = (
+    "const CACHE='hitosi-remote-v1';\n"
+    "self.addEventListener('install',e=>{self.skipWaiting();});\n"
+    "self.addEventListener('activate',e=>{e.waitUntil(self.clients.claim());});\n"
+    "self.addEventListener('fetch',e=>{\n"
+    "  const u=new URL(e.request.url);\n"
+    "  if(u.pathname.startsWith('/api/')||e.request.method!=='GET'){return;}\n"
+    "  e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)));\n"
+    "});\n"
+).encode("utf-8")
 
 
 def _now_iso() -> str:
@@ -249,7 +281,18 @@ def ingest_mobile_upload(
                 )
                 has_deck = bool(cached_deck.get("weapons"))
 
-        # 读取已有 raw_packets.jsonl 指纹以幂等去重
+        # 读取已有 meta.json 与 raw_packets.jsonl，若电脑端已录制且长度 >= 手机端上传，以电脑端为准不覆写/不追加
+        meta_path = rec_dir / "meta.json"
+        existing_meta: dict[str, Any] = {}
+        if meta_path.exists():
+            try:
+                old = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(old, dict):
+                    existing_meta = old
+            except Exception:  # noqa: BLE001
+                existing_meta = {}
+        existing_source = str(existing_meta.get("source") or "").strip().lower()
+
         jsonl_path = rec_dir / "raw_packets.jsonl"
         existing_fps: set[str] = set()
         existing_count = 0
@@ -265,6 +308,38 @@ def ingest_mobile_upload(
                         existing_fps.add(_packet_fingerprint(obj))
                 except ValueError:
                     pass
+
+        if (
+            not created_new
+            and existing_count > 0
+            and existing_count >= len(packets)
+            and existing_source not in (source.lower(), "skyleap", "mobile")
+        ):
+            rep_meta_exist: dict[str, Any] = {}
+            rep_path = rec_dir / "battle_report.json"
+            if rep_path.exists():
+                try:
+                    rep_obj = json.loads(rep_path.read_text(encoding="utf-8"))
+                    if isinstance(rep_obj, dict) and isinstance(rep_obj.get("meta"), dict):
+                        rep_meta_exist = rep_obj["meta"]
+                except Exception:  # noqa: BLE001
+                    rep_meta_exist = {}
+            return {
+                "ok": True,
+                "skipped": True,
+                "skip_reason": "pc_record_longer",
+                "created_new": False,
+                "raid_id": raid_id,
+                "raid_kind": str(rep_meta_exist.get("raid_kind") or existing_meta.get("raid_kind") or raid_kind),
+                "boss_name": str(rep_meta_exist.get("boss_name") or existing_meta.get("boss_name") or boss_name),
+                "folder": rec_dir.name,
+                "packets_added": 0,
+                "total_packets": existing_count,
+                "deck_hits": deck_hits,
+                "total_turns": int(rep_meta_exist.get("total_turns") or 0),
+                "result": str(rep_meta_exist.get("result") or existing_meta.get("forced_result") or "in_progress"),
+                "has_backtest": (rec_dir / "advisor_backtest.md").exists(),
+            }
 
         added = 0
         seq_cursor = existing_count
@@ -284,15 +359,7 @@ def ingest_mobile_upload(
             f.flush()
 
         # 更新 meta.json
-        meta_path = rec_dir / "meta.json"
-        meta: dict[str, Any] = {}
-        if meta_path.exists():
-            try:
-                old = json.loads(meta_path.read_text(encoding="utf-8"))
-                if isinstance(old, dict):
-                    meta = old
-            except Exception:  # noqa: BLE001
-                meta = {}
+        meta: dict[str, Any] = dict(existing_meta)
         meta.update({
             "raid_id": raid_id,
             "quest_id": quest_id or meta.get("quest_id", ""),
@@ -345,7 +412,7 @@ def ingest_mobile_upload(
 
 
 class MobileSyncServer:
-    """后台 HTTPS/HTTP 接收服务器，供手机端 SkyLeap（公网或局域网）上传高难录像。"""
+    """后台 HTTPS/HTTP 服务：手机端 SkyLeap 录像同步 + 移动端 WebUI/PWA 远程控制台网关。"""
 
     def __init__(
         self,
@@ -361,6 +428,9 @@ class MobileSyncServer:
         basic_pass: str = "",
         on_ingested: Callable[[dict[str, Any]], None] | None = None,
         log_fn: Callable[[str, str], None] | None = None,
+        remote_controller: Any = None,
+        web_dir: str | Path | None = None,
+        assets_dir: str | Path | None = None,
     ) -> None:
         self.records_dir = Path(records_dir)
         self.deck_cache = deck_cache
@@ -373,6 +443,11 @@ class MobileSyncServer:
         self.basic_pass = str(basic_pass or "")
         self._on_ingested = on_ingested
         self._log_fn = log_fn or (lambda level, msg: None)
+        self.remote_controller = remote_controller
+
+        pkg_root = Path(__file__).resolve().parents[1]
+        self.web_dir = Path(web_dir) if web_dir is not None else (pkg_root / "web" / "remote")
+        self.assets_dir = Path(assets_dir) if assets_dir is not None else (pkg_root / "assets")
 
         self._ingest_lock = threading.RLock()
         self._fail_lock = threading.Lock()
@@ -437,32 +512,149 @@ class MobileSyncServer:
             def log_message(self, fmt: str, *args: Any) -> None:
                 return
 
-            def _send_json(self, code: int, obj: dict[str, Any]) -> None:
-                body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            def _send_bytes(
+                self,
+                code: int,
+                body: bytes,
+                content_type: str,
+                *,
+                cache_control: str = "no-store",
+                extra_headers: dict[str, str] | None = None,
+                head_only: bool = False,
+            ) -> None:
                 self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Cache-Control", cache_control)
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(body)
+                if not head_only:
+                    self.wfile.write(body)
+
+            def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+                body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(code, body, "application/json; charset=utf-8", cache_control="no-store")
+
+            def _try_serve_static(self, path: str, *, head_only: bool = False) -> bool:
+                """仅提供无敏感数据的移动端 PWA 外壳与图标；所有业务数据必须经鉴权 API 获取。"""
+                if path in ("/", "/remote", "/index.html"):
+                    html_path = srv.web_dir / "index.html"
+                    if not html_path.is_file():
+                        self._send_bytes(
+                            404,
+                            b"<h1>Hitosi Remote UI not found</h1>",
+                            "text/html; charset=utf-8",
+                            head_only=head_only,
+                        )
+                        return True
+                    self._send_bytes(
+                        200,
+                        html_path.read_bytes(),
+                        "text/html; charset=utf-8",
+                        cache_control="no-cache",
+                        head_only=head_only,
+                    )
+                    return True
+                if path in ("/manifest.webmanifest", "/manifest.json"):
+                    self._send_bytes(
+                        200,
+                        _PWA_MANIFEST_JSON,
+                        "application/manifest+json; charset=utf-8",
+                        cache_control="public, max-age=3600",
+                        head_only=head_only,
+                    )
+                    return True
+                if path == "/sw.js":
+                    self._send_bytes(
+                        200,
+                        _PWA_SW_JS,
+                        "application/javascript; charset=utf-8",
+                        cache_control="no-cache",
+                        extra_headers={"Service-Worker-Allowed": "/"},
+                        head_only=head_only,
+                    )
+                    return True
+                if path in ("/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"):
+                    icon_p = srv.assets_dir / "app_icon.png"
+                    if icon_p.is_file():
+                        self._send_bytes(
+                            200,
+                            icon_p.read_bytes(),
+                            "image/png",
+                            cache_control="public, max-age=86400",
+                            head_only=head_only,
+                        )
+                        return True
+                    return False
+                if path == "/favicon.ico":
+                    ico_p = srv.assets_dir / "app.ico"
+                    if ico_p.is_file():
+                        self._send_bytes(
+                            200,
+                            ico_p.read_bytes(),
+                            "image/x-icon",
+                            cache_control="public, max-age=86400",
+                            head_only=head_only,
+                        )
+                        return True
+                    return False
+                return False
+
+            def _read_json_body(self, *, max_bytes: int = _MAX_REMOTE_BODY_BYTES) -> tuple[dict[str, Any] | None, int, str]:
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    return None, 400, "invalid_content_length"
+                if clen < 0 or clen > max_bytes:
+                    return None, 413, "body_size_out_of_range"
+                raw = self.rfile.read(clen) if clen > 0 else b"{}"
+                if str(self.headers.get("Content-Encoding") or "").strip().lower() == "gzip":
+                    try:
+                        raw = gzip.decompress(raw)
+                    except Exception as exc:  # noqa: BLE001
+                        return None, 400, f"bad_gzip: {exc}"
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except Exception as exc:  # noqa: BLE001
+                    return None, 400, f"bad_json: {exc}"
+                if not isinstance(parsed, dict):
+                    return None, 400, "body_must_be_json_object"
+                return parsed, 200, ""
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                if self._try_serve_static(parsed.path, head_only=True):
+                    return
+                self._send_bytes(404, b"", "text/plain; charset=utf-8", head_only=True)
 
             def do_GET(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                path = parsed.path
+                if self._try_serve_static(path, head_only=False):
+                    return
+
                 ip = self.client_address[0]
                 ok, code, err = srv._verify_auth(self.headers, ip)
                 if not ok:
                     self._send_json(code, {"ok": False, "error": err})
                     return
-                path = self.path.split("?", 1)[0]
+
+                qs = parse_qs(parsed.query)
+
                 if path in ("/api/hitosi/ping", "/ping"):
                     self._send_json(200, {
                         "ok": True,
                         "service": "hitosi-mobile-sync",
-                        "version": "1.0.0",
+                        "version": "1.1.0",
+                        "remote_enabled": srv.remote_controller is not None,
                         "scheme": srv.scheme,
                         "time": _now_iso(),
                     })
                     return
+
                 if path == "/api/hitosi/records":
                     items: list[dict[str, Any]] = []
                     if srv.records_dir.exists():
@@ -488,6 +680,87 @@ class MobileSyncServer:
                             })
                     self._send_json(200, {"ok": True, "records": items})
                     return
+
+                rc = srv.remote_controller
+                if path == "/api/hitosi/status":
+                    if rc is None:
+                        self._send_json(501, {"ok": False, "error": "remote_not_enabled"})
+                        return
+                    try:
+                        self._send_json(200, rc.get_status())
+                    except Exception as exc:  # noqa: BLE001
+                        srv._log_fn("error", f"获取远程状态失败: {exc}")
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/hitosi/logs":
+                    if rc is None:
+                        self._send_json(501, {"ok": False, "error": "remote_not_enabled"})
+                        return
+                    try:
+                        lim = int((qs.get("limit") or ["80"])[0])
+                    except ValueError:
+                        lim = 80
+                    mod = str((qs.get("module") or [""])[0])
+                    lvl = str((qs.get("level") or [""])[0])
+                    self._send_json(200, rc.get_logs(limit=lim, module=mod, level=lvl))
+                    return
+
+                if path == "/api/hitosi/quests":
+                    if rc is None:
+                        self._send_json(501, {"ok": False, "error": "remote_not_enabled"})
+                        return
+                    q = str((qs.get("q") or [""])[0])
+                    try:
+                        lim = int((qs.get("limit") or ["30"])[0])
+                    except ValueError:
+                        lim = 30
+                    self._send_json(200, rc.get_quick_quests(query=q, limit=lim))
+                    return
+
+                if path == "/api/hitosi/screen":
+                    if rc is None:
+                        self._send_json(501, {"ok": False, "error": "remote_not_enabled"})
+                        return
+                    tab = str((qs.get("tab") or ["main"])[0])
+                    fmt = str((qs.get("format") or ["jpeg"])[0]).lower()
+                    try:
+                        quality = int((qs.get("quality") or ["65"])[0])
+                    except ValueError:
+                        quality = 65
+                    try:
+                        shot = rc.capture_screen(tab=tab, quality=quality)
+                    except Exception as exc:  # noqa: BLE001
+                        self._send_json(503, {"ok": False, "error": str(exc)})
+                        return
+                    if fmt == "json":
+                        self._send_json(200, {
+                            "ok": True,
+                            "tab": shot["tab"],
+                            "vw": shot["vw"],
+                            "vh": shot["vh"],
+                            "hash": shot["hash"],
+                            "url": shot["url"],
+                            "captured_at": shot["captured_at"],
+                            "image_b64": base64.b64encode(shot["jpeg_bytes"]).decode("ascii"),
+                        })
+                        return
+                    self._send_bytes(
+                        200,
+                        shot["jpeg_bytes"],
+                        "image/jpeg",
+                        cache_control="no-store",
+                        extra_headers={
+                            "X-Tab": str(shot["tab"]),
+                            "X-Viewport-Width": str(shot["vw"]),
+                            "X-Viewport-Height": str(shot["vh"]),
+                            "X-Page-Hash": quote(str(shot["hash"]), safe=":/#?=&_-."),
+                            "X-Page-Url": quote(str(shot["url"]), safe=":/#?=&_-."),
+                            "X-Captured-At": str(shot["captured_at"]),
+                        },
+                    )
+                    return
+
                 self._send_json(404, {"ok": False, "error": "not_found"})
 
             def do_POST(self) -> None:  # noqa: N802
@@ -496,7 +769,43 @@ class MobileSyncServer:
                 if not ok:
                     self._send_json(code, {"ok": False, "error": err})
                     return
-                path = self.path.split("?", 1)[0]
+                path = urlparse(self.path).path
+
+                if path == "/api/hitosi/command":
+                    rc = srv.remote_controller
+                    if rc is None:
+                        self._send_json(501, {"ok": False, "error": "remote_not_enabled"})
+                        return
+                    body, st_code, b_err = self._read_json_body(max_bytes=_MAX_REMOTE_BODY_BYTES)
+                    if body is None:
+                        self._send_json(st_code, {"ok": False, "error": b_err})
+                        return
+                    action = str(body.get("action") or "").strip()
+                    params = body.get("params") if isinstance(body.get("params"), dict) else {}
+                    res = rc.execute_command(action, params)
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/hitosi/input":
+                    rc = srv.remote_controller
+                    if rc is None:
+                        self._send_json(501, {"ok": False, "error": "remote_not_enabled"})
+                        return
+                    body, st_code, b_err = self._read_json_body(max_bytes=_MAX_REMOTE_BODY_BYTES)
+                    if body is None:
+                        self._send_json(st_code, {"ok": False, "error": b_err})
+                        return
+                    try:
+                        res = rc.dispatch_input(body)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    except Exception as exc:  # noqa: BLE001
+                        self._send_json(503, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(200, res)
+                    return
+
                 if path != "/api/hitosi/upload":
                     self._send_json(404, {"ok": False, "error": "not_found"})
                     return
@@ -577,7 +886,8 @@ class MobileSyncServer:
             self._thread.start()
             self._log_fn(
                 "info",
-                f"手机同步接收服务已启动：{self.scheme}://{self.bind}:{self.actual_port}/api/hitosi/upload",
+                f"手机同步与远程控制台已启动：{self.scheme}://{self.bind}:{self.actual_port}/"
+                f"（同步接口 /api/hitosi/upload）",
             )
             return True
         except Exception as exc:  # noqa: BLE001

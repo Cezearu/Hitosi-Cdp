@@ -2,6 +2,21 @@
 
 本项目采用 [Semantic Versioning](https://semver.org/lang/zh-CN/)（`vMAJOR.MINOR.PATCH`）。
 
+## [1.3.3] - 2027-01-02
+
+### Added
+- **天元たる六色の理（暗书起源法师 Solo）Phase 3 全自动执行器与确定性规划器**（`core/tengen_actions.py`、`core/tengen_planner.py`、`modules/tengen_auto.py`、`core/tengen_advisor.py`、`ui/battle_record_panel.py`、`tools/probe_tengen_dom.py`、`tests/test_tengen_planner.py`、`tests/test_tengen_auto.py`）：
+  - 新增 `core/tengen_actions.py`、`core/tengen_planner.py` 与 `modules/tengen_auto.py`，打通共斗练习房建房/连打/未结算自动收菜回房、正式日常自发献祭素材与上限停机、250 哈迪斯友召与暗书编成锚定硬门控、纯 CDP 拟人键鼠原子动作执行与撤退收尾全闭环；
+  - 完善全阶段天元规则与保命精算：T1–T4 黄金轴、6 路线追踪与 5000w 取余模型（`acc % 50M`）、动态 10DB 预算与主角 4/主角 2 兜底、40% 真玉试炼防提前偷跑与空闲垫 FC、40% 后 `1524` 蓝药 35% 估算与 Guard 45% 减伤校准、光轮活性 4/6→5/6→6/6 `barrier` / `0妈1` 优先换绑 / `1111` vs `7643` 封技区分、15% 斩杀段喝药优先与 `时龙3-2 + 0妈1转时龙` 爆发轴；
+  - 加固执行层容错：`_wait_advice_advance` 精准匹配 `pkt_kind` 与 `last_pkt_ability_id`、主角 1 变身 DOM 名称等待、蓝药确认窗正文兜底与防误吃大红、队列重置弹窗（`rail_reset`）自动消警重试，以及全量历史天元录像硬不变量回归测试（自动跳过非天元录像兼容极法扩展）。
+- **特定技能快捷刷新增强**（`modules/skill_refresh.py`、`tests/test_custom_skill_refresh.py`）：新增 FC、暗书 3 技（`カイロクメタ`）与暗牛 1 偷跑（第 3 次起）快捷自动刷新开关。
+- **手机端 WebUI/PWA 远程控制台**（`core/remote_control.py`、`core/mobile_sync_server.py`、`web/remote/index.html`、`core/engine.py`、`tests/test_remote_control.py`、`tests/test_mobile_sync_server.py`）：支持移动端聚合态势监控、远程调度周回/自发/SuperKey 定时与按需 CDP 零注入远程看屏/点屏控制。
+- **GBF 官方公告日程同步与空闲零点击减半巡检**（`core/official_schedule.py`、`core/news_scanner.py`、`tools/official_news_sync.py`、`core/raid_db.py`、`ui/raid_catalog_panel.py`、`tests/test_official_schedule_and_scanner.py`、`tests/test_raid_catalog_and_campaign.py`、`tests/test_event_expiry.py`）：支持 Kuroco 官网公告抓取、副本库活动期次自动匹配/过期治理，以及游戏空闲超时后的零点击官方减半公告自动巡检。
+
+### Fixed
+- **修复多起天元高难实包同步边界问题**（`core/tengen_advisor.py`、`core/battle_telemetry.py`、`modules/battle_recorder.py`）：修复 `cmd=resurrection` `to=None` 导致 `渇望` 复活误报阵亡、单人 `guard_setting` 局部回包与 F5 `is_guard_status` 回填、`cmd=damage` 回合中白字扣血实时同步、`rei_linked` 与 `6107` 冲突乒乓及 15% 顺序 1 持有 `1540` 误判硬吃问题。
+- **修复日志保留期单元测试跨年时间腐化**（`tests/test_phase1.py`）：改用相对当日日期生成测试日志文件，避免跨年或超过 7 天后测试失效。
+
 ## [1.3.2] - 2026-12-29
 
 ### Added

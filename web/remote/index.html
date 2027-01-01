@@ -1,0 +1,1704 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#090a0d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Hitosi CDP</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<style>
+  :root {
+    --bg: #090a0d;
+    --surface: #0e1016;
+    --card: #12151c;
+    --card-alt: #171b24;
+    --line: #202633;
+    --line-strong: #2f384a;
+    --fg: #f1f5f9;
+    --fg-sub: #cbd5e1;
+    --muted: #8492a6;
+    --accent: #4ec7a5;
+    --accent-soft: #102822;
+    --accent-border: #286958;
+    --accent-fg: #041a13;
+    --cyan: #38bdf8;
+    --cyan-soft: #0c2536;
+    --cyan-border: #1e5b82;
+    --amber: #f5b942;
+    --amber-soft: #2e220b;
+    --amber-border: #785513;
+    --danger: #f05a65;
+    --danger-soft: #311216;
+    --danger-border: #7c252e;
+    --radius: 14px;
+    --nav-h: 62px;
+    --safe-b: env(safe-area-inset-bottom, 0px);
+    --safe-t: env(safe-area-inset-top, 0px);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--fg);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+    min-height: 100dvh;
+    overscroll-behavior-y: contain;
+  }
+  .hidden { display: none !important; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+  /* ---------- Login ---------- */
+  #loginView {
+    min-height: 100dvh;
+    display: flex; align-items: center; justify-content: center;
+    padding: 24px 20px;
+  }
+  .login-card {
+    width: min(380px, 100%);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    padding: 26px 22px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  }
+  .login-brand { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
+  .login-brand img { width: 40px; height: 40px; border-radius: 10px; }
+  .login-brand h1 { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: 0.2px; }
+  .login-err { color: var(--danger); font-size: 13px; min-height: 20px; margin-top: 10px; }
+
+  /* ---------- Inputs & Buttons ---------- */
+  input[type=text], input[type=password], input[type=number] {
+    width: 100%;
+    background: #0a0c10;
+    border: 1px solid var(--line-strong);
+    color: var(--fg);
+    border-radius: 10px;
+    padding: 11px 12px;
+    font-size: 14px;
+    outline: none;
+    transition: border-color .15s;
+  }
+  input:focus { border-color: var(--accent); }
+  input[type=number] { text-align: center; }
+
+  button {
+    appearance: none;
+    border: 1px solid var(--line-strong);
+    background: var(--card-alt);
+    color: var(--fg);
+    border-radius: 10px;
+    padding: 10px 13px;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    min-height: 42px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: transform .08s, background .15s, border-color .15s, opacity .15s;
+    user-select: none;
+  }
+  button:active:not(:disabled) { transform: scale(0.97); }
+  button:disabled { opacity: 0.42; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+  button.cyan { background: var(--cyan-soft); border-color: var(--cyan-border); color: #7dd3fc; }
+  button.cyan.on { background: var(--cyan); border-color: var(--cyan); color: #041824; }
+  button.accent-soft { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+  button.accent-soft.on { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+  button.amber { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber); }
+  button.danger { background: var(--danger-soft); border-color: var(--danger-border); color: #ff8e96; }
+  button.danger.solid { background: var(--danger); border-color: var(--danger); color: #fff; }
+  button.sm { min-height: 34px; padding: 6px 10px; font-size: 12.5px; border-radius: 8px; }
+  button.xs { min-height: 30px; padding: 4px 9px; font-size: 12px; border-radius: 8px; }
+  button.icon-btn { width: 36px; min-height: 36px; padding: 0; border-radius: 9px; }
+
+  /* ---------- App Shell ---------- */
+  #appView {
+    display: flex; flex-direction: column;
+    min-height: 100dvh;
+    padding-bottom: calc(var(--nav-h) + var(--safe-b) + 12px);
+  }
+  .topbar {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(9, 10, 13, 0.92);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line);
+    padding: calc(10px + var(--safe-t)) 14px 10px;
+    display: flex; align-items: center; gap: 10px;
+  }
+  .topbar img { width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0; }
+  .topbar-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+  .topbar-row { display: flex; align-items: center; gap: 7px; }
+  .topbar-title { font-weight: 700; font-size: 14.5px; }
+  .conn-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .conn-dot.ok { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .conn-dot.err { background: var(--danger); box-shadow: 0 0 8px var(--danger); }
+  .hash-line {
+    font-size: 11.5px; color: var(--muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  .captcha-bar {
+    background: var(--danger-soft);
+    border-bottom: 1px solid var(--danger-border);
+    padding: 10px 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .captcha-bar strong { color: #ff98a0; font-size: 13.5px; }
+
+  .container { width: min(640px, 100%); margin: 0 auto; padding: 12px 12px 0; }
+  .panel { display: none; flex-direction: column; gap: 12px; }
+  .panel.active { display: flex; }
+
+  /* ---------- Cards ---------- */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 14px;
+    display: flex; flex-direction: column; gap: 11px;
+  }
+  .card-hd {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .card-title { font-size: 13px; font-weight: 700; color: var(--fg-sub); letter-spacing: 0.3px; }
+
+  /* ---------- Hero Card ---------- */
+  .hero {
+    border-radius: 16px;
+    padding: 16px;
+    border: 1px solid var(--line-strong);
+    background: linear-gradient(155deg, #141923 0%, #101319 100%);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .hero.tone-accent { border-color: var(--accent-border); background: linear-gradient(155deg, #0e241f 0%, #11141b 75%); }
+  .hero.tone-cyan { border-color: var(--cyan-border); background: linear-gradient(155deg, #0b2232 0%, #11141b 75%); }
+  .hero.tone-amber { border-color: var(--amber-border); background: linear-gradient(155deg, #2b1f09 0%, #11141b 75%); }
+  .hero.tone-danger { border-color: var(--danger-border); background: linear-gradient(155deg, #2e1116 0%, #11141b 75%); }
+
+  .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 700;
+    border: 1px solid var(--line-strong);
+    background: var(--card-alt); color: var(--fg-sub);
+  }
+  .pill.accent { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+  .pill.cyan { background: var(--cyan-soft); border-color: var(--cyan-border); color: #7dd3fc; }
+  .pill.amber { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber); }
+  .pill.danger { background: var(--danger-soft); border-color: var(--danger-border); color: #ff8e96; }
+
+  .hero-timer {
+    font-size: 18px; font-weight: 800; letter-spacing: 0.5px;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .hero-timer.paused { color: var(--amber); font-size: 13.5px; }
+  .hero-timer.preset { color: var(--muted); font-size: 13px; font-weight: 700; }
+  .hero-title { font-size: 18px; font-weight: 800; line-height: 1.3; word-break: break-word; }
+  .hero-detail { font-size: 13px; color: var(--fg-sub); line-height: 1.4; }
+
+  /* ---------- Layouts ---------- */
+  .row { display: flex; align-items: center; gap: 8px; }
+  .row-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
+  .grow { flex: 1; min-width: 0; }
+
+  /* ---------- Toggle Switch ---------- */
+  .sw {
+    position: relative; width: 44px; height: 26px; flex-shrink: 0;
+    border-radius: 999px; border: 1px solid var(--line-strong);
+    background: #1b202b; cursor: pointer; transition: background .15s, border-color .15s;
+    padding: 0; min-height: 26px;
+  }
+  .sw::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 20px; height: 20px; border-radius: 50%;
+    background: #9aa7bd; transition: transform .15s, background .15s;
+  }
+  .sw.on { background: var(--accent-soft); border-color: var(--accent); }
+  .sw.on::after { transform: translateX(18px); background: var(--accent); }
+
+  /* ---------- Module Rows ---------- */
+  .mod-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 0;
+    border-top: 1px solid var(--line);
+  }
+  .mod-row:first-of-type { border-top: none; padding-top: 2px; }
+  .mod-row:last-of-type { padding-bottom: 2px; }
+  .mod-info { min-width: 0; flex: 1; }
+  .mod-name { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+  .mod-sub {
+    font-size: 12px; color: var(--muted); margin-top: 2px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .mod-acts { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+
+  /* ---------- Tengen Live Card ---------- */
+  .tg-hp-track {
+    width: 100%; height: 8px; border-radius: 999px;
+    background: var(--surface); border: 1px solid var(--line);
+    overflow: hidden;
+  }
+  .tg-hp-fill {
+    height: 100%; border-radius: 999px;
+    background: linear-gradient(90deg, #ef4444 0%, #f59e0b 55%, var(--accent) 100%);
+    transition: width .25s ease;
+  }
+  .tg-code-btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    min-height: 30px; padding: 3px 10px; border-radius: 8px;
+    font-size: 13px; font-weight: 800; letter-spacing: 0.8px;
+    background: var(--cyan-soft); border: 1px solid var(--cyan-border); color: #7dd3fc;
+  }
+  .tg-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+  .tg-tag {
+    padding: 2px 7px; border-radius: 6px; font-size: 11.5px; font-weight: 700;
+    background: var(--surface); border: 1px solid var(--line-strong); color: var(--fg-sub);
+  }
+  .tg-tag.hi { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber); }
+  .tg-tag.warn { background: var(--danger-soft); border-color: var(--danger-border); color: #ff8e96; }
+  .tg-tag.ok { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+  .tg-party { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .tg-mem {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .tg-mem.dead { opacity: 0.45; border-color: var(--danger-border); }
+  .tg-mem-hd { display: flex; justify-content: space-between; gap: 6px; font-size: 11.5px; }
+  .tg-mem-nm { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tg-mem-bar { height: 4px; border-radius: 999px; background: #1d222e; overflow: hidden; }
+  .tg-mem-fill { height: 100%; border-radius: 999px; background: var(--accent); transition: width .2s; }
+  .tg-mem-fill.low { background: var(--amber); }
+  .tg-mem-fill.crit { background: var(--danger); }
+
+  /* ---------- Stats Strip ---------- */
+  .stats-strip {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+  }
+  .stat-box {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 10px; padding: 9px 6px; text-align: center;
+  }
+  .stat-val { font-size: 16px; font-weight: 800; color: var(--fg); }
+  .stat-val.gold { color: #f6c453; }
+  .stat-val.blue { color: #7dd3fc; }
+  .stat-lbl { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  /* ---------- Chips ---------- */
+  .chip {
+    min-height: 32px; padding: 5px 10px; font-size: 12.5px;
+    border-radius: 999px; background: var(--surface);
+    border: 1px solid var(--line-strong); color: var(--fg-sub);
+  }
+  .chip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .chip.cyan-on { background: var(--cyan-soft); border-color: var(--cyan); color: #7dd3fc; }
+
+  /* ---------- Quick Quests ---------- */
+  .quest-list {
+    display: flex; flex-direction: column; gap: 6px;
+    max-height: 290px; overflow-y: auto;
+  }
+  .quest-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 10px; padding: 9px 10px;
+  }
+  .quest-meta { min-width: 0; flex: 1; cursor: pointer; }
+  .quest-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .quest-sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* ---------- Screen Stage ---------- */
+  .screen-stage {
+    position: relative;
+    background: #050608;
+    border: 1px solid var(--line-strong);
+    border-radius: 12px;
+    overflow: hidden;
+    min-height: 260px;
+    display: flex; align-items: center; justify-content: center;
+    touch-action: manipulation;
+  }
+  .screen-stage img {
+    display: block; width: 100%; height: auto;
+    user-select: none; -webkit-user-drag: none;
+    cursor: crosshair;
+  }
+  .screen-empty { color: var(--muted); font-size: 13px; padding: 48px 16px; text-align: center; }
+  .tap-ripple {
+    position: absolute; pointer-events: none;
+    width: 28px; height: 28px; margin-left: -14px; margin-top: -14px;
+    border-radius: 50%;
+    border: 2px solid var(--accent);
+    background: rgba(78, 199, 165, 0.25);
+    animation: ripple .48s ease-out forwards;
+  }
+  @keyframes ripple {
+    0% { transform: scale(0.45); opacity: 1; }
+    100% { transform: scale(1.7); opacity: 0; }
+  }
+
+  /* ---------- Logs ---------- */
+  .log-box {
+    background: #06070a;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 8px;
+    max-height: 54dvh;
+    overflow-y: auto;
+    font-size: 11.5px;
+    line-height: 1.5;
+  }
+  .log-line {
+    padding: 4px 2px;
+    border-bottom: 1px solid rgba(32, 38, 51, 0.55);
+    word-break: break-all;
+  }
+  .log-line:last-child { border-bottom: none; }
+  .log-ts { color: #647087; margin-right: 5px; }
+  .log-mod { color: var(--accent); font-weight: 700; margin-right: 5px; }
+  .log-line.WARN .log-msg { color: var(--amber); }
+  .log-line.ERROR .log-msg { color: var(--danger); }
+  .log-line.DEBUG .log-msg { color: var(--muted); }
+
+  /* ---------- Bottom Nav ---------- */
+  .bnav {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+    height: calc(var(--nav-h) + var(--safe-b));
+    padding-bottom: var(--safe-b);
+    background: rgba(10, 12, 16, 0.96);
+    backdrop-filter: blur(14px);
+    border-top: 1px solid var(--line);
+    display: grid; grid-template-columns: repeat(4, 1fr);
+  }
+  .bnav button {
+    border: none; background: transparent; border-radius: 0;
+    min-height: var(--nav-h); padding: 6px 4px;
+    flex-direction: column; gap: 3px;
+    font-size: 11.5px; font-weight: 600; color: var(--muted);
+  }
+  .bnav button.active { color: var(--accent); }
+  .bnav svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* ---------- Toast ---------- */
+  #toast {
+    position: fixed; left: 50%; bottom: calc(var(--nav-h) + var(--safe-b) + 14px);
+    transform: translateX(-50%);
+    z-index: 50;
+    max-width: min(92vw, 420px);
+    pointer-events: none;
+    display: flex; flex-direction: column; gap: 6px; align-items: center;
+  }
+  .toast-item {
+    background: #1a202c; color: var(--fg);
+    border: 1px solid var(--accent-border);
+    border-radius: 999px;
+    padding: 8px 14px;
+    font-size: 12.5px; font-weight: 600;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+  }
+  .toast-item.err { border-color: var(--danger); color: #ffb3b8; }
+</style>
+</head>
+<body>
+
+<!-- ==================== Login ==================== -->
+<div id="loginView">
+  <form class="login-card" id="loginForm">
+    <div class="login-brand">
+      <img src="/icon-192.png" alt="Hitosi">
+      <div><h1>Hitosi CDP</h1></div>
+    </div>
+    <input id="authInput" type="password" autocomplete="current-password" placeholder="Token 或 账号:密码">
+    <div style="height:12px"></div>
+    <button type="submit" class="primary" style="width:100%" id="loginBtn">连接</button>
+    <div class="login-err" id="loginErr"></div>
+  </form>
+</div>
+
+<!-- ==================== Main App ==================== -->
+<div id="appView" class="hidden">
+  <header class="topbar">
+    <img src="/icon-192.png" alt="">
+    <div class="topbar-meta">
+      <div class="topbar-row">
+        <span class="conn-dot" id="connDot"></span>
+        <span class="topbar-title" id="connText">Hitosi CDP</span>
+      </div>
+      <div class="hash-line mono" id="topHash">-</div>
+    </div>
+    <button class="icon-btn" id="btnRefreshNow" title="刷新">↻</button>
+    <button class="icon-btn" id="btnLogout" title="退出">⎋</button>
+  </header>
+
+  <div class="captcha-bar hidden" id="captchaBar">
+    <strong id="captchaMsg">⚠️ 画像認証 暂停中</strong>
+    <button class="danger solid sm" id="btnGotoCaptcha">点屏处理</button>
+  </div>
+
+  <main class="container">
+    <!-- ========== Tab 1: Home / 总控 ========== -->
+    <section class="panel active" id="tab-home">
+      <div class="hero" id="heroCard">
+        <div class="hero-top">
+          <span class="pill" id="heroBadge">加载中</span>
+          <span class="hero-timer mono" id="heroTimer"></span>
+        </div>
+        <div class="hero-title" id="heroTitle">正在同步状态…</div>
+        <div class="hero-detail" id="heroDetail"></div>
+      </div>
+
+      <!-- SuperKey & Timer -->
+      <div class="card">
+        <div class="card-hd">
+          <span class="card-title">超级按键 · 定时</span>
+          <span class="pill mono" id="skPill">OFF</span>
+        </div>
+        <div class="grid-4">
+          <button class="accent-soft sm" id="btnSkAttack">仅Auto</button>
+          <button class="cyan sm" id="btnSkFull">FullAuto</button>
+          <button class="amber sm" id="btnSkGraceful">收尾停</button>
+          <button class="danger sm" id="btnSkStop">立即停</button>
+        </div>
+        <div class="row-wrap">
+          <button class="chip" data-timer-set="10">10m</button>
+          <button class="chip" data-timer-set="20">20m</button>
+          <button class="chip" data-timer-set="30">30m</button>
+          <button class="chip" data-timer-set="60">60m</button>
+          <button class="chip" data-timer-add="15">+15m</button>
+          <button class="chip" data-timer-add="30">+30m</button>
+          <button class="chip" id="btnTimerClear">清定时</button>
+        </div>
+        <div class="row">
+          <input id="customTimerInput" type="number" min="1" max="360" placeholder="自定义分钟 (1-360)" class="grow" style="padding:8px 10px;text-align:left">
+          <button class="sm" id="btnTimerApply" style="min-width:72px">确认</button>
+        </div>
+      </div>
+
+      <!-- 天元自发 -->
+      <div class="card" id="tengenCard">
+        <div class="card-hd">
+          <div class="row" style="gap:7px">
+            <span class="card-title">天元自发</span>
+            <span class="pill mono" id="tgPill">待机</span>
+          </div>
+          <div class="row" style="gap:6px">
+            <button class="tg-code-btn mono hidden" id="btnTgCopyCode" title="点击复制救援码"></button>
+            <button class="amber xs hidden" id="btnTgResume">继续</button>
+            <button class="cyan xs" id="btnTgToggle">启动自发</button>
+          </div>
+        </div>
+        <div id="tgLiveWrap" class="hidden" style="display:flex;flex-direction:column;gap:8px">
+          <div class="row" style="justify-content:space-between">
+            <span style="font-size:13px;font-weight:700" id="tgPhaseText">-</span>
+            <span class="mono" style="font-size:13px;font-weight:800;color:var(--fg)" id="tgHpText">-</span>
+          </div>
+          <div class="tg-hp-track"><div class="tg-hp-fill" id="tgHpFill" style="width:100%"></div></div>
+          <div class="tg-tags mono" id="tgTags"></div>
+          <div class="tg-party" id="tgParty"></div>
+        </div>
+      </div>
+
+      <!-- Module Quick Matrix -->
+      <div class="card">
+        <div class="card-hd"><span class="card-title">运行模块</span></div>
+
+        <div class="mod-row">
+          <div class="mod-info">
+            <div class="mod-name">周回助手</div>
+            <div class="mod-sub" id="mLoopSub">未锁定</div>
+          </div>
+          <div class="mod-acts">
+            <button class="accent-soft xs" id="btnQuickLoopStart">跳页开工</button>
+            <button class="sw" id="swLoop" aria-label="周回助手"></button>
+          </div>
+        </div>
+
+        <div class="mod-row">
+          <div class="mod-info">
+            <div class="mod-name">河道自动加入</div>
+            <div class="mod-sub" id="mAjSub">已关闭</div>
+          </div>
+          <div class="mod-acts">
+            <button class="cyan xs" id="btnQuickAjStart">切去河道</button>
+            <button class="sw" id="swAj" aria-label="河道自动加入"></button>
+          </div>
+        </div>
+
+        <div class="mod-row">
+          <div class="mod-info">
+            <div class="mod-name">自动自发</div>
+            <div class="mod-sub" id="mAhSub">待机</div>
+          </div>
+          <div class="mod-acts">
+            <button class="chip xs" id="btnAhJamChip">堵车插播</button>
+            <button class="xs" id="btnAhRun">启动</button>
+          </div>
+        </div>
+
+        <div class="mod-row">
+          <div class="mod-info">
+            <div class="mod-name">后台收菜</div>
+            <div class="mod-sub" id="mAcSub">未连接</div>
+          </div>
+          <div class="mod-acts">
+            <button class="xs" id="btnAcWake">查菜</button>
+            <button class="sw" id="swAc" aria-label="后台收菜"></button>
+          </div>
+        </div>
+
+        <div class="mod-row">
+          <div class="mod-info">
+            <div class="mod-name">圣遗物强化</div>
+            <div class="mod-sub" id="mArtSub">未绑定</div>
+          </div>
+          <div class="mod-acts">
+            <button class="xs" id="btnArtBind">绑定</button>
+            <button class="xs" id="btnArtToggle">开始</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 大巴出金实况 -->
+      <div class="card">
+        <div class="card-hd">
+          <span class="card-title">大巴出金</span>
+          <span class="mono" style="font-size:11.5px;color:var(--muted)" id="pbhlLastDate"></span>
+        </div>
+        <div class="stats-strip">
+          <div class="stat-box"><div class="stat-val mono blue" id="pbhlCurBlue">0</div><div class="stat-lbl">当前蓝箱</div></div>
+          <div class="stat-box"><div class="stat-val mono" id="pbhlLastBlue">-</div><div class="stat-lbl">上次蓝箱</div></div>
+          <div class="stat-box"><div class="stat-val mono gold" id="pbhlMonthGold">0金</div><div class="stat-lbl" id="pbhlMonthLbl">本月出金</div></div>
+        </div>
+      </div>
+
+      <!-- Today Metrics -->
+      <div class="stats-strip">
+        <div class="stat-box"><div class="stat-val mono" id="stAp">0</div><div class="stat-lbl">今日 AP</div></div>
+        <div class="stat-box"><div class="stat-val mono" id="stBp">0</div><div class="stat-lbl">今日 BP</div></div>
+        <div class="stat-box"><div class="stat-val mono" id="stKills">0</div><div class="stat-lbl">今日击杀</div></div>
+      </div>
+    </section>
+
+    <!-- ========== Tab 2: Tasks / 周回与河道 ========== -->
+    <section class="panel" id="tab-tasks">
+      <div class="card">
+        <div class="card-hd">
+          <span class="card-title">周回目标</span>
+          <span class="pill" id="loopStatusPill">OFF</span>
+        </div>
+        <div style="font-size:15px;font-weight:700" id="loopQuestName">未锁定副本</div>
+        <div class="mono" style="font-size:11.5px;color:var(--muted);word-break:break-all" id="loopUrlShow">-</div>
+        <div class="grid-3">
+          <button class="sm" id="btnLoopJump">跳转目标</button>
+          <button class="primary sm" id="btnLoopStart">周回开工</button>
+          <button class="danger sm" id="btnLoopClear">清除</button>
+        </div>
+
+        <div style="height:2px;background:var(--line)"></div>
+
+        <div class="row">
+          <input id="loopUrlInput" type="text" placeholder="粘贴选召页 URL 或 #quest/supporter/...">
+          <button class="sm" id="btnPasteUrl">粘贴</button>
+        </div>
+        <div class="row">
+          <button class="chip grow" id="btnLaunchMode" data-mode="full">模式：FullAuto</button>
+          <input id="launchTimerInput" type="number" min="1" max="360" placeholder="定时(分)" style="width:94px;padding:8px">
+        </div>
+        <div class="grid-2">
+          <button class="sm" id="btnUpdateLoopOnly">仅更新锁定</button>
+          <button class="primary sm" id="btnUpdateLoopAndGo">更新并周回开工</button>
+        </div>
+      </div>
+
+      <!-- Quick Quest Picker -->
+      <div class="card">
+        <div class="card-hd">
+          <span class="card-title">副本快选</span>
+          <button class="xs" id="btnReloadQuests">刷新</button>
+        </div>
+        <input id="questSearch" type="text" placeholder="筛选副本名 / 备注 / ID">
+        <div class="quest-list" id="questList"></div>
+      </div>
+
+      <!-- River / AutoJoin -->
+      <div class="card">
+        <div class="card-hd">
+          <span class="card-title">河道设置</span>
+          <button class="xs cyan" id="btnAjJumpAssist">跳河道页</button>
+        </div>
+        <div class="row-wrap" id="ajOptionChips">
+          <button class="chip" data-aj-opt="autojoin_auto_return">自动回河道</button>
+          <button class="chip" data-aj-opt="autojoin_fast_refresh">速刷</button>
+          <button class="chip" data-aj-opt="autojoin_repair_mode">修车模式</button>
+          <button class="chip" data-aj-opt="autohost_jam_trigger_enabled">堵车插播自发</button>
+          <button class="chip" data-aj-opt="aj_lockout_buffer_enabled">直前缓冲</button>
+          <button class="chip" data-aj-opt="sk_auto_cheer">自动胜利信</button>
+        </div>
+        <div class="row-wrap" id="ajRaidChips"></div>
+      </div>
+    </section>
+
+    <!-- ========== Tab 3: Screen / 看屏点屏 ========== -->
+    <section class="panel" id="tab-screen">
+      <div class="card">
+        <div class="row-wrap" style="justify-content:space-between">
+          <div class="row" id="screenTabs">
+            <button class="chip on" data-stab="main">主战页</button>
+            <button class="chip" data-stab="collect">收菜页</button>
+            <button class="chip" data-stab="artifact">圣遗物</button>
+          </div>
+          <div class="row">
+            <button class="xs" id="btnShotNow">刷新</button>
+            <button class="chip xs" id="btnShotAuto">自动</button>
+          </div>
+        </div>
+
+        <div class="screen-stage" id="screenStage">
+          <div class="screen-empty" id="screenEmpty">点击「刷新」拉取当前画面</div>
+          <img id="screenImg" class="hidden" alt="Chrome Screen">
+        </div>
+
+        <div class="row" style="justify-content:space-between;font-size:11.5px;color:var(--muted)">
+          <span class="mono" id="screenMeta">-</span>
+          <div class="row">
+            <button class="xs" id="btnTabReload">F5</button>
+            <button class="xs" id="btnRebindMain">重绑主战</button>
+          </div>
+        </div>
+
+        <div class="row-wrap">
+          <button class="xs" id="btnScrollUp">↑ 上滚</button>
+          <button class="xs" id="btnScrollDown">↓ 下滚</button>
+          <button class="xs" id="btnKeyBksp">退格</button>
+          <button class="xs" id="btnJumpLocked">跳转目标</button>
+          <button class="xs" id="btnJumpAssist">河道</button>
+          <button class="xs" id="btnJumpMypage">主页</button>
+        </div>
+
+        <div class="row">
+          <input id="remoteTextInput" type="text" placeholder="输入验证码或文本">
+          <button class="sm" id="btnSendText">发送</button>
+          <button class="primary sm" id="btnSendTextEnter">回车</button>
+        </div>
+
+        <div class="row">
+          <input id="remoteNavInput" type="text" placeholder="跳转路由（如 #mypage）">
+          <button class="sm" id="btnRemoteNav">跳转</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== Tab 4: Logs / 日志 ========== -->
+    <section class="panel" id="tab-logs">
+      <div class="card">
+        <div class="card-hd">
+          <span class="card-title">运行日志</span>
+          <button class="xs" id="btnLogsReload">刷新</button>
+        </div>
+        <div class="row-wrap" id="logModChips">
+          <button class="chip on" data-lmod="">全部</button>
+          <button class="chip" data-lmod="SuperKey">SuperKey</button>
+          <button class="chip" data-lmod="Loop">Loop</button>
+          <button class="chip" data-lmod="AutoJoin">AutoJoin</button>
+          <button class="chip" data-lmod="AutoHost">AutoHost</button>
+          <button class="chip" data-lmod="Captcha">Captcha</button>
+          <button class="chip" data-lmod="Remote">Remote</button>
+          <button class="chip" data-lmod="Farm">Farm</button>
+        </div>
+        <div class="log-box mono" id="logBox"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span class="card-title">今日副本排行</span>
+          <span class="mono" style="font-size:11.5px;color:var(--muted)" id="farmDateLbl"></span>
+        </div>
+        <div id="topQuestsBox" style="display:flex;flex-direction:column;gap:6px"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bnav" id="bottomNav">
+    <button class="active" data-tab="home">
+      <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+      <span>总控</span>
+    </button>
+    <button data-tab="tasks">
+      <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h13"/><circle cx="19" cy="12" r="2"/></svg>
+      <span>周回/河道</span>
+    </button>
+    <button data-tab="screen">
+      <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+      <span>看屏</span>
+    </button>
+    <button data-tab="logs">
+      <svg viewBox="0 0 24 24"><path d="M5 6h14M5 11h14M5 16h9"/></svg>
+      <span>日志</span>
+    </button>
+  </nav>
+</div>
+
+<div id="toast"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  const AUTH_KEY = 'hitosi_remote_auth_v1';
+  const $ = id => document.getElementById(id);
+
+  let authCred = localStorage.getItem(AUTH_KEY) || '';
+  let activeTab = 'home';
+  let screenTab = 'main';
+  let screenAuto = false;
+  let screenTimer = null;
+  let screenLoading = false;
+  let screenBlobUrl = null;
+  let logModule = '';
+  let statusPollTimer = null;
+  let localTickTimer = null;
+  let lastStatus = null;
+  let lastStatusAtMs = 0;
+  let questsCache = [];
+  let launchMode = 'full';
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+
+  // ---------------- helpers ----------------
+
+  function authHeaders(cred = authCred) {
+    const h = {};
+    const t = String(cred || '').trim();
+    if (!t) return h;
+    if (t.includes(':')) {
+      const bytes = new TextEncoder().encode(t);
+      let bin = '';
+      bytes.forEach(b => { bin += String.fromCharCode(b); });
+      h['Authorization'] = 'Basic ' + btoa(bin);
+    } else {
+      h['Authorization'] = 'Bearer ' + t;
+      h['X-Hitosi-Token'] = t;
+    }
+    return h;
+  }
+
+  function showToast(msg, isErr = false) {
+    const box = $('toast');
+    const el = document.createElement('div');
+    el.className = 'toast-item' + (isErr ? ' err' : '');
+    el.textContent = String(msg || '');
+    box.appendChild(el);
+    setTimeout(() => { el.remove(); }, isErr ? 3200 : 2200);
+  }
+
+  function fmtHms(sec) {
+    if (sec == null || !isFinite(sec)) return '';
+    const s = Math.max(0, Math.round(sec));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const mm = String(m).padStart(2, '0');
+    const rr = String(r).padStart(2, '0');
+    return h > 0 ? `${h}:${mm}:${rr}` : `${mm}:${rr}`;
+  }
+
+  async function apiJson(path, opts = {}) {
+    const headers = Object.assign({}, authHeaders(), opts.headers || {});
+    if (opts.body !== undefined && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json; charset=utf-8';
+    }
+    const resp = await fetch(path, {
+      method: opts.method || 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      cache: 'no-store',
+    });
+    if (resp.status === 401 || resp.status === 403) {
+      handleUnauthorized();
+      throw new Error('鉴权已失效，请重新登录');
+    }
+    const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+    if (!resp.ok || data.ok === false) {
+      throw new Error(data.message || data.error || `HTTP ${resp.status}`);
+    }
+    return data;
+  }
+
+  async function sendCmd(action, params = {}, silent = false) {
+    try {
+      const res = await apiJson('/api/hitosi/command', {
+        method: 'POST',
+        body: { action, params },
+      });
+      if (res.status) applyStatus(res.status);
+      if (!silent && res.message) showToast(res.message);
+      return res;
+    } catch (err) {
+      showToast(err.message || '操作失败', true);
+      return null;
+    }
+  }
+
+  // ---------------- auth ----------------
+
+  function showLogin(errMsg = '') {
+    stopTimers();
+    $('appView').classList.add('hidden');
+    $('loginView').classList.remove('hidden');
+    $('loginErr').textContent = errMsg;
+  }
+
+  function showApp() {
+    $('loginView').classList.add('hidden');
+    $('appView').classList.remove('hidden');
+    startTimers();
+    refreshStatus();
+    loadQuests();
+  }
+
+  function handleUnauthorized() {
+    authCred = '';
+    localStorage.removeItem(AUTH_KEY);
+    showLogin('鉴权失败，请重新输入凭据');
+  }
+
+  $('loginForm').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const val = $('authInput').value.trim();
+    if (!val) {
+      $('loginErr').textContent = '请输入 Token 或 账号:密码';
+      return;
+    }
+    $('loginBtn').disabled = true;
+    $('loginErr').textContent = '';
+    try {
+      const resp = await fetch('/api/hitosi/ping', { headers: authHeaders(val), cache: 'no-store' });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        throw new Error(resp.status === 429 ? '失败次数过多，请稍后再试' : '凭据错误');
+      }
+      authCred = val;
+      localStorage.setItem(AUTH_KEY, val);
+      $('authInput').value = '';
+      showApp();
+    } catch (err) {
+      $('loginErr').textContent = err.message || '连接失败';
+    } finally {
+      $('loginBtn').disabled = false;
+    }
+  });
+
+  $('btnLogout').addEventListener('click', () => {
+    authCred = '';
+    localStorage.removeItem(AUTH_KEY);
+    showLogin('');
+  });
+
+  // ---------------- polling ----------------
+
+  function startTimers() {
+    stopTimers();
+    statusPollTimer = setInterval(() => {
+      if (!document.hidden) {
+        refreshStatus();
+        if (activeTab === 'logs') loadLogs();
+      }
+    }, 2500);
+    localTickTimer = setInterval(tickLocalCountdown, 1000);
+  }
+
+  function stopTimers() {
+    if (statusPollTimer) { clearInterval(statusPollTimer); statusPollTimer = null; }
+    if (localTickTimer) { clearInterval(localTickTimer); localTickTimer = null; }
+    stopScreenAuto();
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!authCred) return;
+    if (!document.hidden) {
+      refreshStatus();
+      if (activeTab === 'screen' && screenAuto) fetchScreen(true);
+    }
+  });
+
+  function tickLocalCountdown() {
+    if (!lastStatus || !lastStatus.superkey) return;
+    const sk = lastStatus.superkey;
+    const el = $('heroTimer');
+    if (sk.timer_paused && sk.timer_remaining_s != null) {
+      el.textContent = '暂停 ' + fmtHms(sk.timer_remaining_s);
+      el.className = 'hero-timer mono paused';
+      return;
+    }
+    if (sk.enabled && sk.timer_remaining_s != null) {
+      const elapsed = (Date.now() - lastStatusAtMs) / 1000;
+      const left = Math.max(0, sk.timer_remaining_s - elapsed);
+      el.textContent = fmtHms(left);
+      el.className = 'hero-timer mono';
+      return;
+    }
+    if (sk.enabled && sk.draining) {
+      el.textContent = '收尾中';
+      el.className = 'hero-timer mono paused';
+      return;
+    }
+    if (!sk.enabled && sk.timer_enabled && sk.timer_minutes) {
+      el.textContent = `定时 ${sk.timer_minutes}m`;
+      el.className = 'hero-timer mono preset';
+      return;
+    }
+    el.textContent = '';
+    el.className = 'hero-timer mono';
+  }
+
+  // ---------------- status rendering ----------------
+
+  async function refreshStatus() {
+    try {
+      const data = await apiJson('/api/hitosi/status');
+      applyStatus(data);
+    } catch (_) {
+      $('connDot').className = 'conn-dot err';
+      $('connText').textContent = '离线';
+    }
+  }
+
+  function applyStatus(st) {
+    lastStatus = st;
+    lastStatusAtMs = Date.now();
+
+    const conn = st.connection || {};
+    const cap = st.captcha || {};
+    const hl = st.headline || {};
+    const sk = st.superkey || {};
+    const lp = st.loop || {};
+    const aj = st.autojoin || {};
+    const ah = st.autohost || {};
+    const ac = st.autocollect || {};
+    const art = st.artifact || {};
+    const farm = st.farm_today || {};
+    const tg = st.tengen || {};
+
+    // Topbar
+    $('connDot').className = 'conn-dot ' + (conn.connected ? 'ok' : 'err');
+    $('connText').textContent = conn.connected ? 'CDP 在线' : 'Chrome 未连';
+    $('topHash').textContent = conn.hash || conn.page || '-';
+
+    // Captcha urgent banner
+    if (cap.active) {
+      $('captchaBar').classList.remove('hidden');
+      $('captchaMsg').textContent = `⚠️ 画像認証（${cap.owner || '主页面'}）`;
+    } else {
+      $('captchaBar').classList.add('hidden');
+    }
+
+    // Hero
+    const tone = hl.tone || 'muted';
+    $('heroCard').className = 'hero tone-' + tone;
+    const badge = $('heroBadge');
+    badge.textContent = hl.badge || '待机';
+    badge.className = 'pill ' + (tone === 'muted' ? '' : tone);
+    $('heroTitle').textContent = hl.title || '-';
+    $('heroDetail').textContent = hl.detail || '';
+    tickLocalCountdown();
+
+    // SuperKey card
+    const skPill = $('skPill');
+    if (sk.enabled && sk.draining) {
+      skPill.textContent = '收尾中';
+      skPill.className = 'pill mono amber';
+    } else if (sk.enabled) {
+      skPill.textContent = sk.mode === 'full' ? 'FullAuto' : '仅Auto';
+      skPill.className = 'pill mono ' + (sk.mode === 'full' ? 'cyan' : 'accent');
+    } else if (sk.timer_enabled && sk.timer_minutes) {
+      skPill.textContent = `OFF · 定时 ${sk.timer_minutes}m`;
+      skPill.className = 'pill mono';
+    } else {
+      skPill.textContent = 'OFF';
+      skPill.className = 'pill mono';
+    }
+    $('btnSkAttack').className = 'accent-soft sm' + (sk.enabled && sk.mode === 'attack' ? ' on' : '');
+    $('btnSkFull').className = 'cyan sm' + (sk.enabled && sk.mode === 'full' ? ' on' : '');
+    document.querySelectorAll('[data-timer-set]').forEach(btn => {
+      const m = Number(btn.dataset.timerSet);
+      btn.classList.toggle('on', !!sk.timer_enabled && Number(sk.timer_minutes) === m);
+    });
+
+    // Tengen card
+    renderTengen(tg);
+
+    // Module rows
+    $('swLoop').className = 'sw' + (lp.enabled ? ' on' : '');
+    $('mLoopSub').textContent = lp.target_url
+      ? `${lp.quest_name || lp.quest_id || lp.target_url} · 胜 ${lp.stats?.wins || 0}`
+      : '未锁定副本';
+
+    $('swAj').className = 'sw' + (aj.enabled ? ' on' : '');
+    if (aj.repair_active) {
+      $('mAjSub').textContent = `修车中 #${aj.repair_raid_id}`;
+    } else if (aj.in_traffic_jam) {
+      $('mAjSub').textContent = `堵车中 · 活跃 ${aj.active_assist_count}/3`;
+    } else if (aj.live_raid && aj.live_raid.in_raid) {
+      const hw = (Number(aj.live_raid.total_honor || 0) / 10000).toFixed(1);
+      $('mAjSub').textContent = `${aj.live_raid.chapter_name || ''} · ${aj.live_raid.completed_turns}T · ${hw}万`;
+    } else {
+      $('mAjSub').textContent = `抢入 ${aj.stats?.joined || 0} · 堵车 ${aj.jam_window_count}/${aj.jam_window_threshold}`;
+    }
+
+    $('btnAhJamChip').className = 'chip xs' + (ah.jam_trigger_enabled ? ' on' : '');
+    $('btnAhRun').textContent = ah.active ? '停止' : '启动';
+    $('btnAhRun').className = 'xs ' + (ah.active ? 'danger' : 'cyan');
+    $('mAhSub').textContent = ah.active
+      ? `${ah.run_mode === 'jam' ? '插播 · ' : ''}${ah.active_quest_name || ah.phase}`
+      : `已完成 ${ah.done_quests}/${ah.total_enabled} · ${ah.total_runs} 场`;
+
+    $('swAc').className = 'sw' + (ac.enabled ? ' on' : '');
+    $('mAcSub').textContent = ac.connected
+      ? `待领 ${ac.unclaimed_count} · 已收 ${ac.stats?.collected || 0} · ${ac.status_text || ''}`
+      : '未连接收菜页';
+
+    $('mArtSub').textContent = art.bound
+      ? `${art.artifact_name || '#' + art.artifact_id} Lv${art.artifact_level} · 杯 ${art.cup_count >= 0 ? art.cup_count : '-'}`
+      : '未绑定圣遗物页';
+    $('btnArtToggle').textContent = art.enhancing ? '停止' : '开始';
+    $('btnArtToggle').className = 'xs ' + (art.enhancing ? 'danger' : 'amber');
+
+    // 大巴出金实况 + 今日数据
+    const pbhl = st.pbhl || {};
+    $('pbhlCurBlue').textContent = pbhl.current_blue ?? 0;
+    $('pbhlLastBlue').textContent = pbhl.last_blue > 0 ? pbhl.last_blue : '-';
+    $('pbhlMonthGold').textContent = `${pbhl.month_gold ?? 0}金`;
+    $('pbhlMonthLbl').textContent = `${pbhl.month_label || '本月'}出金`;
+    $('pbhlLastDate').textContent = pbhl.last_drop_date ? `上次 ${pbhl.last_drop_date}` : '';
+
+    $('stAp').textContent = farm.ap || 0;
+    $('stBp').textContent = farm.bp || 0;
+    $('stKills').textContent = farm.kills || 0;
+    $('farmDateLbl').textContent = farm.date || '';
+
+    // Tasks tab: Loop
+    const lpPill = $('loopStatusPill');
+    lpPill.textContent = lp.locked_active ? 'ON' : 'OFF';
+    lpPill.className = 'pill ' + (lp.locked_active ? 'accent' : '');
+    $('loopQuestName').textContent = lp.quest_name || (lp.target_url ? lp.quest_id || '已锁定' : '未锁定副本');
+    $('loopUrlShow').textContent = lp.target_url || '-';
+
+    // Tasks tab: AutoJoin options
+    const optMap = {
+      autojoin_auto_return: aj.auto_return,
+      autojoin_fast_refresh: aj.fast_refresh,
+      autojoin_repair_mode: aj.repair_mode,
+      autohost_jam_trigger_enabled: ah.jam_trigger_enabled,
+      aj_lockout_buffer_enabled: aj.lockout_buffer,
+      sk_auto_cheer: sk.auto_cheer,
+    };
+    document.querySelectorAll('#ajOptionChips [data-aj-opt]').forEach(btn => {
+      const k = btn.getAttribute('data-aj-opt');
+      btn.classList.toggle('on', !!optMap[k]);
+    });
+
+    // River raids chips
+    const raidBox = $('ajRaidChips');
+    raidBox.innerHTML = '';
+    (aj.raids || []).forEach(r => {
+      const b = document.createElement('button');
+      b.className = 'chip' + (r.enabled ? ' cyan-on' : '');
+      b.textContent = `${r.name} (${r.hpMin}-${r.hpMax}% ≤${r.maxPlayers}人)`;
+      b.addEventListener('click', () => sendCmd('autojoin.toggle_raid', { index: r.index, enabled: !r.enabled }));
+      raidBox.appendChild(b);
+    });
+
+    // Top quests (Logs tab)
+    const tqBox = $('topQuestsBox');
+    tqBox.innerHTML = '';
+    const tqs = farm.top_quests || [];
+    if (!tqs.length) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'color:var(--muted);font-size:12.5px';
+      empty.textContent = '今日暂无击杀记录';
+      tqBox.appendChild(empty);
+    } else {
+      tqs.forEach(q => {
+        const row = document.createElement('div');
+        row.className = 'row';
+        row.style.cssText = 'justify-content:space-between;padding:6px 8px;background:var(--surface);border-radius:8px;border:1px solid var(--line)';
+        const nm = document.createElement('span');
+        nm.style.cssText = 'font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+        nm.textContent = q.name || ('#' + q.quest_id);
+        const cnt = document.createElement('span');
+        cnt.className = 'mono';
+        cnt.style.cssText = 'font-size:12.5px;font-weight:700;color:var(--accent);flex-shrink:0';
+        cnt.textContent = `${q.count} 场`;
+        row.append(nm, cnt);
+        tqBox.appendChild(row);
+      });
+    }
+  }
+
+  // ---------------- tabs ----------------
+
+  function renderTengen(tg) {
+    const active = !!tg.active;
+    const paused = !!tg.paused;
+    const b = tg.battle || null;
+    const pill = $('tgPill');
+    if (paused) {
+      pill.textContent = tg.pause_code || '暂停';
+      pill.className = 'pill mono danger';
+    } else if (active && tg.phase === 'wait_pearls') {
+      pill.textContent = `等玉 ${tg.wait_pearls_rem_s || 0}s`;
+      pill.className = 'pill mono amber';
+    } else if (active) {
+      pill.textContent = b ? `T${b.turn}` : '进本中';
+      pill.className = 'pill mono cyan';
+    } else if (b) {
+      pill.textContent = `观战 T${b.turn}`;
+      pill.className = 'pill mono accent';
+    } else {
+      pill.textContent = '待机';
+      pill.className = 'pill mono';
+    }
+
+    const btn = $('btnTgToggle');
+    btn.textContent = active ? '停止' : '启动自发';
+    btn.className = 'xs ' + (active ? 'danger' : 'cyan');
+    $('btnTgResume').classList.toggle('hidden', !paused);
+
+    const codeBtn = $('btnTgCopyCode');
+    const bid = b && b.battle_id ? String(b.battle_id) : '';
+    if (bid) {
+      codeBtn.textContent = `📋 ${bid}`;
+      codeBtn.dataset.code = bid;
+      codeBtn.classList.remove('hidden');
+    } else {
+      codeBtn.dataset.code = '';
+      codeBtn.classList.add('hidden');
+    }
+
+    const wrap = $('tgLiveWrap');
+    if (!b) {
+      wrap.classList.add('hidden');
+      wrap.style.display = 'none';
+      return;
+    }
+    wrap.classList.remove('hidden');
+    wrap.style.display = 'flex';
+
+    const hpPct = Number(b.boss_hp_pct || 0);
+    const hpYi = (Number(b.boss_hp || 0) / 1e8).toFixed(2);
+    const elS = b.elapsed_sec;
+    let timeTag = '';
+    if (typeof elS === 'number' && elS >= 0) {
+      const mm = Math.floor(elS / 60), ss = String(elS % 60).padStart(2, '0');
+      timeTag = ` · ${mm}:${ss}`;
+    }
+    $('tgPhaseText').textContent = `${b.phase_label || b.boss_name || '天元'}${timeTag}`;
+    $('tgHpText').textContent = `${hpPct.toFixed(1)}% (${hpYi}亿)`;
+    $('tgHpFill').style.width = `${Math.max(0, Math.min(100, hpPct))}%`;
+
+    const tags = $('tgTags');
+    tags.innerHTML = '';
+    const addTag = (txt, cls = '') => {
+      const s = document.createElement('span');
+      s.className = 'tg-tag' + (cls ? ' ' + cls : '');
+      s.textContent = txt;
+      tags.appendChild(s);
+    };
+    (b.dragons || []).forEach(d => {
+      const lv = Number(d.lv || 0);
+      addTag(`${d.elem}${lv}`, lv >= 4 ? 'warn' : (lv >= 2 ? 'hi' : ''));
+    });
+    if (b.crucible_lv > 0) addTag(`坩${b.crucible_lv}`, b.crucible_lv >= 10 ? 'warn' : 'hi');
+    if (b.halo_lv > 0) addTag(`轮${b.halo_lv} 活${b.halo_activity}/6`, b.halo_activity >= 5 ? 'warn' : 'hi');
+    if (Array.isArray(b.pearls) && b.pearls.length) {
+      addTag(`真玉${b.pearls.join('')}${b.trial40_turns_left ? ' 余' + b.trial40_turns_left + 'T' : ''}`, 'hi');
+    }
+    if (b.omen_label && b.omen_state === 'active') addTag(b.omen_label, 'warn');
+    if (b.can_disband_5m) addTag('已满5分', 'ok');
+
+    const partyBox = $('tgParty');
+    partyBox.innerHTML = '';
+    (b.party || []).slice(0, 4).forEach(m => {
+      const alive = !!m.alive;
+      const pct = Math.max(0, Math.min(100, Number(m.hp_pct || 0)));
+      const hpw = (Number(m.hp || 0) / 10000).toFixed(1) + 'w';
+      const card = document.createElement('div');
+      card.className = 'tg-mem' + (alive ? '' : ' dead');
+      const hd = document.createElement('div');
+      hd.className = 'tg-mem-hd';
+      const nm = document.createElement('span');
+      nm.className = 'tg-mem-nm';
+      nm.textContent = m.name || '-';
+      const val = document.createElement('span');
+      val.className = 'mono';
+      val.textContent = alive ? `${hpw} ${pct}%` : '阵亡';
+      hd.append(nm, val);
+      const bar = document.createElement('div');
+      bar.className = 'tg-mem-bar';
+      const fill = document.createElement('div');
+      fill.className = 'tg-mem-fill' + (pct <= 25 ? ' crit' : (pct <= 50 ? ' low' : ''));
+      fill.style.width = (alive ? pct : 0) + '%';
+      bar.appendChild(fill);
+      card.append(hd, bar);
+      partyBox.appendChild(card);
+    });
+  }
+
+  async function copyTextFallback(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {}
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+
+  function switchTab(name) {
+    activeTab = name;
+    document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+    document.querySelectorAll('#bottomNav button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+    if (name === 'screen') {
+      fetchScreen(true);
+      if (screenAuto) startScreenAuto();
+    } else {
+      stopScreenAuto();
+    }
+    if (name === 'logs') loadLogs();
+    if (name === 'tasks' && !questsCache.length) loadQuests();
+  }
+
+  document.querySelectorAll('#bottomNav button').forEach(btn => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+  $('btnGotoCaptcha').addEventListener('click', () => {
+    screenTab = 'main';
+    updateScreenTabChips();
+    switchTab('screen');
+  });
+  $('btnRefreshNow').addEventListener('click', () => {
+    refreshStatus();
+    if (activeTab === 'screen') fetchScreen(true);
+    if (activeTab === 'logs') loadLogs();
+    showToast('已同步');
+  });
+
+  // ---------------- Home controls ----------------
+
+  $('btnTgToggle').addEventListener('click', () => {
+    if (lastStatus?.tengen?.active) {
+      sendCmd('tengen.stop', {});
+    } else {
+      sendCmd('tengen.start_daily_host', {});
+    }
+  });
+  $('btnTgResume').addEventListener('click', () => sendCmd('tengen.resume', {}));
+  $('btnTgCopyCode').addEventListener('click', async () => {
+    const code = $('btnTgCopyCode').dataset.code || '';
+    if (!code) return;
+    const ok = await copyTextFallback(code);
+    showToast(ok ? `已复制救援码 ${code}` : `复制失败：${code}`, !ok);
+  });
+
+  $('btnSkAttack').addEventListener('click', () => sendCmd('superkey.start', { mode: 'attack' }));
+  $('btnSkFull').addEventListener('click', () => sendCmd('superkey.start', { mode: 'full' }));
+  $('btnSkGraceful').addEventListener('click', () => sendCmd('superkey.stop', { graceful: true }));
+  $('btnSkStop').addEventListener('click', () => sendCmd('superkey.stop', { graceful: false }));
+
+  document.querySelectorAll('[data-timer-set]').forEach(btn => {
+    btn.addEventListener('click', () => sendCmd('superkey.timer', { mode: 'set', minutes: Number(btn.dataset.timerSet) }));
+  });
+  document.querySelectorAll('[data-timer-add]').forEach(btn => {
+    btn.addEventListener('click', () => sendCmd('superkey.timer', { mode: 'add', minutes: Number(btn.dataset.timerAdd) }));
+  });
+  $('btnTimerClear').addEventListener('click', () => sendCmd('superkey.timer', { mode: 'clear' }));
+  function applyCustomTimer() {
+    const raw = $('customTimerInput').value.trim();
+    const mins = Number(raw);
+    if (!raw || !isFinite(mins) || mins < 1 || mins > 360) {
+      showToast('请输入 1~360 分钟', true);
+      return;
+    }
+    sendCmd('superkey.timer', { mode: 'set', minutes: mins });
+    $('customTimerInput').value = '';
+  }
+  $('btnTimerApply').addEventListener('click', applyCustomTimer);
+  $('customTimerInput').addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') { ev.preventDefault(); applyCustomTimer(); }
+  });
+
+  $('swLoop').addEventListener('click', () => sendCmd('loop.toggle', { enabled: !lastStatus?.loop?.enabled }));
+  $('btnQuickLoopStart').addEventListener('click', () => sendCmd('loop.start', { jump: true }));
+
+  $('swAj').addEventListener('click', () => sendCmd('autojoin.toggle', { enabled: !lastStatus?.autojoin?.enabled }));
+  $('btnQuickAjStart').addEventListener('click', () => sendCmd('autojoin.jump_assist', {}));
+
+  $('btnAhJamChip').addEventListener('click', () => sendCmd('autohost.toggle_jam_trigger', {
+    enabled: !lastStatus?.autohost?.jam_trigger_enabled,
+  }));
+  $('btnAhRun').addEventListener('click', () => {
+    if (lastStatus?.autohost?.active) sendCmd('autohost.stop', { restore_superkey: true });
+    else sendCmd('autohost.start_queue', {});
+  });
+
+  $('swAc').addEventListener('click', () => sendCmd('autocollect.toggle', { enabled: !lastStatus?.autocollect?.enabled }));
+  $('btnAcWake').addEventListener('click', () => {
+    if (lastStatus?.autocollect?.connected) sendCmd('autocollect.wake', {});
+    else sendCmd('autocollect.open_tab', {});
+  });
+
+  $('btnArtBind').addEventListener('click', () => sendCmd('artifact.bind', {}));
+  $('btnArtToggle').addEventListener('click', () => {
+    if (lastStatus?.artifact?.enhancing) sendCmd('artifact.stop', {});
+    else sendCmd('artifact.start', {});
+  });
+
+  // ---------------- Tasks controls ----------------
+
+  $('btnLoopJump').addEventListener('click', () => sendCmd('loop.jump', {}));
+  $('btnLoopStart').addEventListener('click', () => {
+    const minsRaw = $('launchTimerInput').value.trim();
+    const p = { jump: true, sk_mode: launchMode };
+    if (minsRaw) p.timer_minutes = Number(minsRaw);
+    sendCmd('loop.start', p);
+  });
+  $('btnLoopClear').addEventListener('click', () => sendCmd('loop.clear', {}));
+
+  $('btnLaunchMode').addEventListener('click', () => {
+    launchMode = launchMode === 'full' ? 'attack' : 'full';
+    $('btnLaunchMode').textContent = '模式：' + (launchMode === 'full' ? 'FullAuto' : '仅Auto');
+    $('btnLaunchMode').className = 'chip grow ' + (launchMode === 'full' ? 'cyan-on' : 'on');
+  });
+
+  $('btnPasteUrl').addEventListener('click', async () => {
+    try {
+      const txt = await navigator.clipboard.readText();
+      if (txt) {
+        $('loopUrlInput').value = txt.trim();
+        showToast('已粘贴');
+      } else {
+        showToast('剪贴板为空', true);
+      }
+    } catch (_) {
+      $('loopUrlInput').focus();
+      showToast('请长按输入框粘贴', true);
+    }
+  });
+
+  function submitLoopUrl(andGo) {
+    const url = $('loopUrlInput').value.trim();
+    if (!url) { showToast('请先粘贴选召页 URL', true); return; }
+    const p = { url, enable: true, jump: andGo, start_superkey: andGo, sk_mode: launchMode };
+    const minsRaw = $('launchTimerInput').value.trim();
+    if (andGo && minsRaw) p.timer_minutes = Number(minsRaw);
+    sendCmd('loop.set_target', p).then(res => {
+      if (res && res.ok) loadQuests();
+    });
+  }
+  $('btnUpdateLoopOnly').addEventListener('click', () => submitLoopUrl(false));
+  $('btnUpdateLoopAndGo').addEventListener('click', () => submitLoopUrl(true));
+
+  $('btnAjJumpAssist').addEventListener('click', () => sendCmd('autojoin.jump_assist', {}));
+  document.querySelectorAll('#ajOptionChips [data-aj-opt]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const k = btn.getAttribute('data-aj-opt');
+      const next = !btn.classList.contains('on');
+      sendCmd('autojoin.set_option', { key: k, value: next });
+    });
+  });
+
+  async function loadQuests() {
+    try {
+      const q = $('questSearch').value.trim();
+      const res = await apiJson('/api/hitosi/quests?limit=40&q=' + encodeURIComponent(q));
+      questsCache = res.quests || [];
+      renderQuests();
+    } catch (_) {}
+  }
+
+  function renderQuests() {
+    const box = $('questList');
+    box.innerHTML = '';
+    if (!questsCache.length) {
+      const d = document.createElement('div');
+      d.style.cssText = 'color:var(--muted);font-size:12.5px;padding:10px 4px';
+      d.textContent = '暂无已收录选召链接的副本';
+      box.appendChild(d);
+      return;
+    }
+    questsCache.forEach(item => {
+      const row = document.createElement('div');
+      row.className = 'quest-item';
+
+      const meta = document.createElement('div');
+      meta.className = 'quest-meta';
+      meta.addEventListener('click', () => {
+        $('loopUrlInput').value = item.url;
+        showToast('已填入 URL');
+      });
+      const t = document.createElement('div');
+      t.className = 'quest-title';
+      t.textContent = item.note && item.note !== item.title ? `${item.note} · ${item.title}` : item.title;
+      const s = document.createElement('div');
+      s.className = 'quest-sub mono';
+      s.textContent = `#${item.quest_id || '-'} · ${item.url.replace(/^https?:\/\/[^/]+/, '')}`;
+      meta.append(t, s);
+
+      const goBtn = document.createElement('button');
+      goBtn.className = 'accent-soft xs';
+      goBtn.textContent = '开工';
+      goBtn.addEventListener('click', () => {
+        const minsRaw = $('launchTimerInput').value.trim();
+        const p = { url: item.url, enable: true, jump: true, start_superkey: true, sk_mode: launchMode };
+        if (minsRaw) p.timer_minutes = Number(minsRaw);
+        sendCmd('loop.set_target', p);
+      });
+
+      row.append(meta, goBtn);
+      box.appendChild(row);
+    });
+  }
+
+  let questSearchTimer = null;
+  $('questSearch').addEventListener('input', () => {
+    clearTimeout(questSearchTimer);
+    questSearchTimer = setTimeout(loadQuests, 220);
+  });
+  $('btnReloadQuests').addEventListener('click', loadQuests);
+
+  // ---------------- Screen & Input ----------------
+
+  function updateScreenTabChips() {
+    document.querySelectorAll('#screenTabs [data-stab]').forEach(b => {
+      b.classList.toggle('on', b.dataset.stab === screenTab);
+    });
+  }
+
+  document.querySelectorAll('#screenTabs [data-stab]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      screenTab = btn.dataset.stab;
+      updateScreenTabChips();
+      fetchScreen(true);
+    });
+  });
+
+  function startScreenAuto() {
+    stopScreenAuto();
+    if (!screenAuto || activeTab !== 'screen') return;
+    screenTimer = setInterval(() => {
+      if (!document.hidden && activeTab === 'screen') fetchScreen(false);
+    }, 1500);
+  }
+
+  function stopScreenAuto() {
+    if (screenTimer) { clearInterval(screenTimer); screenTimer = null; }
+  }
+
+  $('btnShotNow').addEventListener('click', () => fetchScreen(true));
+  $('btnShotAuto').addEventListener('click', () => {
+    screenAuto = !screenAuto;
+    $('btnShotAuto').classList.toggle('on', screenAuto);
+    $('btnShotAuto').textContent = screenAuto ? '自动中' : '自动';
+    if (screenAuto) { fetchScreen(true); startScreenAuto(); }
+    else stopScreenAuto();
+  });
+
+  async function fetchScreen(showErr = false) {
+    if (screenLoading) return;
+    screenLoading = true;
+    try {
+      const resp = await fetch(`/api/hitosi/screen?tab=${encodeURIComponent(screenTab)}&quality=65&t=${Date.now()}`, {
+        headers: authHeaders(),
+        cache: 'no-store',
+      });
+      if (resp.status === 401 || resp.status === 403) { handleUnauthorized(); return; }
+      if (!resp.ok) {
+        const d = await resp.json().catch(() => ({}));
+        throw new Error(d.error || `HTTP ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      const vw = resp.headers.get('X-Viewport-Width') || '-';
+      const vh = resp.headers.get('X-Viewport-Height') || '-';
+      const h = decodeURIComponent(resp.headers.get('X-Page-Hash') || '');
+      const nextUrl = URL.createObjectURL(blob);
+      const img = $('screenImg');
+      const oldUrl = screenBlobUrl;
+      screenBlobUrl = nextUrl;
+      img.onload = () => { if (oldUrl) URL.revokeObjectURL(oldUrl); };
+      img.src = nextUrl;
+      img.classList.remove('hidden');
+      $('screenEmpty').classList.add('hidden');
+      $('screenMeta').textContent = `${screenTab} · ${vw}×${vh} · ${h || '/'}`;
+    } catch (err) {
+      if (showErr) {
+        $('screenEmpty').textContent = err.message || '截屏失败';
+        $('screenEmpty').classList.remove('hidden');
+        $('screenImg').classList.add('hidden');
+      }
+    } finally {
+      screenLoading = false;
+    }
+  }
+
+  async function sendInput(payload) {
+    try {
+      await apiJson('/api/hitosi/input', {
+        method: 'POST',
+        body: Object.assign({ tab: screenTab }, payload),
+      });
+      setTimeout(() => fetchScreen(false), 360);
+      return true;
+    } catch (err) {
+      showToast(err.message || '输入失败', true);
+      return false;
+    }
+  }
+
+  $('screenImg').addEventListener('click', ev => {
+    const img = $('screenImg');
+    const rect = img.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+
+    const stageRect = $('screenStage').getBoundingClientRect();
+    const dot = document.createElement('div');
+    dot.className = 'tap-ripple';
+    dot.style.left = (ev.clientX - stageRect.left) + 'px';
+    dot.style.top = (ev.clientY - stageRect.top) + 'px';
+    $('screenStage').appendChild(dot);
+    setTimeout(() => dot.remove(), 520);
+
+    sendInput({ action: 'click', nx, ny });
+  });
+
+  $('btnScrollUp').addEventListener('click', () => sendInput({ action: 'scroll', delta_y: -360 }));
+  $('btnScrollDown').addEventListener('click', () => sendInput({ action: 'scroll', delta_y: 360 }));
+  $('btnKeyBksp').addEventListener('click', () => sendInput({ action: 'key', key: 'Backspace' }));
+
+  $('btnSendText').addEventListener('click', async () => {
+    const txt = $('remoteTextInput').value;
+    if (!txt) return;
+    if (await sendInput({ action: 'text', text: txt, submit: false })) {
+      $('remoteTextInput').value = '';
+      showToast('已发送文本');
+    }
+  });
+  $('btnSendTextEnter').addEventListener('click', async () => {
+    const txt = $('remoteTextInput').value;
+    if (txt) {
+      if (await sendInput({ action: 'text', text: txt, submit: true })) {
+        $('remoteTextInput').value = '';
+        showToast('已发送并回车');
+      }
+    } else {
+      sendInput({ action: 'key', key: 'Enter' });
+    }
+  });
+
+  $('btnTabReload').addEventListener('click', async () => {
+    await sendCmd('browser.reload', { tab: screenTab });
+    setTimeout(() => fetchScreen(false), 700);
+  });
+  $('btnRebindMain').addEventListener('click', async () => {
+    await sendCmd('browser.rebind_main', {});
+    setTimeout(() => fetchScreen(false), 500);
+  });
+  $('btnJumpLocked').addEventListener('click', async () => {
+    await sendCmd('loop.jump', {});
+    setTimeout(() => fetchScreen(false), 700);
+  });
+  $('btnJumpAssist').addEventListener('click', async () => {
+    await sendCmd('browser.navigate', { tab: screenTab, url: '#quest/assist' });
+    setTimeout(() => fetchScreen(false), 700);
+  });
+  $('btnJumpMypage').addEventListener('click', async () => {
+    await sendCmd('browser.navigate', { tab: screenTab, url: '#mypage' });
+    setTimeout(() => fetchScreen(false), 700);
+  });
+  $('btnRemoteNav').addEventListener('click', async () => {
+    const u = $('remoteNavInput').value.trim();
+    if (!u) return;
+    if (await sendCmd('browser.navigate', { tab: screenTab, url: u })) {
+      $('remoteNavInput').value = '';
+      setTimeout(() => fetchScreen(false), 700);
+    }
+  });
+
+  // ---------------- Logs ----------------
+
+  document.querySelectorAll('#logModChips [data-lmod]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      logModule = btn.dataset.lmod;
+      document.querySelectorAll('#logModChips [data-lmod]').forEach(b => b.classList.toggle('on', b === btn));
+      loadLogs();
+    });
+  });
+  $('btnLogsReload').addEventListener('click', loadLogs);
+
+  async function loadLogs() {
+    try {
+      const url = `/api/hitosi/logs?limit=120&module=${encodeURIComponent(logModule)}`;
+      const data = await apiJson(url);
+      const box = $('logBox');
+      box.innerHTML = '';
+      const list = (data.logs || []).slice().reverse();
+      if (!list.length) {
+        const d = document.createElement('div');
+        d.style.color = 'var(--muted)';
+        d.textContent = '暂无日志';
+        box.appendChild(d);
+        return;
+      }
+      list.forEach(item => {
+        const row = document.createElement('div');
+        row.className = 'log-line ' + (item.level || 'INFO');
+        const ts = document.createElement('span');
+        ts.className = 'log-ts';
+        ts.textContent = (item.ts || '').slice(0, 8);
+        const mod = document.createElement('span');
+        mod.className = 'log-mod';
+        mod.textContent = `[${item.module || '-'}]`;
+        const msg = document.createElement('span');
+        msg.className = 'log-msg';
+        msg.textContent = item.message || '';
+        row.append(ts, mod, msg);
+        box.appendChild(row);
+      });
+    } catch (_) {}
+  }
+
+  // ---------------- boot ----------------
+
+  async function boot() {
+    if (!authCred) { showLogin(''); return; }
+    try {
+      const resp = await fetch('/api/hitosi/ping', { headers: authHeaders(), cache: 'no-store' });
+      if (resp.ok) { showApp(); return; }
+    } catch (_) {}
+    showLogin('');
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>

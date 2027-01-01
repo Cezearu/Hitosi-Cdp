@@ -20,6 +20,7 @@ from typing import Any
 
 from core.config import ConfigStore
 from modules.battle_recorder import BattleRecorderModule
+from modules.tengen_auto import TengenAutoModule
 from ui.theme import (
     COLORS,
     FONT_MONO,
@@ -58,15 +59,18 @@ class BattleRecordPanel(tk.Frame):
         recorder: BattleRecorderModule,
         config: ConfigStore,
         *,
+        tengen_auto: TengenAutoModule | None = None,
         scale: float = 1.0,
     ) -> None:
         super().__init__(parent, bg=COLORS["bg"])
         self.recorder = recorder
         self.config = config
+        self.tengen_auto = tengen_auto
         self._scale = scale
 
         self._last_live_sig: tuple | None = None
         self._last_advice_sig: str = ""
+        self._last_auto_sig: tuple | None = None
         self._last_records_sig: tuple | None = None
         self._records: list[dict[str, Any]] = []
         self._filter_key: str = "all"
@@ -91,6 +95,8 @@ class BattleRecordPanel(tk.Frame):
             self.adv_headline_lbl.configure(wraplength=wrap)
             self.adv_steps_lbl.configure(wraplength=wrap)
             self.adv_warn_lbl.configure(wraplength=wrap)
+            self.auto_plan_lbl.configure(wraplength=wrap)
+            self.auto_status_lbl.configure(wraplength=wrap)
             self.adv_off_body.configure(wraplength=wrap if self._compact_mode else half_wrap)
             self.adv_on_body.configure(wraplength=wrap if self._compact_mode else half_wrap)
             self.selected_meta_lbl.configure(wraplength=wrap)
@@ -415,6 +421,136 @@ class BattleRecordPanel(tk.Frame):
         )
         self.adv_warn_lbl.pack(fill="x", pady=(self._s(2), 0))
 
+        # Phase 3 全自动执行器控制条
+        auto_box = tk.Frame(
+            b_adv,
+            bg=COLORS["surface"],
+            padx=self._s(10),
+            pady=self._s(8),
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        auto_box.pack(fill="x", pady=(self._s(8), 0))
+
+        auto_hdr = tk.Frame(auto_box, bg=COLORS["surface"])
+        auto_hdr.pack(fill="x", pady=(0, self._s(6)))
+        tk.Label(
+            auto_hdr,
+            text="天元全自动执行器",
+            bg=COLORS["surface"],
+            fg=COLORS["fg"],
+            font=(FONT_UI, 9, "bold"),
+            anchor="w",
+        ).pack(side="left")
+        self.auto_anchor_badge = tk.Label(
+            auto_hdr,
+            text="未锚定编成",
+            bg=COLORS["card"],
+            fg=COLORS["muted"],
+            font=(FONT_MONO, 8),
+            padx=self._s(6),
+            pady=self._s(1),
+        )
+        self.auto_anchor_badge.pack(side="left", padx=(self._s(8), 0))
+        self.auto_phase_badge = tk.Label(
+            auto_hdr,
+            text="待机",
+            bg=COLORS["card"],
+            fg=COLORS["muted"],
+            font=(FONT_UI, 8, "bold"),
+            padx=self._s(8),
+            pady=self._s(1),
+        )
+        self.auto_phase_badge.pack(side="right")
+
+        self.auto_plan_lbl = tk.Label(
+            auto_box,
+            text="执行队列：-",
+            bg=COLORS["surface"],
+            fg=COLORS["fg_sub"],
+            font=(FONT_MONO, 8),
+            anchor="w",
+            justify="left",
+            wraplength=self._s(620),
+        )
+        self.auto_plan_lbl.pack(fill="x", pady=(0, self._s(6)))
+
+        auto_btn_row = tk.Frame(auto_box, bg=COLORS["surface"])
+        auto_btn_row.pack(fill="x", pady=(0, self._s(6)))
+        self.auto_practice_btn = ModernButton(
+            auto_btn_row,
+            text="练习房自动",
+            command=self._on_auto_practice_toggle,
+            variant="primary",
+        )
+        self.auto_practice_btn.pack(side="left", padx=(0, self._s(6)))
+        self.auto_step_btn = ModernButton(
+            auto_btn_row,
+            text="单回合步进",
+            command=self._on_auto_step_turn,
+            variant="secondary",
+        )
+        self.auto_step_btn.pack(side="left", padx=(0, self._s(6)))
+        self.auto_battle_btn = ModernButton(
+            auto_btn_row,
+            text="战内接管",
+            command=self._on_auto_battle_takeover,
+            variant="secondary",
+        )
+        self.auto_battle_btn.pack(side="left", padx=(0, self._s(6)))
+        self.auto_resume_btn = ModernButton(
+            auto_btn_row,
+            text="继续",
+            command=self._on_auto_resume,
+            variant="secondary",
+        )
+        self.auto_resume_btn.pack(side="left", padx=(0, self._s(6)))
+        self.auto_retreat_btn = ModernButton(
+            auto_btn_row,
+            text="撤退",
+            command=self._on_auto_retreat,
+            variant="ghost",
+        )
+        self.auto_retreat_btn.pack(side="left", padx=(0, self._s(6)))
+        self.auto_daily_btn = ModernButton(
+            auto_btn_row,
+            text="自发实战",
+            command=self._on_auto_daily_host,
+            variant="ghost",
+        )
+        self.auto_daily_btn.pack(side="left")
+
+        auto_opt_row = tk.Frame(auto_box, bg=COLORS["surface"])
+        auto_opt_row.pack(fill="x", pady=(0, self._s(4)))
+        self.auto_anchor_btn = ModernButton(
+            auto_opt_row,
+            text="锚定编成",
+            command=self._on_anchor_deck,
+            variant="ghost",
+        )
+        self.auto_anchor_btn.pack(side="left", padx=(0, self._s(10)))
+        self.auto_loop_toggle = self._make_labeled_toggle(
+            auto_opt_row, "通关连打", "tengen_practice_loop", False
+        )
+        self.auto_backup_toggle = self._make_labeled_toggle(
+            auto_opt_row, "40%放野", "tengen_auto_backup_40", False
+        )
+        self.auto_fastq_toggle = self._make_labeled_toggle(
+            auto_opt_row, "同角色连点", "tengen_auto_fast_queue", True
+        )
+
+        self.auto_status_lbl = tk.Label(
+            auto_box,
+            text="就绪",
+            bg=COLORS["surface"],
+            fg=COLORS["muted"],
+            font=(FONT_UI, 8),
+            anchor="w",
+            justify="left",
+            wraplength=self._s(620),
+        )
+        self.auto_status_lbl.pack(fill="x")
+
         # ---- 卡片 3：战报归档与轴原理 ----
         b2 = make_card(body, padx=self._s(12), pady=self._s(10))
         b2.pack(fill="both", expand=True)
@@ -637,6 +773,87 @@ class BattleRecordPanel(tk.Frame):
 
     def _set_cfg(self, key: str, value: bool) -> None:
         self.config.set(key, bool(value))
+        self.refresh(force=True)
+
+    # ---------------- Phase 3 Tengen Auto handlers ----------------
+
+    def _on_auto_practice_toggle(self) -> None:
+        if self.tengen_auto is None:
+            return
+        if self.tengen_auto.is_active:
+            self.tengen_auto.stop("面板手动停止")
+        else:
+            loop_on = bool(self.config.get("tengen_practice_loop", False))
+            ok, msg = self.tengen_auto.start_practice(loop=loop_on)
+            if not ok:
+                messagebox.showwarning("天元全自动", msg, parent=self)
+        self.refresh(force=True)
+
+    def _on_auto_step_turn(self) -> None:
+        if self.tengen_auto is None:
+            return
+        ok, msg = self.tengen_auto.step_one_turn()
+        if not ok:
+            messagebox.showwarning("单回合步进", msg, parent=self)
+        self.refresh(force=True)
+
+    def _on_auto_battle_takeover(self) -> None:
+        if self.tengen_auto is None:
+            return
+        if self.tengen_auto.is_active:
+            self.tengen_auto.stop("面板手动停止")
+        else:
+            ok, msg = self.tengen_auto.start_battle_auto()
+            if not ok:
+                messagebox.showwarning("战内接管", msg, parent=self)
+        self.refresh(force=True)
+
+    def _on_auto_daily_host(self) -> None:
+        if self.tengen_auto is None:
+            return
+        if self.tengen_auto.is_active:
+            self.tengen_auto.stop("面板手动停止")
+            self.refresh(force=True)
+            return
+        if not messagebox.askyesno(
+            "正式自发天元",
+            "将消耗今日自发次数与六龙素材进入正式天元并开启全自动，确认开始？",
+            parent=self,
+        ):
+            return
+        ok, msg = self.tengen_auto.start_daily_host()
+        if not ok:
+            messagebox.showwarning("正式自发", msg, parent=self)
+        self.refresh(force=True)
+
+    def _on_auto_resume(self) -> None:
+        if self.tengen_auto is None:
+            return
+        ok, msg = self.tengen_auto.resume()
+        if not ok:
+            messagebox.showinfo("天元全自动", msg, parent=self)
+        self.refresh(force=True)
+
+    def _on_auto_retreat(self) -> None:
+        if self.tengen_auto is None:
+            return
+        if not messagebox.askyesno(
+            "主动撤退",
+            "确认对当前战斗执行撤退（练习房撤退后原房间将解散）？",
+            parent=self,
+        ):
+            return
+        ok, msg = self.tengen_auto.retreat_current_raid()
+        if not ok:
+            messagebox.showwarning("撤退", msg, parent=self)
+        self.refresh(force=True)
+
+    def _on_anchor_deck(self) -> None:
+        if self.tengen_auto is None:
+            return
+        ok, msg = self.tengen_auto.anchor_current_deck()
+        if not ok:
+            messagebox.showinfo("锚定编成", msg, parent=self)
         self.refresh(force=True)
 
     def _on_notes_edited(self, _e=None) -> None:
@@ -1079,6 +1296,7 @@ class BattleRecordPanel(tk.Frame):
             )
 
         self._refresh_advisor_card(force=force)
+        self._refresh_auto_card(force=force)
 
         recs = self.recorder.list_records(limit=50)
         rec_sig = tuple(
@@ -1267,3 +1485,82 @@ class BattleRecordPanel(tk.Frame):
             bg=rec_bg,
             fg=COLORS["red_fg"] if has_red else COLORS["yellow"],
         )
+
+    def _refresh_auto_card(self, *, force: bool = False) -> None:
+        if self.tengen_auto is None:
+            return
+        ast = self.tengen_auto.get_status()
+        adv = self.recorder.get_live_advice()
+        plan = (adv.get("action_plan") or {}) if isinstance(adv, dict) else {}
+        acts = plan.get("actions") or []
+        plan_txt = " → ".join(str(a.get("label") or a.get("kind") or "") for a in acts[:10]) if acts else "-"
+        if len(acts) > 10:
+            plan_txt += f" …(+{len(acts) - 10})"
+        loop_v = bool(self.config.get("tengen_practice_loop", False))
+        bk_v = bool(self.config.get("tengen_auto_backup_40", False))
+        fq_v = bool(self.config.get("tengen_auto_fast_queue", True))
+
+        sig = (
+            ast["active"],
+            ast["mode"],
+            ast["phase"],
+            ast["paused"],
+            ast["status_text"],
+            ast["wait_pearls_rem_s"],
+            ast["runs_completed"],
+            ast["anchor_deck_id"],
+            ast["anchor_deck_name"],
+            ast["state_version"],
+            plan_txt,
+            loop_v,
+            bk_v,
+            fq_v,
+        )
+        if not force and sig == self._last_auto_sig:
+            return
+        self._last_auto_sig = sig
+
+        self.auto_loop_toggle.set_value(loop_v)
+        self.auto_backup_toggle.set_value(bk_v)
+        self.auto_fastq_toggle.set_value(fq_v)
+
+        anc_id = ast["anchor_deck_id"]
+        anc_nm = ast["anchor_deck_name"]
+        if anc_id:
+            anc_txt = f"锚定 #{anc_id}" + (f" {anc_nm[:8]}" if anc_nm else "")
+            self.auto_anchor_badge.configure(text=anc_txt, bg=COLORS["green_soft"], fg=COLORS["green_fg"])
+        else:
+            self.auto_anchor_badge.configure(text="未锚定编成", bg=COLORS["card"], fg=COLORS["muted"])
+
+        self.auto_plan_lbl.configure(text=f"执行队列：{plan_txt}")
+
+        if ast["paused"]:
+            self.auto_phase_badge.configure(text=f"暂停 · {ast['pause_code']}", bg=COLORS["red_soft"], fg=COLORS["red_fg"])
+            self.auto_status_lbl.configure(text=ast["status_text"], fg=COLORS["red_fg"])
+        elif ast["active"]:
+            mode_lbl = {
+                "practice_once": "练习房",
+                "practice_loop": f"连打({ast['runs_completed']}胜)",
+                "daily_host": "正式自发",
+                "battle_auto": "战内自动",
+                "battle_step": "单回合",
+                "retreating": "撤退中",
+            }.get(ast["mode"], ast["mode"])
+            self.auto_phase_badge.configure(text=mode_lbl, bg=COLORS["accent_soft"], fg=COLORS["accent_text"])
+            self.auto_status_lbl.configure(text=ast["status_text"], fg=COLORS["fg"])
+        else:
+            self.auto_phase_badge.configure(text="待机", bg=COLORS["card"], fg=COLORS["muted"])
+            self.auto_status_lbl.configure(text=ast["status_text"] or "就绪", fg=COLORS["muted"])
+
+        if ast["active"]:
+            self.auto_practice_btn.configure(text="停止执行", variant="danger")
+            self.auto_step_btn.configure(state="disabled")
+            self.auto_battle_btn.configure(state="disabled")
+            self.auto_daily_btn.configure(state="disabled")
+        else:
+            self.auto_practice_btn.configure(text="练习房自动", variant="primary")
+            self.auto_step_btn.configure(state="normal")
+            self.auto_battle_btn.configure(state="normal")
+            self.auto_daily_btn.configure(state="normal")
+
+        self.auto_resume_btn.configure(state="normal" if ast["paused"] else "disabled")

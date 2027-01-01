@@ -290,7 +290,7 @@ class TestBattleTelemetryPure(unittest.TestCase):
     def test_scenario_omen_phase_split_and_tengen_50m_yunciat_model(self) -> None:
         """验证：
         1. 5技能予兆在 A 出去前解除 → 同回合后续奥义记入 damage_after_omen_end；
-        2. YunCiaT 模型（扣除 5000w + 上限 9000w）准确预测第 3 回合连发 5 技能，而朴素归零模型漏报；
+        2. YunCiaT 余数模型（触发按 %5000w 取余）准确预测第 3 回合连发 5 技能，而朴素归零模型漏报；
         3. Boss 行动后反击炮/回合末自动炮归类为 eot_or_counter_skill，白字单列 plain_or_dot，≥200万 Hit & TA 精确计数。
         """
         packets = [
@@ -439,6 +439,169 @@ class TestBattleTelemetryPure(unittest.TestCase):
         self.assertIn("予兆解法聚类汇总", md)
         self.assertIn("コスモス1", md)
         self.assertIn("ベルゼバブ", md)
+
+    def test_tengen_50m_modulo_model_telemetry_and_advisor(self) -> None:
+        """验证实机对照实验实锤的 acc % 50,000,000（5000w 整数倍余数制）模型：
+        - T1 打 175.27M 技伤 → T2 触发技伤侧后余数为 175.27M % 50M = 25.27M（非旧版 cap90m 的 40M）；
+        - T3 满豆 2000w 不暂停技伤累积、且奥义 11M 不扣减技伤槽：25.27M + 22.94M = 48.21M < 50M → T4 不触发技伤试炼；
+        - T4 再补 7.17M 技伤 → 48.21M + 7.17M = 55.38M >= 50M → T5 触发技伤试炼，且 T5 开头取余为 5.38M。
+        同时校验 battle_telemetry 与 TengenLiveAdvisor 100% 一致。
+        """
+        packets = [
+            # T1 start（无予兆）
+            {"ts": "2026-12-29T15:55:00+08:00", "raid_id": "777002", "kind": "start", "path": "/rest/multiraid/start.json", "request": {}, "response": _sample_start_json(raid_id="777002", turn=1, hp=6_000_000_000)},
+            # T1 主动技伤 175.27M
+            {
+                "ts": "2026-12-29T15:55:05+08:00",
+                "raid_id": "777002",
+                "kind": "ability",
+                "path": "/rest/multiraid/ability_result.json",
+                "request": {"raid_id": "777002", "ability_id": "101", "ability_character_num": "0"},
+                "response": {
+                    "scenario": [
+                        {"cmd": "ability", "name": "主1", "num": 0},
+                        {"cmd": "damage", "to": "boss", "color": "6", "list": [{"value": 175_270_000, "color": "6"}]},
+                    ],
+                    "status": {"turn": 1},
+                },
+            },
+            # T1 Attack -> T2 出土 FC（技伤侧）
+            {
+                "ts": "2026-12-29T15:55:10+08:00",
+                "raid_id": "777002",
+                "kind": "attack",
+                "path": "/rest/multiraid/normal_attack_result.json",
+                "request": {"raid_id": "777002"},
+                "response": {
+                    "scenario": [
+                        {"cmd": "turn", "mode": "boss"},
+                        {"cmd": "boss_gauge", "pos": 0, "hp": 5_820_000_000, "hpmax": 6_000_000_000},
+                    ],
+                    "status": {
+                        "turn": 2,
+                        "special_skill_indicate": [{"interrupt_display_text": ["フェイタルチェイン"]}],
+                    },
+                },
+            },
+            # T2 start（技伤侧土FC，175.27M % 50M = 25.27M）
+            {"ts": "2026-12-29T15:55:12+08:00", "raid_id": "777002", "kind": "start", "path": "/rest/multiraid/start.json", "request": {}, "response": _sample_start_json(raid_id="777002", turn=2, hp=5_820_000_000, omens=["フェイタルチェイン"])},
+            # T2 Guard 硬吃（技伤侧暂停且无反击，eff_skill=0）-> T3 出满豆 2000w
+            {
+                "ts": "2026-12-29T15:55:15+08:00",
+                "raid_id": "777002",
+                "kind": "attack",
+                "path": "/rest/multiraid/normal_attack_result.json",
+                "request": {"raid_id": "777002"},
+                "response": {
+                    "scenario": [
+                        {"cmd": "turn", "mode": "boss"},
+                        {"cmd": "super", "from": "boss"},
+                        {"cmd": "boss_gauge", "pos": 0, "hp": 5_820_000_000, "hpmax": 6_000_000_000},
+                    ],
+                    "status": {
+                        "turn": 3,
+                        "special_skill_indicate": [{"interrupt_display_text": ["20,000,000ダメージ"]}],
+                    },
+                },
+            },
+            # T3 start（满豆 2000w，不暂停技伤；此时余数应为 25.27M）
+            {"ts": "2026-12-29T15:55:18+08:00", "raid_id": "777002", "kind": "start", "path": "/rest/multiraid/start.json", "request": {}, "response": _sample_start_json(raid_id="777002", turn=3, hp=5_820_000_000, omens=["20,000,000ダメージ"])},
+            # T3 主动技伤 22.94M + 奥义 11M -> 25.27M + 22.94M = 48.21M < 50M -> T4 无试炼
+            {
+                "ts": "2026-12-29T15:55:20+08:00",
+                "raid_id": "777002",
+                "kind": "ability",
+                "path": "/rest/multiraid/ability_result.json",
+                "request": {"raid_id": "777002", "ability_id": "101", "ability_character_num": "0"},
+                "response": {
+                    "scenario": [
+                        {"cmd": "ability", "name": "主1", "num": 0},
+                        {"cmd": "damage", "to": "boss", "color": "6", "list": [{"value": 22_940_000, "color": "6"}]},
+                        {"cmd": "special_skill_interrupt"},
+                    ],
+                    "status": {"turn": 3},
+                },
+            },
+            {
+                "ts": "2026-12-29T15:55:25+08:00",
+                "raid_id": "777002",
+                "kind": "attack",
+                "path": "/rest/multiraid/normal_attack_result.json",
+                "request": {"raid_id": "777002"},
+                "response": {
+                    "scenario": [
+                        {"cmd": "special_npc", "num": 1, "list": [{"damage": [{"value": 11_000_000}]}]},
+                        {"cmd": "turn", "mode": "boss"},
+                        {"cmd": "boss_gauge", "pos": 0, "hp": 5_786_000_000, "hpmax": 6_000_000_000},
+                    ],
+                    "status": {"turn": 4, "special_skill_indicate": []},
+                },
+            },
+            # T4 start（无予兆；此时余数应为 48.21M）
+            {"ts": "2026-12-29T15:55:28+08:00", "raid_id": "777002", "kind": "start", "path": "/rest/multiraid/start.json", "request": {}, "response": _sample_start_json(raid_id="777002", turn=4, hp=5_786_000_000, omens=[])},
+            # T4 再补 7.17M 技伤 -> 48.21M + 7.17M = 55.38M >= 50M -> T5 触发土FC！
+            {
+                "ts": "2026-12-29T15:55:30+08:00",
+                "raid_id": "777002",
+                "kind": "ability",
+                "path": "/rest/multiraid/ability_result.json",
+                "request": {"raid_id": "777002", "ability_id": "202", "ability_character_num": "1"},
+                "response": {
+                    "scenario": [
+                        {"cmd": "ability", "name": "暗牛2", "num": 1},
+                        {"cmd": "damage", "to": "boss", "color": "6", "list": [{"value": 7_170_000, "color": "6"}]},
+                    ],
+                    "status": {"turn": 4},
+                },
+            },
+            {
+                "ts": "2026-12-29T15:55:35+08:00",
+                "raid_id": "777002",
+                "kind": "attack",
+                "path": "/rest/multiraid/normal_attack_result.json",
+                "request": {"raid_id": "777002"},
+                "response": {
+                    "scenario": [
+                        {"cmd": "turn", "mode": "boss"},
+                        {"cmd": "boss_gauge", "pos": 0, "hp": 5_778_000_000, "hpmax": 6_000_000_000},
+                    ],
+                    "status": {
+                        "turn": 5,
+                        "special_skill_indicate": [{"interrupt_display_text": ["フェイタルチェイン"]}],
+                    },
+                },
+            },
+            # T5 start（触发土FC，55.38M % 50M = 5.38M）
+            {"ts": "2026-12-29T15:55:38+08:00", "raid_id": "777002", "kind": "start", "path": "/rest/multiraid/start.json", "request": {}, "response": _sample_start_json(raid_id="777002", turn=5, hp=5_778_000_000, omens=["フェイタルチェイン"])},
+        ]
+
+        rep = build_battle_report(packets)
+        t50 = rep["tengen_50m_summary"]
+        self.assertEqual(t50["model"], "mod50m")
+        self.assertEqual(t50["yunciat_cap90m_hits"], 4)
+        self.assertEqual(t50["yunciat_cap90m_total"], 4)
+
+        turns = rep["turns"]
+        self.assertEqual(turns[0]["tengen_50m"]["yunciat_cap90m"]["skill"], 175_270_000)
+        self.assertEqual(turns[1]["tengen_50m"]["yunciat_cap90m"]["skill"], 25_270_000)
+        self.assertEqual(turns[2]["tengen_50m"]["yunciat_cap90m"]["skill"], 48_210_000)
+        self.assertEqual(turns[2]["tengen_50m"]["yunciat_cap90m"]["predict_next"], "ct_or_none")
+        self.assertEqual(turns[3]["tengen_50m"]["yunciat_cap90m"]["skill"], 55_380_000)
+        self.assertEqual(turns[3]["tengen_50m"]["yunciat_cap90m"]["predict_next"], "skill")
+        self.assertEqual(turns[4]["tengen_50m"]["yunciat_cap90m"]["skill"], 5_380_000)
+
+        # 实时状态机 TengenLiveAdvisor 必须与离线引擎 100% 同步
+        adv = TengenLiveAdvisor()
+        start_snaps: dict[int, dict] = {}
+        for pkt in packets:
+            snap = adv.feed_packet(pkt["kind"], pkt["request"], pkt["response"], ts=pkt["ts"])
+            if pkt["kind"] == "start":
+                start_snaps[snap["turn"]] = snap
+        self.assertEqual(start_snaps[2]["hidden_gauges"]["skill"], 25_270_000)
+        self.assertEqual(start_snaps[3]["hidden_gauges"]["skill"], 25_270_000)
+        self.assertEqual(start_snaps[4]["hidden_gauges"]["skill"], 48_210_000)
+        self.assertEqual(start_snaps[4]["hidden_gauges"]["skill_rem"], 1_790_000)
+        self.assertEqual(start_snaps[5]["hidden_gauges"]["skill"], 5_380_000)
 
     def test_faa0_time_limit_gauge_in_summary_md(self) -> None:
         packets = [
@@ -906,7 +1069,7 @@ class TestBattleTelemetryPure(unittest.TestCase):
         adv_dbl = TengenLiveAdvisor()
         st_dbl = _make_zosimos_start(15, "Lv325 六竜の「朱」と「翠」", ["奥義5回"], fc=90, mc_s2_cd=0)
         st_dbl["boss"]["param"][0]["hp"] = 3_516_000_000  # 58.6%
-        st_dbl["boss"]["param"][0]["condition"]["buff"] = [{"status": "7636_1_1"}, {"status": "7636_4_1"}, {"status": "7637_1_5"}]
+        st_dbl["boss"]["param"][0]["condition"]["buff"] = [{"status": "7636_1_1"}, {"status": "7636_4_2"}, {"status": "7637_1_5"}]
         st_dbl["player"]["param"][0]["condition"]["buff"] = [{"status": "6107"}, {"status": "653210"}]
         st_dbl["player"]["param"][1]["recast"] = 100
         st_dbl["player"]["param"][2].update({"recast": 100, "condition": {"buff": [{"status": "3418"}, {"status": "7928_4"}], "debuff": []}})

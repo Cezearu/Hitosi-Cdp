@@ -230,23 +230,31 @@ class RaidDbV2Tests(unittest.TestCase):
 
     def test_event_route_auto_capture_banner_sniffing_merge_and_flat_collection(self) -> None:
         """验证活动路由上下文归档、Banner 零开销嗅探、未知前缀合并学习、扁平自建合集与安全删除。"""
-        # 1. 进入新一期战货 #event/treasureraid180 -> 嗅探 Banner -> 跳入选召页 980641
+        # 1. 进入新一期战货 #event/treasureraid180 -> 嗅探 Banner（含杂图与重复 start 变体） -> 跳入选召页 980641
         self.db.on_hash_changed("#quest/index", "#event/treasureraid180")
+        b_sr = "https://prd-game-a-granbluefantasy.akamaized.net/assets/img_low/sp/event/treasureraid180/assets/other/sr_banner.png"
+        b_proud = "https://prd-game-a-granbluefantasy.akamaized.net/assets/img_low/sp/event/treasureraid180/assets/other/98060/banner_proud.png"
+        b_hell = "https://prd-game-a-granbluefantasy.akamaized.net/assets/img_low/sp/event/treasureraid180/assets/other/banner_hell.png"
         b_multi = "https://prd-game-a-granbluefantasy.akamaized.net/assets/img_low/sp/event/treasureraid180/assets/other/98063/banner_multi.png"
         b_start = "https://prd-game-a-granbluefantasy.akamaized.net/assets/img_low/sp/banner/events/treasureraid180/banner_event_start_1.png"
-        self.db.on_asset_url(b_start)
-        self.db.on_asset_url(b_multi)
+        b_start_dup = "https://prd-game-a-granbluefantasy.akamaized.net/assets/img_low/sp/banner/events/treasureraid180/banner_event_start_12.png"
+        for u in (b_sr, b_proud, b_hell, b_multi, b_start, b_start_dup):
+            self.db.on_asset_url(u)
         self.db.on_hash_changed("#event/treasureraid180", "#quest/supporter/980641/1")
 
         ed180 = self.db.get_edition("treasureraid180")
         self.assertIsNotNone(ed180)
         assert ed180 is not None
-        self.assertEqual(ed180.banner_url, b_multi)
-        self.assertIn(b_start, ed180.candidate_banners)
+        self.assertEqual(ed180.banner_url, b_start)
+        self.assertEqual(ed180.candidate_banners, [b_multi, b_start])
+        tr_coll = self.db.get_collection("treasureraid")
+        assert tr_coll is not None
+        self.assertEqual(tr_coll.banner_url, b_start)
         q641 = self.db.get("980641")
         assert q641 is not None
         self.assertEqual(q641.scope, "event")
         self.assertEqual(q641.edition_id, "treasureraid180")
+        self.assertEqual(q641.difficulty_tag, "HL")
 
         # 2. 遇到未知前缀 #event/subjugation008 -> 自动新建待整理项 -> 合并进神灭战(terra)并自动学会新前缀
         self.db.on_hash_changed("#quest/index", "#event/subjugation008")
@@ -559,6 +567,115 @@ class RaidDbV2Tests(unittest.TestCase):
         self.assertEqual(q3.scope, "event")
         self.assertEqual(q3.collection_id, "terra")
         self.assertEqual(q3.chapter_name, "神滅戦 Lv150")
+
+    def test_treasureraid_top_content_supporter_meta_sanitization_and_no_leak(self) -> None:
+        """验证战货主页批量收录、选召页未开打补全名/AP、防木人/转世串台、以及启动时历史脏数据自愈。"""
+        from urllib.parse import quote
+
+        # 1. 战货主页 /treasureraid180/top/content/newindex 批量收录 VH/EX/HL + 难度标签
+        top_html = (
+            '<div class="btn-quest" data-quest-id="981721" data-chapter-name="色なき厄災" data-ap="20"></div>'
+            '<div class="btn-quest" data-quest-id="981731" data-chapter-name="島に満ちる厄の元凶" data-ap="30"></div>'
+            '<div class="btn-quest" data-quest-id="981741" data-chapter-name="島に満ちる厄の元凶ＨＬ" data-ap="40"></div>'
+        )
+        self.db.on_api_json(
+            ApiJsonEvent(
+                url="https://game.granbluefantasy.jp/treasureraid180/top/content/newindex",
+                path="/treasureraid180/top/content/newindex",
+                request_data=None,
+                response_data={"data": quote(top_html)},
+            )
+        )
+        for qid, cname, ap, diff in (
+            ("981721", "色なき厄災", 20, "VH·门票"),
+            ("981731", "島に満ちる厄の元凶", 30, "EX"),
+            ("981741", "島に満ちる厄の元凶ＨＬ", 40, "HL"),
+        ):
+            e = self.db.get(qid)
+            assert e is not None
+            self.assertEqual(e.edition_id, "treasureraid180")
+            self.assertEqual(e.chapter_name, cname)
+            self.assertEqual(e.ap, ap)
+            self.assertEqual(e.difficulty_tag, diff)
+
+        # 2. 直接点进选召页（未开打）仍凭 /quest/content/supporter HTML 补全副本名和 AP，不留空壳
+        db_sup = RaidCatalog(self.tmp_dir / "raid_catalog_sup.json", logger=self.log)
+        db_sup.on_hash_changed("#event/treasureraid180", "#quest/supporter/981741/1/0/10691")
+        sup_html = '<div class="txt-quest-title">島に満ちる厄の元凶ＨＬ</div><div class="prt-ap">消費AP 40</div>'
+        db_sup.on_api_json(
+            ApiJsonEvent(
+                url="https://game.granbluefantasy.jp/quest/content/supporter/981741/1/0/10691",
+                path="/quest/content/supporter/981741/1/0/10691",
+                request_data=None,
+                response_data={"data": quote(sup_html), "option": {"back_link": "#event/treasureraid180"}},
+            )
+        )
+        q_hl = db_sup.get("981741")
+        assert q_hl is not None
+        self.assertEqual(q_hl.chapter_name, "島に満ちる厄の元凶ＨＬ")
+        self.assertEqual(q_hl.ap, 40)
+        self.assertEqual(q_hl.edition_id, "treasureraid180")
+        self.assertEqual(q_hl.difficulty_tag, "HL")
+
+        # 3. 活跃活动上下文中进入木人(/17)、转世(800xxx)、常驻多人(30xxxx)绝不串台进活动期
+        db_sup.on_hash_changed("#event/treasureraid180", "#quest/supporter/990071/17")
+        q_dummy = db_sup.get("990071")
+        assert q_dummy is not None
+        self.assertEqual(q_dummy.scope, "unclassified")
+        db_sup.on_hash_changed("#quest/index", "#event/godslayer")
+        db_sup.on_battle_start(
+            BattleStartEvent(
+                url="https://game.granbluefantasy.jp/rest/raid/start.json",
+                raid_id="99",
+                quest_id="800271",
+                boss_name="Lv90 ザ・ムーン",
+                boss_img_id="8101913",
+                raw={},
+            )
+        )
+        q_arc = db_sup.get("800271")
+        assert q_arc is not None
+        self.assertEqual(q_arc.scope, "unclassified")
+
+        # 4. 启动自愈：清洗 18 张重复 start Banner + 杂图 + 大类封面落后 + 漏标难度 + 历史串台
+        dirty_path = self.tmp_dir / "dirty_v2.json"
+        b179 = "https://prd-game-a-granbluefantasy.akamaized.net/assets/img_low/sp/banner/events/treasureraid179/banner_event_start_4.png"
+        b180_2 = "https://prd-game-a-granbluefantasy.akamaized.net/assets/img_low/sp/banner/events/treasureraid180/banner_event_start_2.png"
+        b180_5 = "https://prd-game-a-granbluefantasy.akamaized.net/assets/img_low/sp/banner/events/treasureraid180/banner_event_start_5.png"
+        b180_sr = "https://prd-game-a-granbluefantasy.akamaized.net/assets/img_low/sp/event/treasureraid180/assets/other/sr_banner.png"
+        b180_multi = "https://prd-game-a-granbluefantasy.akamaized.net/assets/img_low/sp/event/treasureraid180/assets/other/98173/banner_multi.png"
+        dirty_payload = {
+            "version": 2,
+            "extra_default_seeded": True,
+            "groups": [],
+            "collections": [
+                {"collection_id": "treasureraid", "name": "月末战货", "mode": "editions", "hash_prefixes": ["treasureraid"], "banner_url": b179, "banner_locked": False, "order": 10},
+                {"collection_id": "terra", "name": "神灭战", "mode": "editions", "hash_prefixes": ["godslayer"], "banner_url": "", "banner_locked": False, "order": 40},
+                {"collection_id": "auto_revival", "name": "年年岁岁", "mode": "editions", "hash_prefixes": ["revival"], "banner_url": "", "banner_locked": False, "order": 60, "auto_discovered": False},
+            ],
+            "editions": [
+                {"edition_id": "treasureraid179", "collection_id": "treasureraid", "edition_no": 179, "title": "月末战货 #179", "banner_url": b179, "candidate_banners": [b179], "banner_locked": True},
+                {"edition_id": "treasureraid180", "collection_id": "treasureraid", "edition_no": 180, "title": "月末战货 #180", "banner_url": b180_2, "candidate_banners": [b180_sr, b180_multi, b180_2, b180_5], "banner_locked": True},
+                {"edition_id": "revival017", "collection_id": "auto_revival", "edition_no": 17, "title": "新活动: revival #17", "banner_url": "", "candidate_banners": [], "banner_locked": False},
+            ],
+            "raids": [
+                {"quest_id": "981721", "chapter_name": "色なき厄災", "scope": "event", "category": "event", "collection_id": "treasureraid", "edition_id": "treasureraid180", "difficulty_tag": "", "sources": ["game_api"]},
+                {"quest_id": "990071", "chapter_name": "オールド・木人", "scope": "event", "category": "event", "collection_id": "terra", "edition_id": "godslayer1", "host_url": "#quest/supporter/990071/17", "sources": ["game_api"]},
+                {"quest_id": "800271", "chapter_name": "", "boss_names": ["Lv90 ザ・ムーン"], "scope": "event", "category": "event", "collection_id": "terra", "edition_id": "godslayer1", "sources": ["game_battle"]},
+            ],
+        }
+        dirty_path.write_text(json.dumps(dirty_payload, ensure_ascii=False), encoding="utf-8")
+        cleaned_db = RaidCatalog(dirty_path, logger=self.log)
+        tr_c = cleaned_db.get_collection("treasureraid")
+        ed_180 = cleaned_db.get_edition("treasureraid180")
+        ed_rev = cleaned_db.get_edition("revival017")
+        assert tr_c is not None and ed_180 is not None and ed_rev is not None
+        self.assertEqual(tr_c.banner_url, b180_2)
+        self.assertEqual(ed_180.candidate_banners, [b180_2, b180_multi])
+        self.assertEqual(ed_rev.title, "年年岁岁 #17")
+        self.assertEqual(cleaned_db.get("981721").difficulty_tag, "VH·门票")  # type: ignore[union-attr]
+        self.assertEqual(cleaned_db.get("990071").scope, "unclassified")  # type: ignore[union-attr]
+        self.assertEqual(cleaned_db.get("800271").scope, "unclassified")  # type: ignore[union-attr]
 
 
 if __name__ == "__main__":

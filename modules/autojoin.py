@@ -1296,19 +1296,19 @@ class AutoJoinModule:
             self._exit_repair_mode(reason=f"Boss已击败({source})", mark_wiped=False, return_to_assist=False)
 
         cur_id = self.extract_raid_id(cur_hash)
-        # 若河道已开启且处于多人战斗页，即使由用户手动点进也认领本场战斗的回河道动作
+        # 仅在确实由 AutoJoin 抢入/认领的场次上回河道；未触发 AutoJoin 抢本（如手动/天元自发）绝不抢跳
         if not self.auto_return_pending:
-            if "#raid_multi/" not in cur_hash or not cur_id:
+            if not (cur_id and self._is_raid_owned(cur_id)):
                 return
-            self._mark_raid_owned(cur_id)
             self.cycle_raid_id = cur_id
         elif self.cycle_raid_id and cur_id and cur_id != self.cycle_raid_id:
+            if not self._is_raid_owned(cur_id):
+                return
             self.log.debug(
                 "AutoJoin",
-                f"raidId 不匹配 ({cur_id} != {self.cycle_raid_id})，放弃旧循环并认领当前场",
+                f"raidId 不匹配 ({cur_id} != {self.cycle_raid_id})，切换到已归属场次",
             )
             self.cycle_raid_id = cur_id
-            self._mark_raid_owned(cur_id)
 
         self._schedule_battle_return(cur_id=cur_id or self.cycle_raid_id, source=source)
 

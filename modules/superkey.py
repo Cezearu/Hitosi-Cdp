@@ -656,6 +656,10 @@ class SuperKeyModule:
         self._timer_lock = threading.Lock()
         self._timer_deadline: float | None = None
         self._timer_paused_remaining_s: float | None = None
+        self.last_started_at: float | None = None
+        self.last_stopped_at: float | None = None
+        self.last_stop_reason: str = ""
+        self.last_mode: str = "attack"
 
         # 自动胜利信独立状态（不依赖 SuperKey 启动 / 不依赖河道加入总开关，按 raid_id 防重复）
         self._cheer_lock = threading.Lock()
@@ -712,6 +716,36 @@ class SuperKeyModule:
         with self._timer_lock:
             self._timer_deadline = time.monotonic() + secs
             self._timer_paused_remaining_s = None
+
+    def set_timer_respecting_pause(self, minutes: float) -> float:
+        """设定定时倒计时；若当前正因自发插播而冻结，则同步更新冻结剩余时长。"""
+        secs = max(60.0, float(minutes) * 60.0)
+        with self._timer_lock:
+            if self._timer_paused_remaining_s is not None:
+                self._timer_paused_remaining_s = secs
+                self._timer_deadline = None
+            else:
+                self._timer_deadline = time.monotonic() + secs
+                self._timer_paused_remaining_s = None
+        return secs
+
+    def adjust_timer(self, delta_minutes: float) -> float:
+        """在当前剩余定时上增减分钟数（最小保底 1 分钟，不意外瞬间归零）。"""
+        delta_s = float(delta_minutes) * 60.0
+        now = time.monotonic()
+        with self._timer_lock:
+            if self._timer_paused_remaining_s is not None:
+                new_rem = max(60.0, self._timer_paused_remaining_s + delta_s)
+                self._timer_paused_remaining_s = new_rem
+                return new_rem
+            if self._timer_deadline is not None:
+                cur_rem = max(0.0, self._timer_deadline - now)
+                new_rem = max(60.0, cur_rem + delta_s)
+                self._timer_deadline = now + new_rem
+                return new_rem
+            new_rem = max(60.0, delta_s)
+            self._timer_deadline = now + new_rem
+            return new_rem
 
     def clear_timer(self) -> None:
         with self._timer_lock:
@@ -1052,6 +1086,8 @@ class SuperKeyModule:
     def start(self, mode: str = "attack") -> None:
         self._clear_drain_state()
         self.mode = "full" if mode == "full" else "attack"
+        self.last_mode = self.mode
+        self.last_started_at = time.time()
         self._stop_flag = False
         self.enabled = True
         self.log.info("SuperKey", f"启动监控（兜底：{'FULL' if self.mode == 'full' else '攻擊'}）")
@@ -1078,6 +1114,10 @@ class SuperKeyModule:
         if ctx is not None and ctx.state == BattleCtx.READY_TAP:
             ctx.state = BattleCtx.FIGHTING if ctx.acted else BattleCtx.LOADING
             ctx.tap_started_at = None
+        if was:
+            self.last_stopped_at = time.time()
+            self.last_stop_reason = reason or "手动停止"
+            self.last_mode = self.mode
         if was and reason:
             self.log.info("SuperKey", f"已停止（{reason}）")
 

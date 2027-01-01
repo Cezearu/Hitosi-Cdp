@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
 from core.battle_telemetry import DeckCache
 from core.mobile_sync_server import (
     MobileSyncServer,
+    ingest_mobile_upload,
     resolve_default_tls_paths,
 )
 
@@ -207,6 +208,49 @@ class TestMobileSyncServer(unittest.TestCase):
 
             lines = [ln for ln in (rec_dir / "raw_packets.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual(len(lines), 2)
+
+    def test_pc_longer_record_takes_precedence_over_shorter_mobile_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records_dir = root / "records"
+            dc = DeckCache(root / "deck_cache.json")
+            pc_dir = records_dir / "20270101_212636_47714317953_Lv325_tengen"
+            pc_dir.mkdir(parents=True, exist_ok=True)
+            pc_lines = [
+                json.dumps({"seq": i + 1, "ts": f"2027-01-01T21:26:{i:02d}+08:00", "kind": "start" if i == 0 else "ability", "raid_id": "47714317953", "request": {"n": i}, "response": {"turn": i + 1}})
+                for i in range(10)
+            ]
+            (pc_dir / "raw_packets.jsonl").write_text("\n".join(pc_lines) + "\n", encoding="utf-8")
+            (pc_dir / "meta.json").write_text(
+                json.dumps({"raid_id": "47714317953", "raid_kind": "tengen", "boss_name": "Lv325 六竜の「碧」と「金」"}),
+                encoding="utf-8",
+            )
+            (pc_dir / "battle_report.json").write_text(
+                json.dumps({"meta": {"raid_kind": "tengen", "boss_name": "Lv325 六竜の「碧」と「金」", "total_turns": 35, "result": "win"}}),
+                encoding="utf-8",
+            )
+
+            mobile_payload = {
+                "raid_id": "47714317953",
+                "quest_id": "305491",
+                "raid_kind": "tengen",
+                "source": "skyleap",
+                "packets": [
+                    {"seq": 1, "ts": "2027-01-01T21:40:20+08:00", "kind": "start", "raid_id": "47714317953", "response": {"turn": 35}},
+                    {"seq": 2, "ts": "2027-01-01T21:40:22+08:00", "kind": "attack", "raid_id": "47714317953", "response": {"turn": 35}},
+                ],
+            }
+            res = ingest_mobile_upload(records_dir, dc, mobile_payload)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res.get("skipped"))
+            self.assertEqual(res.get("skip_reason"), "pc_record_longer")
+            self.assertEqual(res["packets_added"], 0)
+            self.assertEqual(res["total_packets"], 10)
+            self.assertEqual(res["total_turns"], 35)
+            after_lines = [ln for ln in (pc_dir / "raw_packets.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(after_lines), 10)
+            meta_after = json.loads((pc_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertNotEqual(meta_after.get("source"), "skyleap")
 
 
 if __name__ == "__main__":

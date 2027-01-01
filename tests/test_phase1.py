@@ -83,16 +83,19 @@ class Phase1Tests(unittest.TestCase):
         import datetime
         log_dir = Path(self._tmp.name) / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        old1 = log_dir / "hitosi_20261201.log"
-        old2 = log_dir / "hitosi_20261201.log.1"
-        recent = log_dir / "hitosi_20261222.log"
+        today = datetime.date.today()
+        old_tag = (today - datetime.timedelta(days=23)).strftime("%Y%m%d")
+        recent_tag = (today - datetime.timedelta(days=2)).strftime("%Y%m%d")
+        today_tag = today.strftime("%Y%m%d")
+        old1 = log_dir / f"hitosi_{old_tag}.log"
+        old2 = log_dir / f"hitosi_{old_tag}.log.1"
+        recent = log_dir / f"hitosi_{recent_tag}.log"
         unrelated = log_dir / "other.log"
         for f in (old1, old2, recent, unrelated):
             f.write_text("x\n", encoding="utf-8")
-        today_file = log_dir / "hitosi_20261224.log"
+        today_file = log_dir / f"hitosi_{today_tag}.log"
         bus = LogBus(log_file=today_file, retention_days=7)
-        removed = bus.cleanup_old_logs(today=datetime.date(2026, 12, 24))
-        # old1 & old2 may already have been pruned at __init__ when system date >= 2026-12-09
+        removed = bus.cleanup_old_logs(today=today)
         self.assertFalse(old1.exists())
         self.assertFalse(old2.exists())
         self.assertTrue(recent.exists())

@@ -67,6 +67,9 @@ _TRIAL_PROBE_KEY_RE = re.compile(r"trial|lobby|room|practice|mode|type|free|ap|q
 # 白名单路径前缀/子串：只解析和拉取业务真正需要的 JSON，极低开销
 _WATCH_SUBSTRINGS = (
     "/rest/",
+    "/top/content/newindex",
+    "/top/content/index",
+    "/user/content/index",
     "/quest/quest_data",
     "/quest/content/supporter",
     "/quest/create_quest",
@@ -80,6 +83,9 @@ _WATCH_SUBSTRINGS = (
     "/party/save_calculate_setting",
     "/result/",
     "/resultmulti/",
+    "/chat/",
+    "/news/news_list/",
+    "/news/news_detail/",
 )
 
 
@@ -781,7 +787,12 @@ class NetworkBus:
                 parsed = json.loads(raw_body)
             except ValueError:
                 return
-            if not isinstance(parsed, dict):
+            if isinstance(parsed, list):
+                if "/news/news_detail/" in path or "/news/news_list/" in path:
+                    parsed = {"items": parsed}
+                else:
+                    return
+            elif not isinstance(parsed, dict):
                 return
             data = parsed
 

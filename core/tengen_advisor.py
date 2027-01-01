@@ -4,8 +4,8 @@
   1. 与 raw_packets.jsonl 100% 同构的流式状态机（TengenLiveAdvisor.feed_packet）：
      在线实时推理与离线历史录像回测共用同一套确定性代码，保证零偏差；
   2. 后台隐形数据全追踪：
-     - 奥义 / 技伤 5000w 累积槽（YunCiaT 假说：特动期暂停、A前解/吃特动后恢复、减 5000w、9000w 上限），
-       并对「暗牛3反击炮吃特动」灰区单独标注预警；
+     - 奥义 / 技伤 5000w 累积槽（YunCiaT 余数模型：特动期暂停、A前解/吃特动后恢复、触发按 %5000w 取余），
+       并对「暗牛3反击炮近 5000w 边界」灰区单独标注预警；
      - Boss 六龙龙气（7636_x_y）、坩埚（7637_1_lv）与 13 层红线、40% 六龙真玉（7667_1~6）、
        光轮（7637_2_lv）与光轮活性（7696_x / 6 技封预警）；
      - 暗书起源法师我方状态：妮娅期(T1~T8) / 0妈期(T9+)、主角2动(6107)、主角暗刻印(65321~10)、
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,8 @@ from .battle_telemetry import (
     load_raw_packets_jsonl,
     parse_scenario_packet,
 )
+from .tengen_actions import TurnPlan, validate_turn_plan
+from .tengen_planner import build_tengen_turn_plan
 
 __all__ = [
     "TengenLiveAdvisor",
@@ -111,7 +114,6 @@ def _extract_debuff_codes(cond: Any) -> set[str]:
 class TengenLiveAdvisor:
     """天元前/后全流程本地实时状态机 + 双分支 What-If 打法优化器。"""
 
-    CAP_50M = 90_000_000
     THRESH_50M = 50_000_000
 
     def __init__(self) -> None:
@@ -127,6 +129,11 @@ class TengenLiveAdvisor:
         self.boss_ct: int = 3
         self.boss_ct_max: int = 3
         self.is_trial_multi: bool = False
+        self.battle_id: str = ""
+        self.is_host: bool = False
+        self.member_count: int = 1
+        self.raid_timer_s: int = -1
+        self.raid_timer_sync_mono: float = 0.0
 
         self.omen_text: str = ""
         self.omen_info: dict[str, str] = {"category": "none", "code": "", "label": ""}
@@ -144,6 +151,24 @@ class TengenLiveAdvisor:
         self.hp_triggers_seen: set[int] = set()  # 90, 70, 50
         self.crucible_at_40: int = 0
         self.pearls_seen_ts: str = ""
+        self.pearls_seen_monotonic: float = 0.0
+        self.backup_sent: bool = False
+        self.summon_enable: bool = True
+        self.chat_temp_claimed: bool = False
+        self.stamp_sent: bool = False
+        self.turn_guard_positions: set[int] = set()
+        self.turn_guard_unavailable_positions: set[int] = set()
+        self.turn_guard_status_positions: set[int] = set()
+        self.turn_halo_sealed: bool = False
+        self.rei_linked_override: bool | None = None
+        self.turn_rei_unlinked: bool = False
+        self.turn_rei_unlinked_from_oro: bool = False
+        self.allow_backup_at_40: bool = False
+        self.last_pkt_kind: str = ""
+        self.last_pkt_ability_id: str = ""
+        self.last_pkt_summon_id: str = ""
+        self.last_pkt_has_steal_attack: bool = False
+        self.last_attack_had_ougi: bool = False
 
         # 5000w 双轨状态（回合初已扣减后的基准 + 本回合已产生有效增量）
         self.y_ougi: int = 0
@@ -170,6 +195,8 @@ class TengenLiveAdvisor:
         self.supporter_id: str = ""
         self.is_dark_zosimos: bool = False
         self.triple_zero_used_black: bool = False
+        self.oro_summon_used: bool = False
+        self.chatra_s1_casts: int = 0
         self.last_advice: dict[str, Any] = {}
 
     # ---------------- packet ingestion ----------------
@@ -186,16 +213,109 @@ class TengenLiveAdvisor:
         req = request if isinstance(request, dict) else {}
         res = response if isinstance(response, dict) else {}
         k = str(kind or "")
+        self.last_pkt_kind = k
+        self.last_pkt_ability_id = str(req.get("ability_id") or "") if k == "ability" else ""
+        self.last_pkt_summon_id = str(req.get("summon_id") or "") if k == "summon" else ""
+        self.last_pkt_has_steal_attack = False
 
         if k == "start":
             self._ingest_start(res, ts=ts)
         elif k == "special_skill_setting":
             self.special_skill_flag = _safe_int(req.get("value"), 1)
+        elif k == "guard_setting":
+            self._ingest_guard_setting(req, res)
+        elif k == "stamp":
+            self.stamp_sent = True
+            self.chat_temp_claimed = True
+            if res.get("temporary") and isinstance(res["temporary"], dict):
+                self.pot_large = _safe_int(res["temporary"].get("large"), self.pot_large)
+        elif k == "assist":
+            self.backup_sent = True
         elif k in ("ability", "summon", "fc", "temporary", "event_temporary", "recovery", "attack"):
             self._ingest_action(k, req, res, ts=ts)
 
         self.last_advice = self.compute_advice()
         return self.last_advice
+
+    def _ingest_guard_setting(self, req: dict[str, Any], res: dict[str, Any]) -> None:
+        gs = res.get("guard_status")
+        if isinstance(gs, dict):
+            # 单人 guard_setting 回包仅含被点击的单个槽位（如 {'5': {...}}），必须增量合并而非覆盖全队，
+            # 否则连点两个单人 Guard（如先时龙后 0 妈）会清空前一槽位并引发 Guard 无限 F5 死循环！
+            alive_cnt = sum(1 for p in self.party if p.get("alive", True))
+            replace_all = bool(req.get("is_all")) or (alive_cnt >= 2 and len(gs) >= alive_cnt)
+            if replace_all:
+                active: set[int] = set()
+                unavail: set[int] = set()
+                seen_pos: set[int] = set()
+                for k_str, entry in gs.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    pos = _safe_int(entry.get("target_num"), _safe_int(k_str, -1))
+                    if pos < 0:
+                        continue
+                    seen_pos.add(pos)
+                    if _safe_int(entry.get("is_guard_status"), 0) == 1:
+                        active.add(pos)
+                    if _safe_int(entry.get("is_guard_unavailable"), 0) == 1:
+                        unavail.add(pos)
+                self.turn_guard_positions = active
+                self.turn_guard_unavailable_positions = unavail
+                self.turn_guard_status_positions = seen_pos
+                return
+            for k_str, entry in gs.items():
+                if not isinstance(entry, dict):
+                    continue
+                pos = _safe_int(entry.get("target_num"), _safe_int(k_str, -1))
+                if pos < 0:
+                    continue
+                if "is_guard_status" in entry:
+                    if _safe_int(entry.get("is_guard_status"), 0) == 1:
+                        self.turn_guard_positions.add(pos)
+                    else:
+                        self.turn_guard_positions.discard(pos)
+                if "is_guard_unavailable" in entry:
+                    if _safe_int(entry.get("is_guard_unavailable"), 0) == 1:
+                        self.turn_guard_unavailable_positions.add(pos)
+                    else:
+                        self.turn_guard_unavailable_positions.discard(pos)
+                    self.turn_guard_status_positions.add(pos)
+            return
+        if isinstance(gs, list):
+            for entry in gs:
+                if not isinstance(entry, dict):
+                    continue
+                pos = _safe_int(entry.get("target_num"), -1)
+                if pos < 0:
+                    continue
+                if _safe_int(entry.get("is_guard_status"), 0) == 1:
+                    self.turn_guard_positions.add(pos)
+                elif "is_guard_status" in entry:
+                    self.turn_guard_positions.discard(pos)
+                if _safe_int(entry.get("is_guard_unavailable"), 0) == 1:
+                    self.turn_guard_unavailable_positions.add(pos)
+                    self.turn_guard_status_positions.add(pos)
+                elif "is_guard_unavailable" in entry:
+                    self.turn_guard_unavailable_positions.discard(pos)
+                    self.turn_guard_status_positions.add(pos)
+            return
+        if req.get("is_all"):
+            alive_pos = {
+                int(p.get("pos") or 0)
+                for p in self.party
+                if p.get("alive", True) and int(p.get("pos") or 0) not in self.turn_guard_unavailable_positions
+            }
+            if alive_pos and alive_pos.issubset(self.turn_guard_positions):
+                self.turn_guard_positions.clear()
+            else:
+                self.turn_guard_positions = alive_pos
+        elif req.get("target_num") is not None:
+            tpos = _safe_int(req.get("target_num"), -1)
+            if tpos >= 0:
+                if tpos in self.turn_guard_positions:
+                    self.turn_guard_positions.discard(tpos)
+                else:
+                    self.turn_guard_positions.add(tpos)
 
     def _begin_new_turn_if_needed(self, new_turn: int, omen_text: str, hp_pct: float) -> None:
         if new_turn != self.turn or not self.initialized:
@@ -203,6 +323,14 @@ class TengenLiveAdvisor:
             self.turn_has_acted = False
             self.turn_cleared_pre_atk = False
             self.turn_cast_abilities = []
+            self.summon_enable = True
+            self.turn_guard_positions.clear()
+            self.turn_guard_unavailable_positions.clear()
+            self.turn_guard_status_positions.clear()
+            self.turn_halo_sealed = False
+            self.rei_linked_override = None
+            self.turn_rei_unlinked = False
+            self.turn_rei_unlinked_from_oro = False
             self.cur_ougi_all = 0
             self.cur_skill_all = 0
             self.cur_ougi_after = 0
@@ -230,9 +358,9 @@ class TengenLiveAdvisor:
 
         if deduct_50m and hp_pct > 40.0:
             if cat == "ougi":
-                self.y_ougi = max(0, self.y_ougi - self.THRESH_50M)
+                self.y_ougi %= self.THRESH_50M
             elif cat == "skill":
-                self.y_skill = max(0, self.y_skill - self.THRESH_50M)
+                self.y_skill %= self.THRESH_50M
 
     def _ingest_start(self, res: dict[str, Any], *, ts: str = "") -> None:
         b_params = (res.get("boss") or {}).get("param") or []
@@ -264,6 +392,19 @@ class TengenLiveAdvisor:
         self.boss_ct = _safe_int(b0.get("recast"), self.boss_ct)
         self.boss_ct_max = _safe_int(b0.get("recastmax"), self.boss_ct_max)
         self.is_trial_multi = bool(res.get("is_trial_multi", self.is_trial_multi))
+        tw = res.get("twitter")
+        if isinstance(tw, dict) and tw.get("battle_id"):
+            self.battle_id = str(tw.get("battle_id") or "").strip()
+        if "is_host" in res:
+            self.is_host = bool(res.get("is_host"))
+        members = res.get("multi_raid_member_info")
+        if isinstance(members, list) and members:
+            self.member_count = len(members)
+        if res.get("timer") is not None:
+            t_val = _safe_int(res.get("timer"), -1)
+            if t_val >= 0:
+                self.raid_timer_s = t_val
+                self.raid_timer_sync_mono = time.monotonic()
         self.tengen_state = extract_tengen_boss_state(self.boss_name, b_cond)
         self.boss_debuffs = _extract_debuff_codes(b_cond)
         cur_pair = str(self.tengen_state.get("pair") or "")
@@ -272,8 +413,21 @@ class TengenLiveAdvisor:
 
         if self.tengen_state.get("crucible_lv"):
             self.crucible_at_40 = max(self.crucible_at_40, int(self.tengen_state["crucible_lv"]))
-        if self.tengen_state.get("pearls") and not self.pearls_seen_ts and ts:
-            self.pearls_seen_ts = ts
+        if self.tengen_state.get("pearls"):
+            if not self.pearls_seen_ts and ts:
+                self.pearls_seen_ts = ts
+            if self.pearls_seen_monotonic <= 0.0:
+                self.pearls_seen_monotonic = time.monotonic()
+
+        if "summon_enable" in res:
+            self.summon_enable = bool(_safe_int(res.get("summon_enable"), 1))
+        if "chat_temporary_flag" in res:
+            claimed = bool(_safe_int(res.get("chat_temporary_flag"), 0))
+            self.chat_temp_claimed = claimed
+            if claimed:
+                self.stamp_sent = True
+        if isinstance(res.get("guard_status"), (dict, list)):
+            self._ingest_guard_setting({}, res)
 
         if res.get("chain_burst_gauge") is not None:
             self.fc_gauge = _safe_int(res.get("chain_burst_gauge"), self.fc_gauge)
@@ -291,6 +445,17 @@ class TengenLiveAdvisor:
         self._update_abilities_from_raw(res.get("ability"))
         self._update_party_from_start(res)
         self._update_summons_from_start(res)
+
+        # 用服务器权威 guard_status 同步 0妈1 真实绑定态（防主角3/时龙召的 6107 误判 rei_linked）
+        rei_start = next((p for p in self.party if p.get("name") == "レイ" and p.get("alive", True)), None)
+        if rei_start is not None:
+            rpos_start = _safe_int(rei_start.get("pos"), -1)
+            if rpos_start >= 0 and rpos_start in self.turn_guard_status_positions:
+                self.rei_linked_override = rpos_start in self.turn_guard_unavailable_positions
+            elif (not was_init) or (tno != self.turn):
+                self.rei_linked_override = None
+        else:
+            self.rei_linked_override = None
 
         if not was_init:
             self.initialized = True
@@ -355,6 +520,9 @@ class TengenLiveAdvisor:
         params = (res.get("player") or {}).get("param") or []
         party: list[dict[str, Any]] = []
         all_names: set[str] = set()
+        start_guard_active: set[int] = set()
+        start_guard_unavail: set[int] = set()
+        start_guard_seen: set[int] = set()
         for pp in params:
             if isinstance(pp, dict) and pp.get("name"):
                 all_names.add(clean_gbf_text(pp.get("name")))
@@ -367,6 +535,12 @@ class TengenLiveAdvisor:
                 cond = pp.get("condition") if isinstance(pp.get("condition"), dict) else {}
                 buffs = [str(b.get("status") or "") for b in (cond.get("buff") or []) if isinstance(b, dict) and b.get("status")]
                 debuffs = [str(b.get("status") or "") for b in (cond.get("debuff") or []) if isinstance(b, dict) and b.get("status")]
+                if "is_guard_status" in pp or "is_guard_unavailable" in pp:
+                    start_guard_seen.add(pos)
+                    if _safe_int(pp.get("is_guard_status"), 0) == 1:
+                        start_guard_active.add(pos)
+                    if _safe_int(pp.get("is_guard_unavailable"), 0) == 1:
+                        start_guard_unavail.add(pos)
                 pid_full = str(pp.get("pid") or "")
                 party.append({
                     "pos": pos,
@@ -383,6 +557,15 @@ class TengenLiveAdvisor:
                     "skills": self.abilities_by_pos.get(pos, []),
                 })
         self.party = party
+        # start.json 的权威 guard 字段在 player.param[pos] 中（顶层无 guard_status），F5 必须回填防死锁
+        if start_guard_seen:
+            self.turn_guard_positions = start_guard_active
+            self.turn_guard_unavailable_positions = start_guard_unavail
+            self.turn_guard_status_positions = start_guard_seen
+        # 若存活前排全员持有 1111（アビリティ封印 / 吃光轮第 6 技不可回复封技），同步标记本回合全队封技
+        alive_front = [p for p in party if p.get("alive", True) and int(p.get("hp") or 0) > 0 and str(p.get("name") or "") != "ティコ"]
+        if alive_front and all("1111" in (p.get("debuffs") or []) for p in alive_front):
+            self.turn_halo_sealed = True
         # 若角色 debuffs 中已无 6111(TA DOWN 累积)，同步清零计数
         for p in party:
             nm = str(p.get("name") or "")
@@ -407,11 +590,19 @@ class TengenLiveAdvisor:
             for idx, s in enumerate(raw_sum):
                 if not isinstance(s, dict):
                     continue
+                sid = str(s.get("id") or "")
+                sname = clean_gbf_text(s.get("name"))
+                rc = _safe_int(s.get("recast"), 99)
+                once_flg = bool(s.get("special_once_flag"))
+                if (sid == "2040433000" or sname == "オロロジャイア") and rc >= 90000:
+                    self.oro_summon_used = True
                 sums.append({
                     "slot": idx + 1,
-                    "id": str(s.get("id") or ""),
-                    "name": clean_gbf_text(s.get("name")),
-                    "recast": _safe_int(s.get("recast"), 0),
+                    "id": sid,
+                    "name": sname,
+                    "recast": rc,
+                    "special_once_flag": once_flg,
+                    "is_quick": bool(s.get("is_quick_summon") or s.get("is_quick")),
                 })
             self.summons = sums
         sup = res.get("supporter")
@@ -429,6 +620,7 @@ class TengenLiveAdvisor:
         self.turn_has_acted = True
 
         if kind == "summon":
+            self.summon_enable = False
             for st in res.get("scenario") or []:
                 if isinstance(st, dict) and st.get("cmd") == "summon":
                     skind = str(st.get("kind") or "")
@@ -439,11 +631,38 @@ class TengenLiveAdvisor:
                     # 黑翼强制解除予兆全场仅限 1 次，使用后变回白翼且不再具有强解效果
                     if "2040425000_01_b" in skind or sname == "パラダイス・ロスト":
                         self.triple_zero_used_black = True
-        elif kind == "ability":
-            for st in res.get("scenario") or []:
+                    # 时龙石（2040433000 / 因果継ぐ咆哮）再召喚不可，施放后立即永久标记已用
+                    if "2040433000" in skind or "因果継ぐ咆哮" in sname:
+                        self.oro_summon_used = True
+        rei_s1_cast = False
+        was_rei_linked_before_ab = False
+        was_rei_linked_to_oro_before_ab = False
+        if kind == "ability":
+            scen_ab = res.get("scenario") or []
+            for st in scen_ab:
                 if isinstance(st, dict) and st.get("cmd") == "ability" and st.get("name"):
-                    self.turn_cast_abilities.append(str(st["name"]).strip())
+                    ab_nm = str(st["name"]).strip()
+                    self.turn_cast_abilities.append(ab_nm)
+                    if "三思九丑" in ab_nm:
+                        self.chatra_s1_casts += 1
+                    if "阿頼耶識" in ab_nm:
+                        rei_s1_cast = True
+                        mc0 = self.party[0] if self.party else None
+                        prev_mc_6107 = "6107" in ((mc0.get("buffs") or []) if mc0 else [])
+                        oro_pre = next((p for p in self.party if p.get("name") == "オロロジャイア" and p.get("alive", True)), None)
+                        prev_oro_6107 = "6107" in ((oro_pre.get("buffs") or []) if oro_pre else [])
+                        rei_pre = next((p for p in self.party if p.get("name") == "レイ" and p.get("alive", True)), None)
+                        if self.rei_linked_override is not None:
+                            was_rei_linked_before_ab = bool(self.rei_linked_override)
+                        else:
+                            was_rei_linked_before_ab = bool(rei_pre is not None and (prev_mc_6107 or prev_oro_6107))
+                        was_rei_linked_to_oro_before_ab = bool(was_rei_linked_before_ab and prev_oro_6107 and not prev_mc_6107)
                     break
+            # 标记本技能是否包含我方偷跑普攻（如暗牛1第3次起带双人偷跑，用于自动跳过超长动画）
+            self.last_pkt_has_steal_attack = any(
+                isinstance(st, dict) and st.get("cmd") == "attack" and st.get("from") == "player"
+                for st in scen_ab
+            )
 
         # 实时同步玩家侧 condition(buff/debuff)、奥义槽 recast 与光5技 6111(TA DOWN 累积) 计数
         for st in res.get("scenario") or []:
@@ -454,6 +673,59 @@ class TengenLiveAdvisor:
                 sl = _safe_int(st.get("pos"), -1)
                 if 0 <= sl < len(self.party) and st.get("value") is not None:
                     self.party[sl]["ca"] = _safe_int(st.get("value"), self.party[sl].get("ca", 0))
+            elif cmd == "damage" and st.get("to") == "player":
+                raw_dmg_list = st.get("list")
+                dmg_items: list[dict[str, Any]] = []
+                if isinstance(raw_dmg_list, list):
+                    for grp in raw_dmg_list:
+                        if isinstance(grp, list):
+                            dmg_items.extend(x for x in grp if isinstance(x, dict))
+                        elif isinstance(grp, dict):
+                            dmg_items.append(grp)
+                elif isinstance(raw_dmg_list, dict):
+                    for grp in raw_dmg_list.values():
+                        if isinstance(grp, list):
+                            dmg_items.extend(x for x in grp if isinstance(x, dict))
+                        elif isinstance(grp, dict):
+                            dmg_items.append(grp)
+                for it in dmg_items:
+                    sl = _safe_int(it.get("pos"), -1)
+                    if 0 <= sl < len(self.party):
+                        hpmax = max(1, _safe_int(self.party[sl].get("hpmax"), 1))
+                        if it.get("hp") is not None:
+                            new_hp = max(0, _safe_int(it.get("hp"), self.party[sl].get("hp", 0)))
+                        else:
+                            new_hp = max(0, _safe_int(self.party[sl].get("hp"), 0) - _safe_int(it.get("value"), 0))
+                        self.party[sl]["hp"] = new_hp
+                        self.party[sl]["hp_pct"] = int(new_hp * 100 // hpmax)
+            elif cmd == "heal" and st.get("to") == "player":
+                for it in (st.get("list") or []):
+                    if not isinstance(it, dict):
+                        continue
+                    sl = _safe_int(it.get("pos"), -1)
+                    if 0 <= sl < len(self.party):
+                        hpmax = max(1, _safe_int(self.party[sl].get("hpmax"), 1))
+                        if it.get("hp") is not None:
+                            new_hp = max(0, _safe_int(it.get("hp"), self.party[sl].get("hp", 0)))
+                        else:
+                            new_hp = min(hpmax, _safe_int(self.party[sl].get("hp"), 0) + _safe_int(it.get("value"), 0))
+                        self.party[sl]["hp"] = new_hp
+                        self.party[sl]["hp_pct"] = int(new_hp * 100 // hpmax)
+            elif cmd == "die" and st.get("to") == "player":
+                sl = _safe_int(st.get("pos"), -1)
+                if 0 <= sl < len(self.party):
+                    self.party[sl]["alive"] = False
+                    self.party[sl]["hp"] = 0
+                    self.party[sl]["hp_pct"] = 0
+            elif cmd == "resurrection" and st.get("to") in (None, "", "player"):
+                sl = _safe_int(st.get("pos"), _safe_int(st.get("index"), -1))
+                if 0 <= sl < len(self.party):
+                    self.party[sl]["alive"] = True
+                    if st.get("hp") is not None:
+                        hpmax = max(1, _safe_int(self.party[sl].get("hpmax"), 1))
+                        new_hp = max(1, _safe_int(st.get("hp"), hpmax))
+                        self.party[sl]["hp"] = new_hp
+                        self.party[sl]["hp_pct"] = int(new_hp * 100 // hpmax)
             elif cmd == "condition" and st.get("to") == "player":
                 sl = _safe_int(st.get("pos"), -1)
                 if 0 <= sl < len(self.party):
@@ -472,6 +744,9 @@ class TengenLiveAdvisor:
                                 if isinstance(b, dict) and b.get("status")
                             ]
                             self.party[sl]["debuffs"] = dbs
+                            alive_now = [p for p in self.party if p.get("alive", True) and int(p.get("hp") or 0) > 0 and str(p.get("name") or "") != "ティコ"]
+                            if alive_now and all("1111" in (p.get("debuffs") or []) for p in alive_now):
+                                self.turn_halo_sealed = True
                             nm = str(self.party[sl].get("name") or "")
                             if nm and "6111" not in dbs and nm in self.ta_down_stacks:
                                 self.ta_down_stacks.pop(nm, None)
@@ -493,6 +768,26 @@ class TengenLiveAdvisor:
                                 if nm:
                                     self.ta_down_stacks[nm] = self.ta_down_stacks.get(nm, 0) + 1
                                     self.ta_down_sources.setdefault(nm, set()).add(ta_src)
+
+        if rei_s1_cast:
+            if isinstance(res.get("guard_status"), (dict, list)):
+                self._ingest_guard_setting({}, res)
+            rei_post = next((p for p in self.party if p.get("name") == "レイ" and p.get("alive", True)), None)
+            rpos_post = _safe_int(rei_post.get("pos"), -1) if rei_post is not None else -1
+            if isinstance(res.get("guard_status"), (dict, list)) and rpos_post >= 0 and rpos_post in self.turn_guard_status_positions:
+                new_linked = rpos_post in self.turn_guard_unavailable_positions
+            else:
+                new_linked = not was_rei_linked_before_ab
+            self.rei_linked_override = new_linked
+            if rpos_post >= 0:
+                if new_linked:
+                    self.turn_guard_unavailable_positions.add(rpos_post)
+                else:
+                    self.turn_guard_unavailable_positions.discard(rpos_post)
+            if was_rei_linked_before_ab and not new_linked:
+                self.turn_rei_unlinked = True
+                if was_rei_linked_to_oro_before_ab:
+                    self.turn_rei_unlinked_from_oro = True
 
         parsed = parse_scenario_packet(kind, res, omen_state=self.omen_state)
 
@@ -522,9 +817,15 @@ class TengenLiveAdvisor:
         if parsed["latest_boss_hp"] is not None:
             self.boss_hp = parsed["latest_boss_hp"]
             self.boss_hp_pct = round(self.boss_hp * 100.0 / max(1, self.boss_hpmax), 2)
+        prev_halo_lv = int(self.tengen_state.get("halo_lv") or 0)
+        prev_halo_act = int(self.tengen_state.get("halo_activity") or 0)
         if parsed["latest_boss_cond"] is not None:
             self.tengen_state = extract_tengen_boss_state(self.boss_name, parsed["latest_boss_cond"])
             self.boss_debuffs = _extract_debuff_codes(parsed["latest_boss_cond"])
+            new_halo_lv = int(self.tengen_state.get("halo_lv") or 0)
+            new_halo_act = int(self.tengen_state.get("halo_activity") or 0)
+            if kind == "ability" and prev_halo_act >= 5 and new_halo_act == 0 and new_halo_lv < prev_halo_lv:
+                self.turn_halo_sealed = True
         if parsed["status_fatal_chain"] >= 0:
             self.fc_gauge = parsed["status_fatal_chain"]
         if parsed["status_abilities"]:
@@ -545,6 +846,7 @@ class TengenLiveAdvisor:
 
         # Attack 结算：提交本回合 5000w 累积并进入下一回合！
         if kind == "attack":
+            self.last_attack_had_ougi = bool(d_all.get("ougi", 0) > 0)
             if req.get("lock") is not None:
                 self.special_skill_flag = _safe_int(req.get("lock"), self.special_skill_flag)
 
@@ -560,13 +862,13 @@ class TengenLiveAdvisor:
                     eff_o = self.cur_ougi_all
                     eff_s = self.cur_skill_all
 
-                self.y_ougi = min(self.CAP_50M, self.y_ougi + eff_o)
-                self.y_skill = min(self.CAP_50M, self.y_skill + eff_s)
-                # 暗牛 3 反击炮灰区标记（吃特动/清特动后靠反击炮把技伤推到 35M~68M 区间）
+                self.y_ougi += eff_o
+                self.y_skill += eff_s
+                # 暗牛 3 反击炮近 5000w 边界灰区标记（覆盖反击伤害波动与 4 处跨 80%/60% 切龙边界样本 37.2M~57.6M）
                 self.skill_grey_zone = (
                     cat == "skill"
                     and self.cur_counter_sk >= 15_000_000
-                    and 35_000_000 <= self.y_skill <= 68_000_000
+                    and 36_000_000 <= self.y_skill <= 58_000_000
                 )
 
             nxt_omens = parsed["status_next_omens"]
@@ -643,7 +945,12 @@ class TengenLiveAdvisor:
         oro = by_name.get("オロロジャイア")
 
         mc_double_strike = "6107" in mc_buffs
+        oro_double_strike = bool(oro and "6107" in set(oro.get("buffs") or []))
         rei_in_front = rei is not None and rei.get("alive", True)
+        rei_linked = bool(
+            rei_in_front
+            and (self.rei_linked_override if self.rei_linked_override is not None else (mc_double_strike or oro_double_strike))
+        )
         nia_in_front = nia is not None and nia.get("alive", True)
         phase_unit = "rei" if rei_in_front else ("nia" if nia_in_front else "other")
 
@@ -663,7 +970,7 @@ class TengenLiveAdvisor:
                     oro_karma = max(oro_karma, _safe_int(b.split("_")[-1], 0))
 
         def _skill_info(char_obj: dict[str, Any] | None, name_kw: str, fallback_slot: int = 0) -> tuple[bool, int]:
-            if not char_obj:
+            if not char_obj or not char_obj.get("alive", True) or int(char_obj.get("hp") or 0) <= 0:
                 return False, 99
             for sk in char_obj.get("skills") or []:
                 if name_kw and name_kw in sk.get("name", ""):
@@ -674,7 +981,8 @@ class TengenLiveAdvisor:
                         return bool(sk.get("usable")), _safe_int(sk.get("recast"), 99)
             return False, 99
 
-        mc_s1_ok, mc_s1_cd = _skill_info(mc, "エーテルブラスト", 1)
+        mc_s1_blast_ok, mc_s1_cd = _skill_info(mc, "エーテルブラスト", 0)
+        mc_s1_ok = mc_s1_blast_ok
         if not mc_s1_ok and mc:
             mc_s1_ok, mc_s1_cd = _skill_info(mc, "アセンダンス", 1)
         mc_s2_ok, mc_s2_cd = _skill_info(mc, "バースト", 2)
@@ -688,23 +996,43 @@ class TengenLiveAdvisor:
         ch_ca = _safe_int(chatra.get("ca"), 0) if chatra else 0
         oro_s1_ok, _ = _skill_info(oro, "ミスティカ", 1)
         oro_s2_ok, _ = _skill_info(oro, "イアム", 2)
-        oro_s3_ok, _ = _skill_info(oro, "カーザ", 3)
+        oro_s3_casa_ok, _ = _skill_info(oro, "カーザ", 0)
+        oro_s3_vincere_ok, _ = _skill_info(oro, "ヴィンケレ", 0)
+        oro_s3_ok = oro_s3_casa_ok or oro_s3_vincere_ok
         if not oro_s3_ok and oro:
-            oro_s3_ok, _ = _skill_info(oro, "ヴィンケレ", 3)
+            oro_s3_ok, _ = _skill_info(oro, "", 3)
+        nia_s1_ok, _ = _skill_info(nia, "死ト愛ノ世界", 1)
         nia_s2_ok, _ = _skill_info(nia, "愛シイ人", 2)
         nia_s3_ok, _ = _skill_info(nia, "終焉ノ愛", 3)
         rei_s1_ok, _ = _skill_info(rei, "阿頼耶識", 1)
         rei_s3_ok, rei_s3_cd = _skill_info(rei, "白眼視", 3)
+        rei_s4_ok, rei_s4_cd = _skill_info(rei, "天の逆手", 4)
 
-        # 统计当前可用的非 0CD 技能总数（用于光 5 技能判定）
+        # 统计当前可用的非 0CD 技能总数（用于光 5 技能判定），同时区分不含主角4大招的常规技与可被主角4刷新的冷却中红技数
         usable_skills_cnt = 0
+        usable_non_ult_skills_cnt = 0
+        red_skills_on_cd = 0
         for p in self.party:
+            if not p.get("alive", True):
+                continue
             for sk in p.get("skills") or []:
+                sname = str(sk.get("name") or "")
                 if sk.get("usable"):
-                    # 0 妈 S1 0CD 不计入光 5 技能
-                    if "阿頼耶識" in sk.get("name", ""):
+                    # 0 妈 S1(阿頼耶識) 0CD 不计入光 5 技能；0 妈 S2(解脱) 无存活后排完全无效且不进 CD；
+                    # 0 妈 S3(白眼視) 40% 前留给进 40%、S4(天の逆手) 属特殊跳 T 技，均不作常规凑数；
+                    # 时龙 3 变身分支(ヴィンケレ)与妮娅 1(死ト愛ノ世界＋)领域不计入常规技
+                    if "阿頼耶識" in sname or "解脱" in sname:
                         continue
                     usable_skills_cnt += 1
+                    if not any(
+                        ex in sname
+                        for ex in ("ゼノグロシア", "ヴィンケレ", "死ト愛ノ世界", "白眼視", "天の逆手")
+                    ):
+                        usable_non_ult_skills_cnt += 1
+                else:
+                    # 主角4 (エーテル・ゼノグロシア) 可立即刷新全队冷却中的红技（主1/主2/暗牛2/时龙2）
+                    if any(rk in sname for rk in ("エーテルブラスト", "バースト", "噴射水筒", "イアム")):
+                        red_skills_on_cd += 1
 
         # 统计「开奥义」时的链式充能奥义总数与逐人明细（前位每发奥义给后位 +10%，带哈迪斯 1074 时 +12%）
         mc_ougi_active = "1540" in mc_buffs
@@ -753,7 +1081,7 @@ class TengenLiveAdvisor:
                 gain_per_shot = 12 if ("1074" in pb or force_hades_1074) else 10
                 eff_ca = _safe_int(p.get("ca"), 0) + bonus_ca + shared_shots * gain_per_shot
                 # 0 妈套住主角时不行动（不打奥义）；但仍记录其若解绑后的预期奥义槽供诊断
-                if pname == "レイ" and mc_double_strike and not unlink_rei:
+                if pname == "レイ" and rei_linked and not unlink_rei:
                     rei_eff_ca = eff_ca
                     rei_gap = max(0, 100 - eff_ca)
                     continue
@@ -805,19 +1133,32 @@ class TengenLiveAdvisor:
         hades_main_ok = hades_main_cd == 0
         hades_sup_ok = hades_sup_cd == 0
         hades_ok = hades_main_ok or hades_sup_ok
-        luci_ok = any(s.get("name") == "ルシフェル" and s.get("recast", 99) == 0 for s in self.summons)
-        oro_summon_ok = any(s.get("name") == "オロロジャイア" and s.get("recast", 99) == 0 for s in self.summons)
-        sariel_ok = any(
-            (("サリエル" in str(s.get("name") or "") or str(s.get("id") or "") == "2040328000") and s.get("recast", 99) == 0)
+        luci_ok = any(
+            (s.get("name") == "ルシフェル" or str(s.get("id") or "") == "2040056000")
+            and s.get("recast", 99) == 0
             for s in self.summons
+        )
+        oro_summon_ok = (not self.oro_summon_used) and any(
+            (s.get("name") == "オロロジャイア" or str(s.get("id") or "") == "2040433000")
+            and s.get("recast", 99) == 0
+            for s in self.summons
+        )
+        sariel_ok = any(
+            (("サリエル" in str(s.get("name") or "") or str(s.get("id") or "") in ("2040327000", "2040328000")) and s.get("recast", 99) == 0)
+            for s in self.summons
+        )
+        mc_ascendance_active = any(b.startswith("7980") for b in mc_buffs)
+        mc_has_oro_s1 = ("7981" in mc_buffs) and any(
+            sk.get("usable") and ("アセンダンス" in str(sk.get("name") or "") or int(sk.get("slot") or 0) == 1)
+            for sk in ((mc.get("skills") or []) if mc else [])
         )
 
         ougi_now_detail = _calc_ougi_chain_detail()
-        ougi_unlink_now_detail = _calc_ougi_chain_detail(unlink_rei=rei_in_front and mc_double_strike)
+        ougi_unlink_now_detail = _calc_ougi_chain_detail(unlink_rei=rei_linked)
         ougi_with_s2_detail = _calc_ougi_chain_detail(assume_mc_s2=mc_s2_ok)
         ougi_potential_detail = _calc_ougi_chain_detail(
             assume_mc_s2=mc_s2_ok,
-            unlink_rei=rei_in_front and mc_double_strike,
+            unlink_rei=rei_linked,
             with_nia_s3=nia_in_front and nia_s3_ok,
         )
         ougi_with_refresh_keep_detail = _calc_ougi_chain_detail(
@@ -827,7 +1168,7 @@ class TengenLiveAdvisor:
         )
         ougi_with_refresh_detail = _calc_ougi_chain_detail(
             assume_mc_s2=True,
-            unlink_rei=rei_in_front and mc_double_strike,
+            unlink_rei=rei_linked,
             with_nia_s3=nia_in_front and nia_s3_ok,
         )
         ougi_with_sariel_now_detail = _calc_ougi_chain_detail(bonus_ca=30)
@@ -839,7 +1180,7 @@ class TengenLiveAdvisor:
         )
         ougi_with_sariel_detail = _calc_ougi_chain_detail(
             assume_mc_s2=mc_s2_ok or can_refresh_mc_s2,
-            unlink_rei=rei_in_front and mc_double_strike,
+            unlink_rei=rei_linked,
             with_nia_s3=nia_in_front and nia_s3_ok,
             bonus_ca=30,
         )
@@ -851,7 +1192,7 @@ class TengenLiveAdvisor:
         )
         ougi_with_hades_detail = _calc_ougi_chain_detail(
             assume_mc_s2=mc_s2_ok or can_refresh_mc_s2,
-            unlink_rei=rei_in_front and mc_double_strike,
+            unlink_rei=rei_linked,
             with_nia_s3=nia_in_front and nia_s3_ok,
             force_hades_1074=True,
         )
@@ -878,10 +1219,35 @@ class TengenLiveAdvisor:
         oro_hp = int(oro.get("hp") or 0) if oro else 0
         rei_hp = int(rei.get("hp") or 0) if rei else 0
         hades_1074_active = any("1074" in (p.get("buffs") or []) for p in alive_p)
+        # 根据当前可读 Buff/Debuff 组合动态推断主角 1 与终极技单发技伤（基于 37 场实机统计，无需读隐藏 Buff 数值）
+        has_boss_def_down = any(d in self.boss_debuffs for d in ("1441", "1436", "1437", "1438", "1439", "1440"))
+        has_suppl_1466 = any("1466" in (p.get("buffs") or []) for p in alive_p)
+        if self.turn == 1:
+            mc_s1_est_dmg = 16_000_000
+        elif self.boss_hp_pct <= 40.0:
+            mc_s1_est_dmg = 26_000_000
+        elif phase_unit == "rei":
+            mc_s1_est_dmg = 30_000_000
+        else:
+            mc_s1_est_dmg = 24_000_000
+        if mc_ascendance_active:
+            mc_s1_est_dmg += 3_000_000
+        if has_boss_def_down:
+            mc_s1_est_dmg += 2_000_000
+        if has_suppl_1466:
+            mc_s1_est_dmg += 2_000_000
+        mc_final_est_dmg = 84_000_000
+        if zosimos_cnt == 2:
+            mc_s1_est_dmg_total = mc_s1_est_dmg + 28_000_000
+            mc_final_est_dmg_total = mc_final_est_dmg + 28_000_000
+        else:
+            mc_s1_est_dmg_total = mc_s1_est_dmg
+            mc_final_est_dmg_total = mc_final_est_dmg
 
         return {
             "phase_unit": phase_unit,
             "mc_double_strike": mc_double_strike,
+            "oro_double_strike": oro_double_strike,
             "party_double_strike_cnt": party_double_strike_cnt,
             "mc_ougi_active": mc_ougi_active,
             "mc_double_ougi_active": mc_double_ougi_active,
@@ -890,35 +1256,52 @@ class TengenLiveAdvisor:
             "zosimos_cnt": zosimos_cnt,
             "mc_s1_transformed": "3403" in mc_buffs,
             "mc_s1_ok": mc_s1_ok,
+            "mc_s1_blast_ok": mc_s1_blast_ok,
+            "mc_s1_est_dmg": mc_s1_est_dmg_total,
+            "mc_final_est_dmg": mc_final_est_dmg_total,
             "mc_s2_ok": mc_s2_ok,
             "mc_s2_cd": mc_s2_cd,
             "mc_s3_ok": mc_s3_ok,
             "mc_s4_ok": mc_s4_ok,
             "mc_ult_ok": mc_ult_ok,
             "mc_final_ok": mc_final_ok,
+            "usable_non_ult_skills_cnt": usable_non_ult_skills_cnt,
+            "red_skills_on_cd": red_skills_on_cd,
+            "mc_ascendance_active": mc_ascendance_active,
+            "mc_has_oro_s1": mc_has_oro_s1,
             "mc_has_block": "6083" in mc_buffs,
-            "chatra_counter_active": ("3229" in all_buffs or "3230" in all_buffs),
+            "chatra_counter_active": (
+                "3229" in all_buffs
+                or "3230" in all_buffs
+                or any("猛夢丑" in nm for nm in self.turn_cast_abilities)
+            ),
             "ch_s1_ok": ch_s1_ok,
+            "chatra_s1_casts": self.chatra_s1_casts,
+            "ch_s1_has_steal_turn": self.chatra_s1_casts >= 2,
             "ch_s2_ok": ch_s2_ok,
             "ch_s3_ok": ch_s3_ok,
             "ch_s3_cd": ch_s3_cd,
             "ch_ca": ch_ca,
-            "oro_s1_active": "3280" in all_buffs,
+            "oro_s1_active": ("3280" in all_buffs or any("ミスティカ" in nm for nm in self.turn_cast_abilities)),
             "oro_s1_ok": oro_s1_ok,
             "oro_s2_ok": oro_s2_ok,
             "oro_s3_ok": oro_s3_ok,
+            "oro_s3_casa_ok": oro_s3_casa_ok and oro_karma < 4,
             "oro_karma": oro_karma,
-            "oro_ult_ready": oro_karma >= 4 and oro_s3_ok,
+            "oro_ult_ready": oro_s3_vincere_ok or (oro_karma >= 4 and oro_s3_ok),
             "nia_in_front": nia_in_front,
             "nia_tokens": nia_tokens,
             "nia_has_ta": nia_has_ta,
+            "nia_s1_ok": nia_s1_ok,
             "nia_s2_ok": nia_s2_ok,
             "nia_s3_ok": nia_s3_ok,
             "rei_in_front": rei_in_front,
-            "rei_linked": rei_in_front and mc_double_strike,
+            "rei_linked": rei_linked,
             "rei_s1_ok": rei_s1_ok,
             "rei_s3_ok": rei_s3_ok,
             "rei_s3_cd": rei_s3_cd,
+            "rei_s4_ok": rei_s4_ok,
+            "rei_s4_cd": rei_s4_cd,
             "s000_state": s000_state,
             "s000_recast": s000_recast,
             "s000_black_available": s000_black_available,
@@ -1008,9 +1391,16 @@ class TengenLiveAdvisor:
             est_drop_pct = 3.2 if is_rei else 2.8
             est_hits = 65 if is_rei else 60
             est_2m = 36 if is_rei else 30
-            est_db = 10 if is_rei else 7
+            has_light_bar = "光" in (self.tengen_state.get("barriers") or [])
+            est_db = 10 if (is_rei or pf["mc_double_strike"]) else 7
+            safe_db = (6 if has_light_bar else 9) if (is_rei or pf["mc_double_strike"]) else (4 if has_light_bar else 6)
             est_ta = max(0, 4 - min(4, ougis))
-            est_fc_gain = min(100, ougis * 20)
+            # 实包校准（#2 T19 4奥=+50%、T32/T35 2奥=+23%、5奥≈+60%）：0妈期/40%后按实测阶梯估算，避免高估成 20%/奥
+            if is_rei or self.boss_hp_pct <= 40.0:
+                _fc_tbl = (0, 10, 23, 36, 50, 60)
+                est_fc_gain = _fc_tbl[ougis] if ougis < len(_fc_tbl) else min(100, 60 + (ougis - 5) * 10)
+            else:
+                est_fc_gain = min(100, ougis * 20)
             est_dispels = 1 if pf["oro_s1_active"] else 0
         else:
             ougis = 0
@@ -1024,9 +1414,29 @@ class TengenLiveAdvisor:
             else:
                 est_auto_sk = 67_000_000
             est_drop_pct = 3.1 if is_rei else 2.0
+            # 实测 33 场校准：主角持有时龙1 5T Buff (7980_1..7) 时，0妈期每回合多打 +0.45% HP、妮娅期 +0.27% HP
+            if pf.get("mc_ascendance_active"):
+                est_drop_pct = round(est_drop_pct + (0.45 if is_rei else 0.27), 2)
             est_hits = 95 if is_rei else 78
             est_2m = 40 if is_rei else 22
-            est_db = 14 if is_rei else 7
+            # 基于来源 + 光障壁实测命中分布的动态弱体预算（180+ 回合校准）：
+            # 主角每动 = 天元小精灵 6属防DOWN + 时龙1(3280)追发イアム 1攻DOWN；暗牛TA追发噴射水筒 +1
+            # 无光障壁(含仅暗障壁)：mc2 p10=12~13 / med=14~15，p2>=3 min=14，mc1 p10=7~8
+            # 光障壁(3218)在场：命中率明显下降，mc2 min=7 / med=11，mc1 p10=4
+            mc_acts = 2 if pf["mc_double_strike"] else 1
+            raw_db_attempts = mc_acts * (6 + (1 if pf["oro_s1_active"] else 0)) + 1
+            has_light_bar = "光" in (self.tengen_state.get("barriers") or [])
+            if has_light_bar:
+                est_db = max(4, int(round(raw_db_attempts * 0.67)))
+                safe_db = max(3, int(raw_db_attempts * 0.48))  # mc2(15)->7, mc1(8)->3~4
+            else:
+                est_db = max(6, raw_db_attempts - (1 if mc_acts >= 2 else 0))
+                if pf.get("party_double_strike_cnt", 0) >= 3:
+                    safe_db = max(10, raw_db_attempts - 1)  # 14
+                elif mc_acts >= 2:
+                    safe_db = max(10, raw_db_attempts - 3)  # 15->12 (仅暗障壁 p10=12, min=10)
+                else:
+                    safe_db = max(5, raw_db_attempts - 1)   # 8->7
             if pf.get("party_double_strike_cnt", 0) >= 3:
                 est_ta = 7
             elif pf["mc_double_strike"] or not pf["nia_in_front"] or pf["nia_has_ta"]:
@@ -1068,8 +1478,13 @@ class TengenLiveAdvisor:
             clear_status = f"需A前再按{need}技"
         elif code == "SKILL_10DB":
             need = rem or 10
-            will_clear = est_db >= need
-            clear_status = f"✓ 稳解(约{est_db}DB)" if will_clear else f"✕ 仅约{est_db}/{need}DB(需补弱体)"
+            will_clear = safe_db >= need
+            if will_clear:
+                clear_status = f"✓ 稳解(保底{safe_db}/均{est_db}DB)"
+            elif est_db >= need:
+                clear_status = f"⚠ 障壁波动(保底{safe_db}/均{est_db}/{need}DB)"
+            else:
+                clear_status = f"✕ 仅约{safe_db}~{est_db}/{need}DB(需补弱体)"
         elif code == "SKILL_5OUGI":
             need = rem or 5
             will_clear = ougis >= need
@@ -1129,6 +1544,8 @@ class TengenLiveAdvisor:
                 "proj_ougi_rem": 0,
                 "proj_skill_rem": 0,
                 "est_fc_after": min(100, self.fc_gauge + est_fc_gain),
+                "est_db": est_db,
+                "safe_db": safe_db,
             }
 
         # 前 60% 精确 5000w 推演
@@ -1147,9 +1564,9 @@ class TengenLiveAdvisor:
             add_o = self.cur_ougi_all + est_ougi_dmg
             add_s = self.cur_skill_all + est_auto_sk + counter_add
 
-        proj_o = min(self.CAP_50M, self.y_ougi + add_o)
-        proj_s = min(self.CAP_50M, self.y_skill + add_s)
-        grey = bool(counter_add > 0 and cat == "skill" and 35_000_000 <= proj_s <= 68_000_000)
+        proj_o = self.y_ougi + add_o
+        proj_s = self.y_skill + add_s
+        grey = bool(counter_add > 0 and cat == "skill" and 36_000_000 <= proj_s <= 58_000_000)
 
         # 确定下回合对应龙对的予兆名
         _, ougi_lbl, _, skill_lbl = _PAIR_OMENS.get(pair, ("", "奥义侧试炼", "", "技伤侧试炼"))
@@ -1183,6 +1600,8 @@ class TengenLiveAdvisor:
             "proj_ougi_rem": max(0, self.THRESH_50M - proj_o),
             "proj_skill_rem": max(0, self.THRESH_50M - proj_s),
             "est_fc_after": min(100, self.fc_gauge + est_fc_gain),
+            "est_db": est_db,
+            "safe_db": safe_db,
         }
 
     # ---------------- burst push & Boss damage / lethality forecast ----------------
@@ -1222,16 +1641,25 @@ class TengenLiveAdvisor:
 
         # 按性价比收集当前可用加速技能（数据来自 9 场实机统计，6000w = 1.0% HP）
         candidates: list[tuple[str, float]] = []
-        if pf["ch_s1_ok"]:
+        if pf["ch_s1_ok"] and pf.get("ch_s1_has_steal_turn"):
             candidates.append(("暗牛1(偷跑)", 1.7))
         if pf["mc_s3_ok"] and pf["mc_crests"] >= 10:
             candidates.append(("主角3(刻印10再攻)", 1.5))
         elif pf["mc_s3_ok"]:
             candidates.append(("主角3(追击)", 0.6))
         if pf["mc_final_ok"]:
-            candidates.append(("主角终极技", 1.2))
-        if pf["mc_s1_ok"]:
-            candidates.append(("主角1", 0.55))
+            candidates.append(("主角终极技", round(pf.get("mc_final_est_dmg", 84_000_000) / 60_000_000, 2)))
+        if pf["mc_s1_blast_ok"]:
+            candidates.append(("主角1", round(pf.get("mc_s1_est_dmg", 28_000_000) / 60_000_000, 2)))
+        if (
+            self.turn >= 6
+            and self.summon_enable
+            and pf["oro_summon_ok"]
+            and not pf.get("mc_ascendance_active")
+        ):
+            # 实测校准：交时龙石+主角1(アセンダンス・ブルー5T)当回合 0妈期 +1.35% HP / 妮娅期(附再攻击) +2.05% HP，且后续 4T 持续 +0.45%/T
+            oro_gain = 1.35 if pf["mc_double_strike"] else 2.05
+            candidates.append(("召时龙+主角1(5T爆发)", oro_gain))
         if pf["ch_s2_ok"]:
             candidates.append(("暗牛2", 0.25))
         if pf["oro_s2_ok"]:
@@ -1314,8 +1742,9 @@ class TengenLiveAdvisor:
             est_p01 = 44_000 if has_blk else 58_000
             est_p23 = 120_000 if no_atk_down else 100_000
 
-        # 4. 15%~0% 斩杀段
+        # 4. 15%~0% 斩杀段（固定顺序试炼，与当前血量无关）
         elif self.boss_hp_pct <= 15.0:
+            has_1010 = any(d.startswith("1010_") for d in self.boss_debuffs)
             if will_eat_super:
                 f15_lbl = "15%锁血FC" if code == "SKILL_FC" else (self.omen_info["label"] or "特动")
                 threat_label = f"15%后硬吃{f15_lbl}"
@@ -1323,19 +1752,38 @@ class TengenLiveAdvisor:
                 est_p23 = 150_000
             else:
                 threat_label = "15%后普攻"
-                est_p01 = 22_000
-                est_p23 = 30_000
+                if has_1010:
+                    est_p01 = 20_000 + halo * 300
+                    est_p23 = 24_000 + halo * 400
+                elif no_atk_down:
+                    est_p01 = 26_000 + halo * 400
+                    est_p23 = 34_000 + halo * 500
+                else:
+                    est_p01 = 23_000 + halo * 350
+                    est_p23 = 29_000 + halo * 500
+                if has_blk:
+                    est_p01 = int(est_p01 * 0.85)
 
-        # 5. 40%~15% 常规光轮阶段
+        # 5. 40%~15% 常规光轮阶段（按 43 场 32 样本实测校准：区分 1428 累攻 DOWN 与 1010 暗书降攻）
         elif self.boss_hp_pct < 40.0:
+            has_1010 = any(d.startswith("1010_") for d in self.boss_debuffs)
             if will_eat_super:
                 threat_label = f"40后硬吃{self.omen_info['label'] or '满豆'}"
                 est_p01 = 55_000
                 est_p23 = 85_000
             else:
                 threat_label = f"光轮Lv{halo}普攻"
-                est_p01 = int((22_000 + halo * 2_200) * (0.78 if has_blk else 1.0))
-                est_p23 = 38_000 + halo * 1_400
+                est_p01 = 22_000 + halo * 1_600
+                est_p23 = 0 if ch3 else (28_000 + halo * 1_400)
+                if no_atk_down:
+                    est_p01 += 5_000
+                    if not ch3:
+                        est_p23 += 9_000
+                if has_1010:
+                    est_p01 = int(est_p01 * 0.85)
+                    est_p23 = int(est_p23 * 0.85)
+                if has_blk:
+                    est_p01 = int(est_p01 * 0.78)
 
         # 6. 前 60%（100%~40%）
         else:
@@ -1471,9 +1919,12 @@ class TengenLiveAdvisor:
         # ---- 全局高优先级预警 ----
         if self.boss_hp_pct <= 40.0 and halo > 0:
             if activity >= 5:
-                warnings.append(f"🔴 光轮活性 {activity}/6！再按 1 个技能全队吃 2w 白字 + 下回合不可回复技封！")
+                plain_note = "主角/暗牛各吃 4w 白字(后排0伤)" if pf["chatra_counter_active"] else "全队吃 2w 白字"
+                warnings.append(
+                    f"🔴 光轮活性 {activity}/6！再按 1 技吃坩埚（{plain_note} + 当回合不可回复技封，光轮-1/活性清零；0妈1不计活性）"
+                )
             elif activity == 4:
-                warnings.append(f"🟡 光轮活性 {activity}/6，留好关键技能余量")
+                warnings.append(f"🟡 光轮活性 {activity}/6，留好关键技能余量或挑安全回合主动吃坩埚降层")
 
         if self.boss_hp_pct > 40.0:
             proj_cruc = crucible + sum(dragons.values())
@@ -1529,6 +1980,8 @@ class TengenLiveAdvisor:
                 tips.append("主角刻印10：大招/主角3再攻已就绪")
             if pf["oro_ult_ready"]:
                 tips.append("时龙3变身就绪：3-1刷主角全技(可急救主角2双奥) / 3-2主角3动(勿对主角用3-3)")
+            elif pf["oro_s3_casa_ok"] and self.turn >= 2:
+                tips.append("时龙3(カーザ・トラクト)就绪：全队暗属性技-1CD+累攻防，好了就放")
 
         # ---- 核心回合动作决策 ----
         ougi_mode = "关奥义"
@@ -1608,15 +2061,46 @@ class TengenLiveAdvisor:
                 ]
                 reason = "平 A 中解掉最后 TA 可跳过 Boss 攻击，避免顶着 極光の禍(+250%攻) 吃三连普攻秒 0妈"
             else:
-                headline = f"关奥义刷 TA 推进真玉试炼（剩 {need_ta}TA，余 {trial40_turns_left}T）"
-                if pf["ch_s1_ok"]:
-                    steps.append("暗牛1(累计3次带偷跑+2TA，注意勿在剩≤2TA时A前偷跑解完)")
-                if pf["mc_s3_ok"] and pf["mc_crests"] >= 10:
-                    steps.append("主角3(刻印10再攻)")
-                if pf["oro_ult_ready"] and need_ta >= 6:
-                    steps.append("可选 时龙3-2->主角(3动加速)")
-                steps.append("关奥义 A")
-                reason = f"单回合预计推进 {what_off['clear_status']}"
+                ta_turns_needed = (need_ta + 3) // 4
+                spare_turns = trial40_turns_left - ta_turns_needed
+                wait_one_turn_for_s2 = (
+                    (not pf["mc_s2_ok"])
+                    and (not pf["mc_ougi_active"])
+                    and pf["mc_s2_cd"] == 1
+                    and spare_turns >= 2
+                )
+                trial_ougi_fc_ready = (
+                    self.fc_gauge < 100
+                    and spare_turns >= 1
+                    and what_on["ougis"] >= 2
+                    and not wait_one_turn_for_s2
+                )
+                if trial_ougi_fc_ready:
+                    ougi_mode = "开奥义"
+                    est_o_cnt = what_on["ougis"] + (2 if (pf["mc_s2_ok"] and not pf["mc_ougi_active"]) else 0)
+                    _fc_tbl = (0, 10, 23, 36, 50, 60)
+                    est_gain = _fc_tbl[est_o_cnt] if est_o_cnt < len(_fc_tbl) else min(100, 60 + (est_o_cnt - 5) * 10)
+                    est_fc_now = min(100, self.fc_gauge + est_gain)
+                    headline = (
+                        f"真玉试炼空闲回合开奥义垫 FC（{self.fc_gauge}%→约{est_fc_now}%，剩 {need_ta}TA / 余 {trial40_turns_left}T）"
+                    )
+                    if pf["mc_s2_ok"] and not pf["mc_ougi_active"]:
+                        steps.append(f"主角2(バースト・リフレイン，配全队约{est_o_cnt}奥 +{est_gain}% FC)")
+                    steps.append("开奥义 A（先垫高 FC 方便 40% 后轻松凑满 100%，后续仍有充裕回合刷完 18TA）")
+                    reason = (
+                        f"试炼期 Boss 不攻击且余 {trial40_turns_left}T（刷完 {need_ta}TA 仅需 {ta_turns_needed}T），"
+                        "主角2 CD 不必硬等，趁机垫高 FC 减轻 40%~15% 攒 FC 压力"
+                    )
+                else:
+                    headline = f"关奥义刷 TA 推进真玉试炼（剩 {need_ta}TA，余 {trial40_turns_left}T）"
+                    if pf["ch_s1_ok"]:
+                        steps.append("暗牛1(累计3次带偷跑+2TA，注意勿在剩≤2TA时A前偷跑解完)")
+                    if pf["mc_s3_ok"] and pf["mc_crests"] >= 10:
+                        steps.append("主角3(刻印10再攻)")
+                    if pf["oro_ult_ready"] and trial40_turns_left <= 2 and need_ta > trial40_turns_left * 4:
+                        steps.append("紧急：时龙3-2->主角(3动抢最后TA，平时留给40%后！)")
+                    steps.append("关奥义 A")
+                    reason = f"单回合预计推进 {what_off['clear_status']}"
 
         # 分支 2.5：试炼已结束（含 A 前偷跑提前解完 / 提前解完后等满 5 分钟）但 極光の禍(+250%攻) 尚未消除！
         elif aurora_bane_attack_danger and (self.omen_state != "active" or not self.omen_text or cat == "trial40"):
@@ -1643,38 +2127,48 @@ class TengenLiveAdvisor:
             steps.append("本回合结束后 極光の禍/帳 自动消失，下回合恢复正常输出")
             reason = "A 前解除真玉试炼会立刻取消 Boss 无法攻击状态并清空 Boss 攻 DOWN，而 極光の禍(+250%攻) 要到回合末才消除"
 
-        # 分支 3：15% 斩杀段（HP <= 15%）
+        # 分支 3：15% 斩杀段（HP <= 15%，解除 15% 锁血后按固定回合顺序依次触发，与血量无关）
         elif self.boss_hp_pct <= 15.0:
             if code == "SKILL_FC":
                 ougi_mode = "关奥义"
-                next_hint = "下回合 2000w奥义有 000 黑翼可直接强解！" if pf["s000_black_ready"] else "留主角2给下回合2000w奥义"
+                next_hint = "下回合顺序1(2000w奥义)有 000 黑翼可直接强解！" if pf["s000_black_ready"] else "留主角2给下回合顺序1(2000w奥义)"
                 if self.omen_state == "ended":
                     headline = "15% 锁血 FC 已解除 ✓：关奥义猛打推进！"
                     steps = [f"关奥义 A 全力压血（{next_hint}）"]
                 else:
-                    headline = "15% 锁血：立刻交 FC 解除锁血！"
-                    if self.fc_gauge < 100:
+                    if self.fc_gauge >= 100:
+                        headline = "15% 锁血/顺序5 FC：立刻交 FC 解除！"
+                        steps = ["交 FC", f"关奥义 A（{next_hint}）"]
+                    elif pf["s000_black_ready"]:
+                        headline = f"15% 锁血缺 FC({self.fc_gauge}%)：立刻召 000 黑翼强解保命！"
+                        steps = ["召 000(黑翼强解跳过15%锁血FC)", "关奥义 A（下回合顺序1 2000w奥义用主角2+开奥义解）"]
+                    else:
+                        headline = "15% 锁血/顺序5 FC：缺 FC 无法解！"
                         will_eat_super = True
-                    steps = ["交 FC" if self.fc_gauge >= 100 else "🔴 无 FC！全员 Guard/暗牛3 硬扛", f"关奥义 A（{next_hint}）"]
-                reason = "15% 解除锁血后下回合固定为 2000万奥义"
+                        steps = ["🔴 无 FC 且无 000 黑翼！全员 Guard/暗牛3 硬扛", f"关奥义 A（{next_hint}）"]
+                reason = "15% 锁血解除后进入固定顺序试炼：2000w奥义 → 2000w技伤 → 10弱体 → 200w×10 → FC → 强制全灭"
             elif code == "FINAL_CA_2000W":
                 if self.omen_state == "ended":
                     ougi_mode = "关奥义"
-                    headline = "12% 2000万奥义已解除：关奥义猛打推进！"
+                    headline = "15%后·顺序1(2000万奥义)已解除：关奥义猛打推进！"
                     steps = ["关奥义 A 全力压血"]
-                    reason = "下回合固定为白送 2000万技伤"
+                    reason = "下回合固定为顺序2(2000万技伤)"
                 elif pf["s000_black_ready"]:
                     ougi_mode = "关奥义"
-                    headline = "12% 2000万奥义：直接交 000 黑翼强解跳过！"
-                    steps = ["召 000(黑翼强解直接跳过 2000w奥义)", "关奥义 A（主角2可纯当红技压血，丝滑进下回合 2000w技伤）"]
-                    reason = "把 000 黑翼留到 15% 后直接跳过最麻烦的 2000w 奥义，省奥义且 0 强压风险"
+                    headline = "15%后·顺序1(2000万奥义)：直接交 000 黑翼强解跳过！"
+                    steps = ["召 000(黑翼强解直接跳过 2000w奥义)", "关奥义 A（主角2留作输出，丝滑进下回合顺序2 2000w技伤）"]
+                    reason = "000 黑翼一键跳过 2000w 奥义，省奥义且 0 强压风险"
                 else:
                     ougi_mode = "开奥义"
-                    headline = "12% 2000万奥义：主角2 + 开奥义稳解"
-                    if pf["mc_s2_ok"]:
+                    headline = "15%后·顺序1(2000万奥义)：主角2 + 开奥义稳解"
+                    if pf["mc_ougi_active"]:
+                        steps.append("主角2已生效（双奥就绪）")
+                    elif pf["mc_s2_ok"]:
                         steps.append("主角2(バースト・リフレイン)")
+                    elif pf["mc_ult_ok"]:
+                        steps.append("主角4(刷新主角2) → 主角2")
                     elif pf["oro_ult_ready"]:
-                        steps.append("时龙3-1->主角(刷新主角2) → 主角2")
+                        steps.append("时龙3-1->主角(刷新主角2，只按主角2，其余刷新技留后回合) → 主角2")
                     else:
                         will_eat_super = True
                         warnings.append("🔴 主角2 CD 且无 000 黑翼/时龙3-1：评估 0妈3(白眼視) 硬吃（吃 6T 不可回复强压）")
@@ -1682,19 +2176,19 @@ class TengenLiveAdvisor:
                     reason = "不解会吃 60 倍水 + 6T 不可回复强压"
             elif code == "FINAL_SKILL_2000W":
                 ougi_mode = "关奥义"
-                headline = "9% 2000万技伤：关奥义猛打白送"
-                steps = ["按可用红技加速", "关奥义 A（自动技轻松超 3000w）"]
-                reason = "斩杀段白送试炼，全力压血"
+                headline = "15%后·顺序2(2000万技伤)：关奥义猛打白送"
+                steps = ["可交时龙3-2→主角(+0妈1转时龙)或主力技冲刺", "关奥义 A（自动技轻松超 3000w）"]
+                reason = "固定顺序第2试炼白送，全力压血抢斩杀"
             elif code == "SKILL_10DB":
                 ougi_mode = "关奥义"
-                headline = "5% 10弱体：主角2动关奥义白送"
-                steps = ["可交时龙召/红技收尾", "关奥义 A（预计 12~15 DB）"]
-                reason = "不解会吃 6T 召唤不可"
+                headline = "15%后·顺序3(10弱体)：主角2动关奥义白送"
+                steps = ["可交时龙3-2/主角3/红技斩杀", "关奥义 A（预计 12~15 DB）"]
+                reason = "固定顺序第3试炼，不解会吃 6T 召唤不可"
             elif cat == "hp":
                 ougi_mode = "关奥义"
-                headline = "2% 200万×10：全交资源斩杀收尾！"
+                headline = "15%后·顺序4(200万×10)：全交资源斩杀收尾！"
                 steps = ["全红技/召唤倾泻", "关奥义 A 击杀"]
-                reason = "最后冲刺，下回合将出 FC 与强制全灭"
+                reason = "固定顺序第4试炼，下回合为顺序5 FC 与强制全灭"
             else:
                 ougi_mode = "关奥义"
                 headline = "15% 斩杀段：全力输出"
@@ -1730,15 +2224,15 @@ class TengenLiveAdvisor:
                     if non_dark_pearls:
                         steps.insert(0, f"先等 {''.join(non_dark_pearls)} 龙玉 5 分钟消失再行动")
                 reason = "不解吃 2T 窒息+腐败 且 FC -30%"
-            elif need_fc and what_on["will_clear"]:
+            elif need_fc and what_on["will_clear"] and (what_on["ougis"] >= 1 or (pf["mc_s2_ok"] and self.boss_hp_pct <= 22.0)):
                 ougi_mode = "开奥义"
                 headline = f"临近 15% 攒 FC（当前 {self.fc_gauge}%）：开奥义解予兆顺便充 FC"
-                steps = ["开奥义 A（目标进 15% 前 FC=100%）"]
+                steps = ["主角2 + 开奥义 A（补满100% FC）" if (what_on["ougis"] == 0 and pf["mc_s2_ok"]) else "开奥义 A（目标进 15% 前 FC=100%）"]
                 reason = f"开奥义后预计 FC 涨至 {what_on['est_fc_after']}%"
             else:
                 ougi_mode = "关奥义"
                 headline = f"{self.omen_info['label'] or '40%~15% 常规'}：关奥义平 A 白送"
-                steps = ["关奥义 A（注意光轮活性勿按爆第6技）"]
+                steps = ["无特动回合可点到活性3/6留空位，5/6安全时主动吃坩埚降层，关奥义 A"]
                 if aurora_bane_attack_danger:
                     lbl = self.omen_info["label"] or "本回合"
                     headline = f"🔴 顶着極光の禍(+250%攻)过 {lbl}：时龙与 0妈 务必按 Guard 保命！"
@@ -1777,6 +2271,7 @@ class TengenLiveAdvisor:
                     ("主角1(エーテルブラスト)", ("エーテルブラスト",)),
                     ("召 哈迪斯(ルール・オブ・ディシス＋)", ("ルール・オブ・ディシス", "ハデス", "ローズパレス")),
                     ("暗牛3(猛夢丑)", ("猛夢丑",)),
+                    ("时龙3(カーザ・トラクト)", ("カーザ",)),
                 ]
                 cast_blob = " ".join(self.turn_cast_abilities)
                 rem_t1 = [
@@ -1796,7 +2291,7 @@ class TengenLiveAdvisor:
                 has_ready_ougi = what_on["ougis"] > 0
                 need_feathers_hp = (not pf["s000_unlocked"]) and pf["white_feathers"] < 12
                 can_s2_ougi = (not has_ready_ougi) and pf["mc_s2_ok"] and (
-                    min(self.CAP_50M, what_on["proj_ougi"] + 15_000_000) >= self.THRESH_50M
+                    (what_on["proj_ougi"] + 15_000_000) >= self.THRESH_50M
                     or self.fc_gauge <= 80
                     or need_feathers_hp
                 )
@@ -1817,6 +2312,8 @@ class TengenLiveAdvisor:
                 if want_ougi:
                     ougi_mode = "开奥义"
                     bait_suffix = f" / 骗 {ougi_lbl}" if (ougi_lv >= 2 or pair != "光暗") else ""
+                    if pf["s000_white_ready"]:
+                        steps.append("召 000(白翼固定解首个200万×N并解锁黑翼，补5段≥200w)")
                     if has_ready_ougi:
                         headline = f"必解 {self.omen_info['label']} + 顺手开奥义攒 FC{bait_suffix}"
                         if pf["mc_s2_ok"] and (pf["ougi_ready_now"] < 4 or need_feathers_hp):
@@ -1828,8 +2325,11 @@ class TengenLiveAdvisor:
                     reason = f"血量特动两侧照常累积，顺手开奥义可攒 FC 至 {what_on['est_fc_after']}% 并压低 {ougi_d} 龙气(Lv{ougi_lv})"
                 else:
                     ougi_mode = "关奥义"
-                    headline = f"必解 {self.omen_info['label']}：关奥义平 A 稳解"
-                    steps = [f"关奥义 A（{what_off['clear_status']}）→ 预计下回合：{what_off['next_omen']}"]
+                    headline = f"必解 {self.omen_info['label']}：{'召 000(白翼) + 关奥义平 A 稳解' if pf['s000_white_ready'] else '关奥义平 A 稳解'}"
+                    steps = []
+                    if pf["s000_white_ready"]:
+                        steps.append("召 000(白翼固定解首个200万×N并解锁黑翼，补5段≥200w)")
+                    steps.append(f"关奥义 A（{what_off['clear_status']}）→ 预计下回合：{what_off['next_omen']}")
                     reason = "光龙气仅 Lv1 无需无谓开奥义骗 5 技能，关奥义稳解并双龙气各 -1" if ld_low_light_skip else "血量特动不解会挂永续脆性+双龙气各+2，平 A 稳解并双龙气各 -1"
 
             elif code == "SKILL_FC":
@@ -1847,6 +2347,11 @@ class TengenLiveAdvisor:
                     and (earth_lv <= 1 or self.fc_gauge < 100)
                     and next_turn_fc_guaranteed
                     and (pf["ch_s3_ok"] or pf["chatra_counter_active"])
+                )
+                will_cross_phase_now = (
+                    what_off["hp_event"] in ("切80%龙对", "切60%龙对", "40% 锁血进场")
+                    or what_on["hp_event"] in ("切80%龙对", "切60%龙对", "40% 锁血进场")
+                    or (next_phase_hp > 0 and dist_to_phase <= 4.5)
                 )
                 if self.omen_state == "ended":
                     # 已经在本回合交过 FC 前解！
@@ -1867,9 +2372,15 @@ class TengenLiveAdvisor:
                         ougi_mode = "关奥义"
                         headline = "FC 已前解：关奥义平 A"
                         steps = [f"关奥义 A → 预计下回合：{what_off['next_omen']}"]
-                elif self.fc_gauge >= 100 and (earth_lv >= 2 or self.boss_hp_pct <= 64.0):
+                elif self.fc_gauge >= 100 and (
+                    earth_lv >= 2
+                    or (will_cross_phase_now and not can_bait_next_fc)
+                ):
                     ougi_mode = "开奥义" if pf["ougi_ready_now"] >= 2 else "关奥义"
-                    headline = f"土龙气 Lv{earth_lv} + 满 FC：立刻交 FC 前解！"
+                    if earth_lv <= 1:
+                        headline = f"换阶段前土FC（土Lv{earth_lv} + 满FC）：立刻交 FC 清零过阶段（防硬吃徒增 +2 永久坩埚）！"
+                    else:
+                        headline = f"土龙气 Lv{earth_lv} + 满 FC：立刻交 FC 前解！"
                     steps = ["交 FC 前解（土龙气 -3）"]
                     if burst_push.get("can_push"):
                         steps.append(f"也可补 {' + '.join(burst_push['skills'])} 关奥义直接冲进 {burst_push['target_label']}")
@@ -2032,6 +2543,21 @@ class TengenLiveAdvisor:
                     or (pf["sariel_ok"] and d_sar["total"] >= 5)
                     or (pf["hades_ok"] and d_had["total"] >= 5)
                 )
+                will_cross_phase_now = (
+                    what_off["hp_event"] in ("切80%龙对", "切60%龙对", "40% 锁血进场")
+                    or what_on["hp_event"] in ("切80%龙对", "切60%龙对", "40% 锁血进场")
+                    or (next_phase_hp > 0 and dist_to_phase <= 4.5)
+                )
+                # 与土FC统一标准：段中首次风5奥义(wind_lv<=1 且离换阶段尚远)不烧主角2/主角4/时龙3-1/萨列尔/000黑翼，
+                # 仅零成本自然满5奥或 T2 火风黄金轴直接解；但若临近换阶段(will_cross_phase_now)哪怕只有 Lv1 也必须解掉防徒增+2永久坩埚！
+                t2_fw_golden = (self.turn == 2 and self.is_dark_zosimos)
+                free_5ougi_now = (d_now["total"] >= 5 or d_unlink_now["total"] >= 5)
+                hold_lv1_wind_res = (
+                    wind_lv <= 1
+                    and not will_cross_phase_now
+                    and not t2_fw_golden
+                    and not free_5ougi_now
+                )
 
                 if self.omen_state == "ended":
                     ougi_mode = "关奥义"
@@ -2045,10 +2571,14 @@ class TengenLiveAdvisor:
                     else:
                         headline = "风5奥义已前解：关奥义平 A 推进"
                         steps = [f"关奥义 A → 预计下回合：{what_off['next_omen']}"]
-                elif wind_lv <= 1 and not can_reach_5 and not use_black_5ougi:
+                elif hold_lv1_wind_res or (wind_lv <= 1 and not can_reach_5 and not use_black_5ougi):
                     will_eat_super = True
                     ougi_mode = "关奥义"
-                    if burst_push.get("can_push"):
+                    if hold_lv1_wind_res and can_reach_5:
+                        headline = f"首次风5奥义（风Lv{wind_lv} 远离换阶段）：省技能保命硬吃，留到 Lv2~3 再 -3 清零！"
+                        steps = ["全员 Guard（或开暗牛3减伤，严禁裸吃 36 倍风乱击；保留主角2/主角4/时龙3-1 给 Lv2~3 或换阶段前）"]
+                        reason = "与土FC同标准：段中仅 Lv0~1 时不烧关键 CD 强解，避免下轮 Lv2~3 缺技能被迫交 000 黑翼"
+                    elif burst_push.get("can_push"):
                         headline = f"风5奥义（Lv1 缺奥义）：保命硬吃 + 加速压进 {burst_push['target_label']}！"
                         steps = [
                             "先保命：开暗牛3减伤（或全员 Guard，严禁裸吃 36 倍风乱击！）",
@@ -2230,56 +2760,54 @@ class TengenLiveAdvisor:
             elif code == "SKILL_10DB":
                 need_db = rem or 10
                 ougi_mode = "关奥义"
-                has_barriers = bool(ts.get("barriers"))
+                safe_flat_db = int(what_off.get("safe_db") or 0)
+                est_flat_db = int(what_off.get("est_db") or 0)
+                db_gap = max(0, need_db - safe_flat_db)
+                has_light_bar = "光" in (ts.get("barriers") or [])
                 if self.omen_state == "ended":
                     headline = "暗10DB 已前解：关奥义平 A"
                     steps = [f"关奥义 A → 预计下回合：{what_off['next_omen']}"]
-                elif what_off["will_clear"]:
-                    if has_barriers:
-                        headline = f"暗10DB（需 {need_db}DB · 障壁在场）：主角2动平 A 易 MISS，建议补 1~2 个弱体/驱散稳解！"
-                        if pf["hades_ok"]:
-                            steps.append("召 哈迪斯(+2~3DB)")
-                        if pf["ch_s2_ok"]:
-                            steps.append("暗牛2(+1驱+1DB)")
-                        if pf["oro_s2_ok"]:
-                            steps.append("时龙2(+1驱+1DB)")
-                        steps.append(f"关奥义 A → 预计下回合：{what_off['next_omen']}")
-                        warnings.append("🟡 刚切阶段属性障壁在场，主角自动技弱体易 MISS（实测裸 A 可能仅 8DB）")
-                        reason = "实测光暗障壁在场时裸 A 易 MISS 掉 4~6 个弱体，补 1~2 个技能/哈迪斯兜底最稳"
-                    else:
-                        headline = f"暗10DB（需 {need_db}DB）：主角2动关奥义平 A 稳解！"
-                        steps = [f"关奥义 A（预计落地 ~14 DB）→ 预计下回合：{what_off['next_omen']}"]
-                        reason = "暗龙气 S 级威胁，0 妈期裸 A 白送 -3 暗龙气"
+                elif db_gap <= 0:
+                    headline = f"暗10DB（需 {need_db}DB）：主角2动关奥义平 A 稳解！"
+                    steps = [f"关奥义 A（保底 {safe_flat_db} / 均 {est_flat_db} DB，省下哈迪斯/暗牛2/时龙2给光5技能）→ 预计下回合：{what_off['next_omen']}"]
+                    reason = "按来源预算（主角2动×小精灵6+时龙1 + 暗牛追发）平 A 保底已覆盖剩余需求"
                 elif pf["rei_in_front"] and not pf["mc_double_strike"]:
                     headline = f"暗10DB（需 {need_db}DB）：先补 0妈1(阿頼耶識->主角) 后平 A 稳解！"
                     steps = ["0妈1(阿頼耶識->主角)", "关奥义 A（套上2动后预计落地 12~15 DB）"]
                     reason = "0 妈已上场，主角套上 2 动即可裸 A 轻松解 10DB"
-                else:
+                elif not pf["mc_double_strike"] and pf["mc_s3_ok"] and pf["mc_crests"] >= 10:
                     if self.turn == 2 and self.is_dark_zosimos and pf["nia_in_front"] and pf["ougi_ready_now"] >= 5:
                         ougi_mode = "开奥义"
-                        headline = f"T2 光暗黄金轴：按主3破 10DB + 开奥义 5C 攒 90% FC"
-                        if pf["mc_s3_ok"]:
-                            steps.append("主角3(ハイチェイサー，触发暗书 カイロクメタ 挂6DB)")
-                        if pf["oro_s2_ok"]:
-                            steps.append("可选 时龙2(补DB防障壁MISS)")
-                        elif pf["ch_s2_ok"]:
-                            steps.append("可选 暗牛2(补DB)")
-                        steps.append("开奥义 A（破 10DB + 5C 拿 90% FC）")
-                        reason = "T2 暗书计数 2/3，按主3触发暗书3技送6DB稳破障壁，同时顺手打5C拿90% FC"
+                        headline = "T2 光暗黄金轴：按主3套2动破 10DB + 开奥义 5C 攒 90% FC"
+                        steps = ["主角3(ハイチェイサー，套主角2动+触发暗书 カイロクメタ)", "开奥义 A（省下哈迪斯/牛2/时龙2）"]
+                        reason = "T2 按主3套主角2动并触发暗书已足够破 10DB，省下技能留给后续光5技能"
                     else:
-                        headline = f"⚠ 妮娅期 暗10DB（剩 {need_db}DB）：裸 A 不够，必须补弱体！"
-                        if pf["mc_s3_ok"]:
-                            steps.append("主角3(ハイチェイサー多段/再攻)")
-                        if pf["hades_ok"]:
-                            steps.append("召 哈迪斯(+2~3DB)")
-                        if pf["ch_s2_ok"]:
-                            steps.append("暗牛2(+1DB)")
-                        if pf["oro_s2_ok"]:
-                            steps.append("时龙2(+1DB)")
-                        if pf["zosimos_cnt"] == 2 and (pf["mc_s1_ok"] or pf["mc_s4_ok"]):
-                            steps.append("主角任意技触发暗书 カイロクメタIII(+大量DB)")
-                        steps.append("凑够后再关奥义 A")
-                        reason = "妮娅期无主角2动，裸 A 仅 5~8 DB，不补技能极易硬吃回复DOWN崩盘"
+                        headline = f"暗10DB（需 {need_db}DB）：按主角3套2动即够，省下哈迪斯/牛2/时龙2！"
+                        steps = ["主角3(ハイチェイサー，刻印10套全队2动+触暗书)", "关奥义 A（省下哈迪斯/暗牛2/时龙2留给光5技能）"]
+                        reason = "刻印10主角3套主角2动后平 A 保底 14 DB，无需交额外技能"
+                elif not pf["mc_double_strike"] and pf["nia_in_front"] and pf["oro_summon_ok"]:
+                    headline = f"暗10DB（需 {need_db}DB）：召时龙石套主角2动稳解 + 续 5T 主角1！"
+                    steps = ["召 时龙石(因果継ぐ咆哮→主角2动，平A保底12DB)", "主角1(アセンダンス5T)", "关奥义 A"]
+                    reason = "妮娅期无主角3时交时龙石：一石三鸟稳解10DB + 续5T爆发 + 全队满血"
+                else:
+                    bar_tag = " · 光障壁在场" if has_light_bar else ""
+                    headline = f"⚠ 暗10DB（剩 {need_db}DB，平A保底 {safe_flat_db}DB，差 {db_gap}DB{bar_tag}）：精准补齐缺口！"
+                    if pf["zosimos_cnt"] == 2 and (pf["mc_s1_blast_ok"] or pf["mc_final_ok"] or pf["mc_s2_ok"]):
+                        steps.append("主角技触发暗书 カイロクメタIII(+6DB)")
+                    if pf["ch_s1_ok"] and pf.get("ch_s1_has_steal_turn"):
+                        steps.append("暗牛1(第3次偷跑 +7DB)")
+                    if pf["hades_ok"] and db_gap >= 2:
+                        steps.append("召 哈迪斯(+2DB)")
+                    if pf["oro_s2_ok"]:
+                        steps.append("时龙2(+1DB)")
+                    if pf["ch_s2_ok"]:
+                        steps.append("暗牛2(+1DB)")
+                    if pf["mc_s2_ok"] and not pf["hades_ok"] and not pf["oro_s2_ok"] and not pf["ch_s2_ok"]:
+                        steps.append("主角2(+2DB兜底)")
+                    steps.append(f"补到剩余 ≤ {safe_flat_db}DB 即停手关奥义 A")
+                    if has_light_bar:
+                        warnings.append("🟡 光障壁(3218)在场降低弱体命中，补足缺口即停手留技能给光5技能")
+                    reason = f"动态弱体预算：当前平 A 保底 {safe_flat_db}DB，需补 {db_gap}DB 后关奥义 A 稳解"
 
             elif code == "OUGI_36HITS":
                 ougi_mode = "关奥义"
@@ -2315,16 +2843,46 @@ class TengenLiveAdvisor:
             elif code == "OUGI_5SKILLS":
                 need_sk = rem or 5
                 ougi_mode = "关奥义"
+                non_ult_cnt = int(pf.get("usable_non_ult_skills_cnt") or 0)
+                red_cd_cnt = int(pf.get("red_skills_on_cd") or 0)
                 if self.omen_state == "ended":
                     headline = "光5技能已前解：关奥义平 A（避免连发）"
                     steps = [f"关奥义 A → 下回合：{what_off['next_omen']}"]
                     reason = "前解后关奥义平 A 可立刻切回技伤侧/满豆，避免无限 5 技能"
-                else:
-                    headline = f"奥义侧·光5技能（剩 {need_sk} 技，可用 {pf['usable_skills_cnt']} 技）：A 前按满解掉！"
+                elif non_ult_cnt >= need_sk:
+                    headline = f"奥义侧·光5技能（剩 {need_sk} 技，常规可用 {non_ult_cnt} 技）：A 前按满解掉！"
                     steps = [f"按任意 {need_sk} 个非 0CD 技能（注意 0妈1 0CD 不计数）", "前解后关奥义 A"]
-                    if pf["usable_skills_cnt"] < need_sk:
-                        warnings.append(f"🔴 当前可用非 0CD 技能仅 {pf['usable_skills_cnt']} < {need_sk}！检查时龙3-1刷新或 000 黑翼")
                     reason = "不解会吃永续 -10% TA 且涨光龙气；解掉 -3 光龙气"
+                elif pf["mc_ult_ok"] and (non_ult_cnt + 1 + red_cd_cnt) >= need_sk:
+                    headline = f"奥义侧·光5技能（常规仅 {non_ult_cnt} < {need_sk}）：开主角4刷新红技稳解！"
+                    steps = [f"主角4(エーテル・ゼノグロシア，本身+1并刷新 {red_cd_cnt} 个红技)", "按满剩余技能后关奥义 A"]
+                    reason = "主角4 可直接提供 3~5 个红技凑满 5 技能，无需动用 000 黑翼/妮娅1领域或时龙 3-1"
+                elif pf.get("rei_s4_ok") and (non_ult_cnt + 1) == need_sk:
+                    headline = f"奥义侧·光5技能（常规仅差最后 1 技且无主角4）：补 0妈4(天の逆手) 凑满并推进 5T CD！"
+                    steps = [
+                        f"先按完其余 {non_ult_cnt} 个常规技" if non_ult_cnt > 0 else "已仅剩最后 1 技",
+                        "最后 1 技补 0妈4(天の逆手) 立刻前解光5技能并推进 5T CD 备战后续连续试炼",
+                    ]
+                    reason = "40% 前连续试炼缺最后 1 技时可用 0妈4(天の逆手) 解掉并刷回全队 CD"
+                elif pf.get("nia_s1_ok") and (non_ult_cnt + 1) == need_sk:
+                    headline = f"奥义侧·光5技能（常规仅差最后 1 技且无主角4）：按完常规技后补妮娅1应急解掉！"
+                    steps = [
+                        f"先按完其余 {non_ult_cnt} 个常规技（含妮娅2/3，切勿先开领域再按妮娅2/3）" if non_ult_cnt > 0 else "已仅剩最后 1 技",
+                        "最后 1 技补 妮娅1(死ト愛ノ世界＋) 立刻前解光5技能，再关奥义 A",
+                    ]
+                    reason = "妮娅1领域平时尽量不开，仅在差最后 1 技且无主角4时作为最后兜底避免吃永续 -10% TA"
+                else:
+                    light_lv = dragons.get("光", 0)
+                    must_clear = light_lv >= 2 or near_phase_cross or proj_cruc_now >= 10
+                    headline = f"奥义侧·光5技能（剩 {need_sk} 技，可用不足）：{'交黑翼/时龙3-1强解' if must_clear else '光Lv1可全员Guard省资源'}"
+                    if must_clear and pf["s000_black_ready"]:
+                        steps = ["召 000(黑翼强解，优先于时龙3-1防6技伤溢出)", "关奥义 A"]
+                    elif must_clear and pf["oro_ult_ready"]:
+                        steps = ["时龙3-1→主角(刷技能凑5技，注意主角6连技易导致技伤大幅溢出)", "关奥义 A"]
+                    else:
+                        steps = ["全员 Guard 硬吃（保留 000 黑翼 / 时龙 3-1）"]
+                    warnings.append(f"🔴 当前常规可用技能仅 {non_ult_cnt} < {need_sk}（主角4刷新后仍不足）")
+                    reason = "优先主角4刷红技 → 必解时 000 黑翼 > 时龙3-1（防6技伤溢出），低层可 Guard"
 
             else:
                 # T3 黄金轴收口：满豆 2000w 且（FC 未满 或 000 白翼羽未满 12）且主2就绪/已挂 → 固定按主2双奥开奥义！
@@ -2353,7 +2911,7 @@ class TengenLiveAdvisor:
                     and pf["mc_s2_ok"]
                     and not pf["mc_ougi_active"]
                     and (what_on["ougis"] + 2) >= min_bait_ougis
-                    and min(self.CAP_50M, what_on["proj_ougi"] + 15_000_000) >= self.THRESH_50M
+                    and (what_on["proj_ougi"] + 15_000_000) >= self.THRESH_50M
                     and what_on["hp_event"] == ""
                 )
                 need_fc_water = (pair == "水土" and self.fc_gauge < 100 and what_on["ougis"] >= min_bait_ougis)
@@ -2376,7 +2934,7 @@ class TengenLiveAdvisor:
                     reason = f"奥义优先级 > 技伤，既白嫖 -3 {ougi_d}龙气，又卡掉下回合 {skill_lbl}"
                 elif can_bait_ougi_with_s2:
                     ougi_mode = "开奥义"
-                    proj_s2_o = min(self.CAP_50M, what_on["proj_ougi"] + 15_000_000)
+                    proj_s2_o = what_on["proj_ougi"] + 15_000_000
                     headline = f"战术开奥义：按主角2 + 开奥义推爆奥义槽骗出白送 {ougi_lbl}（清 {ougi_d}龙气 Lv{ougi_lv}！）"
                     steps = [
                         "主角2(バースト・リフレイン，补 2 奥约 +1500w 奥义槽)",
@@ -2539,7 +3097,7 @@ class TengenLiveAdvisor:
                 pf["ch_s3_ok"]
                 and not pf["chatra_counter_active"]
                 and not damage_forecast["is_unrevivable"]
-                and (self.boss_hp_pct > 44.5 or (15.0 < self.boss_hp_pct < 40.0 and activity < 5))
+                and (self.boss_hp_pct > 44.5 or (15.0 < self.boss_hp_pct < 40.0))
                 and any(c["name"] in ("オロロジャイア", "レイ") for c in lethal_list)
             ):
                 remedies.append("暗牛3(猛夢丑)")
@@ -2566,8 +3124,8 @@ class TengenLiveAdvisor:
             )
 
         # 计算当前回合已实时累计（含本回合已按技能但未 A）的展示值
-        disp_ougi = min(self.CAP_50M, self.y_ougi + (self.cur_ougi_after if self.omen_state == "ended" else (0 if cat == "ougi" else self.cur_ougi_all)))
-        disp_skill = min(self.CAP_50M, self.y_skill + (self.cur_skill_after if self.omen_state == "ended" else (0 if cat == "skill" else self.cur_skill_all)))
+        disp_ougi = self.y_ougi + (self.cur_ougi_after if self.omen_state == "ended" else (0 if cat == "ougi" else self.cur_ougi_all))
+        disp_skill = self.y_skill + (self.cur_skill_after if self.omen_state == "ended" else (0 if cat == "skill" else self.cur_skill_all))
 
         dragon_items = [
             {
@@ -2579,13 +3137,69 @@ class TengenLiveAdvisor:
             for el, lv in dragons.items()
         ]
 
+        turn_plan: TurnPlan = build_tengen_turn_plan(
+            self,
+            pf=pf,
+            what_off=what_off,
+            what_on=what_on,
+            burst_push=burst_push,
+            damage_forecast=damage_forecast,
+            ougi_mode=ougi_mode,
+            will_eat_super=will_eat_super,
+            boss_has_hakuganshi=boss_has_hakuganshi,
+            in_active_trial40=in_active_trial40,
+            aurora_bane_attack_danger=aurora_bane_attack_danger,
+            has_aurora_veil=has_aurora_veil,
+            unseen_pairs=unseen_pairs,
+            allow_backup_at_40=self.allow_backup_at_40,
+        )
+
+        elapsed_sec: int | None = None
+        if self.raid_timer_s >= 0:
+            rem_now = max(0.0, float(self.raid_timer_s) - max(0.0, time.monotonic() - self.raid_timer_sync_mono))
+            elapsed_sec = max(0, int(round(1800.0 - rem_now)))
+
+        if self.boss_hp_pct <= 15.0:
+            phase_label = "15% 斩杀"
+        elif pearls:
+            phase_label = "40% 真玉试炼"
+        elif 39.5 <= self.boss_hp_pct <= 40.5 and halo == 0:
+            phase_label = "40% 锁血进场"
+        elif self.boss_hp_pct < 40.0:
+            phase_label = "40~15% 光轮"
+        elif self.boss_hp_pct > 80.0:
+            phase_label = f"100~80% {pair or '前段'}"
+        elif self.boss_hp_pct > 60.0:
+            phase_label = f"80~60% {pair or '中段'}"
+        else:
+            phase_label = f"60~40% {pair or '后段'}"
+
+        party_summary = [
+            {
+                "pos": int(p.get("pos") or 0),
+                "name": str(p.get("name") or ""),
+                "hp": int(p.get("hp") or 0),
+                "hpmax": int(p.get("hpmax") or 1),
+                "hp_pct": int(p.get("hp_pct") or 0),
+                "alive": bool(p.get("alive", True)) and int(p.get("hp") or 0) > 0,
+            }
+            for p in self.party
+        ]
+
         return {
             "initialized": self.initialized,
             "is_dark_zosimos": self.is_dark_zosimos,
             "is_trial_multi": self.is_trial_multi,
+            "is_host": self.is_host,
+            "battle_id": self.battle_id,
+            "member_count": self.member_count,
+            "elapsed_sec": elapsed_sec,
             "turn": self.turn,
             "boss_name": self.boss_name,
+            "boss_hp": self.boss_hp,
+            "boss_hpmax": self.boss_hpmax,
             "boss_hp_pct": self.boss_hp_pct,
+            "phase_label": phase_label,
             "boss_ct": f"{self.boss_ct}/{self.boss_ct_max}",
             "pair": pair,
             "omen_text": self.omen_text,
@@ -2599,6 +3213,7 @@ class TengenLiveAdvisor:
             "pearls": pearls,
             "trial40_turns_left": ts.get("trial40_turns_left", 0),
             "crucible_perks": ts.get("crucible_perks") or [],
+            "party": party_summary,
             "hidden_gauges": {
                 "route_label": route_label,
                 "proj_40_crucible": proj_40_crucible,
@@ -2629,6 +3244,29 @@ class TengenLiveAdvisor:
                 "chatra_counter_active": pf["chatra_counter_active"],
                 "boss_has_hakuganshi": boss_has_hakuganshi,
                 "aurora_bane_attack_danger": aurora_bane_attack_danger,
+                "has_aurora_veil": has_aurora_veil,
+                "summon_enable": self.summon_enable,
+                "chat_temp_claimed": self.chat_temp_claimed or self.stamp_sent,
+                "guard_applied_slots": list(turn_plan.guard_applied_slots),
+                "guard_unavailable_positions": sorted(self.turn_guard_unavailable_positions),
+                "turn_halo_sealed": bool(
+                    self.turn_halo_sealed
+                    or (
+                        bool(self.party)
+                        and all(
+                            "1111" in (p.get("debuffs") or [])
+                            for p in self.party
+                            if p.get("alive", True) and int(p.get("hp") or 0) > 0 and str(p.get("name") or "") != "ティコ"
+                        )
+                    )
+                ),
+                "last_pkt_kind": self.last_pkt_kind,
+                "last_pkt_ability_id": self.last_pkt_ability_id,
+                "last_pkt_summon_id": self.last_pkt_summon_id,
+                "last_pkt_has_steal_attack": self.last_pkt_has_steal_attack,
+                "last_attack_had_ougi": self.last_attack_had_ougi,
+                "backup_sent": self.backup_sent,
+                "pearls_seen_monotonic": self.pearls_seen_monotonic,
                 "pot_small": self.pot_small,
                 "pot_large": self.pot_large,
                 "min_hp_name": pf["min_hp_name"],
@@ -2648,6 +3286,7 @@ class TengenLiveAdvisor:
                 "warnings": warnings,
                 "tips": tips,
             },
+            "action_plan": turn_plan.to_dict(),
         }
 
 

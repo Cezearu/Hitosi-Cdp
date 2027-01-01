@@ -9,8 +9,8 @@
   3. 精细 scenario 解析：按时间轴精确切分「予兆激活期间 vs 予兆解除/发动之后」，细拆 9 类伤害
      （普攻/奥义/CB/主动技伤/回合内自动技伤/回合末与反击技伤/召唤/FC/白字与DoT）、
      Hit、单段 ≥200万 Hit、SA/DA/TA、Boss Debuff 增量、极法终末条与角色/Boss Buff 变动。
-  4. 天元前 60% 5000万 累积对照引擎：内置 NGA tid=43280605（YunCiaT 假说：特动期内单侧暂停、
-     触发减 5000w、9000w 上限）与朴素归零模型双轨对照，支持离线直接验算。
+  4. 天元前 60% 5000万 累积对照引擎：内置 NGA tid=43280605（YunCiaT 假说实测修正版：特动期内单侧暂停、
+     触发按 %5000w 取余，等价于每跨过 5000w 整数倍触发）与朴素归零模型双轨对照，支持离线直接验算。
   5. AI 友好复盘报告生成：输出 battle_report.json 与 battle_summary.md（含用户轴原理备注、
      武器/召唤/角色技能全表、逐回合总览、伤害时机切分与予兆解法聚类）。
 """
@@ -254,7 +254,7 @@ def classify_tengen_omen(omen_text: str) -> dict[str, str]:
         return {"category": "skill", "code": "SKILL_5OUGI", "label": "技伤侧·风5奥义"}
     if "フェイタルチェイン" in norm or "FC" in norm.upper():
         return {"category": "skill", "code": "SKILL_FC", "label": "技伤侧·土FC"}
-    if "弱体効果" in norm and "10" in norm:
+    if "弱体効果" in norm:
         return {"category": "skill", "code": "SKILL_10DB", "label": "技伤侧·暗10DB"}
 
     # 7. 前 60% 满豆特动（20,000,000ダメージ / 2000万ダメージ）
@@ -1508,7 +1508,7 @@ def parse_scenario_packet(
 
     summon_recasts: list[int] = []
     if isinstance(status.get("summon"), list):
-        summon_recasts = [_safe_int(s.get("recast"), 0) for s in status["summon"] if isinstance(s, dict)]
+        summon_recasts = [_safe_int(s.get("recast"), 99) for s in status["summon"] if isinstance(s, dict)]
     sup_recast = None
     if isinstance(status.get("supporter"), dict) and status["supporter"].get("recast") is not None:
         sup_recast = _safe_int(status["supporter"].get("recast"), 0)
@@ -1599,7 +1599,7 @@ def _skill_dmg_sum(buckets: dict[str, int], *, include_plain: bool = False) -> i
 
 def _simulate_tengen_50m(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """逐回合跑两套天元前 60%（HP > 40%）5000万累积对照模型：
-      - Model A (YunCiaT 假说)：对应侧特动触发态暂停累积，解除/发动后恢复；触发减 5000w，上限 9000w
+      - Model A (YunCiaT 余数制 / %5000w)：对应侧特动触发态暂停累积，解除/发动后恢复；触发时按 acc %= 50_000_000 取余（等价于无上限累积、每跨过 5000w 整数倍触发一次）
       - Model B (朴素清零)：触发对应侧试炼直接清零
     同时记录每回合白字单独增量与下回合实际观测予兆是否吻合预测。
     """
@@ -1628,13 +1628,13 @@ def _simulate_tengen_50m(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
             continue
 
-        # 1. 回合开始：若本回合实际触发了奥义侧或技伤侧试炼，先按模型扣减/清零
+        # 1. 回合开始：若本回合实际触发了奥义侧或技伤侧试炼，先按模型取余/清零
         if cat == "ougi":
-            y_ougi = max(0, y_ougi - 50_000_000)
+            y_ougi %= 50_000_000
             y_ougi_uncapped = max(0, y_ougi_uncapped - 50_000_000)
             n_ougi = 0
         elif cat == "skill":
-            y_skill = max(0, y_skill - 50_000_000)
+            y_skill %= 50_000_000
             y_skill_uncapped = max(0, y_skill_uncapped - 50_000_000)
             n_skill = 0
 
@@ -1662,8 +1662,8 @@ def _simulate_tengen_50m(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
         y_ougi_uncapped += eff_ougi
         y_skill_uncapped += eff_skill
-        y_ougi = min(90_000_000, y_ougi + eff_ougi)
-        y_skill = min(90_000_000, y_skill + eff_skill)
+        y_ougi += eff_ougi
+        y_skill += eff_skill
         n_ougi += eff_ougi
         n_skill += eff_skill
         plain_cum += turn_plain_all
@@ -2423,6 +2423,7 @@ def build_battle_report(
         y_checked = [r for r in tengen_rows if r["yunciat_cap90m"]["match_next"] is not None]
         n_checked = [r for r in tengen_rows if r["naive_reset"]["match_next"] is not None]
         tengen_summary = {
+            "model": "mod50m",
             "tracked_turns": len(tengen_rows),
             "yunciat_cap90m_hits": sum(1 for r in y_checked if r["yunciat_cap90m"]["match_next"]),
             "yunciat_cap90m_total": len(y_checked),
@@ -2644,7 +2645,7 @@ def render_battle_summary_md(report: dict[str, Any]) -> str:
         lines.append("## 4. 天元前 60% 5000万累积机制实机验算（对照 NGA tid=43280605）")
         lines.append(
             f"- 追踪前 60% 回合数：**{t50.get('tracked_turns', 0)}**"
-            f" | **YunCiaT 假说（特动期暂停 + 减5000w + 9000w上限）命中**：`{t50.get('yunciat_cap90m_hits', 0)}/{t50.get('yunciat_cap90m_total', 0)}`"
+            f" | **YunCiaT 假说（特动期暂停 + %5000w 取余）命中**：`{t50.get('yunciat_cap90m_hits', 0)}/{t50.get('yunciat_cap90m_total', 0)}`"
             f" | **朴素清零模型命中**：`{t50.get('naive_reset_hits', 0)}/{t50.get('naive_reset_total', 0)}`"
         )
         lines.append("")
@@ -2754,6 +2755,31 @@ def render_battle_summary_md(report: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+_REPORT_WRITE_LOCK = threading.Lock()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """线程安全原子写盘：独立临时文件名 + Windows 并发 replace 退避重试，避免 [WinError 5]。"""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with _REPORT_WRITE_LOCK:
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            for attempt in range(4):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except PermissionError:
+                    if attempt >= 3:
+                        raise
+                    time.sleep(0.06 * (attempt + 1))
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+
 def analyze_record_dir(
     record_dir: str | Path,
     *,
@@ -2809,14 +2835,10 @@ def analyze_record_dir(
         forced_result=forced_result,
     )
     report_path = rdir / "battle_report.json"
-    tmp_r = rdir / "battle_report.json.tmp"
-    tmp_r.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_r, report_path)
+    _atomic_write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2))
 
     md_text = render_battle_summary_md(report)
     md_path = rdir / "battle_summary.md"
-    tmp_m = rdir / "battle_summary.md.tmp"
-    tmp_m.write_text(md_text, encoding="utf-8")
-    os.replace(tmp_m, md_path)
+    _atomic_write_text(md_path, md_text)
 
     return report

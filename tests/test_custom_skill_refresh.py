@@ -247,6 +247,23 @@ class CustomAndSkillRefreshTests(unittest.TestCase):
         self._emit_action("ability", ability_id="8000")
         self.assertEqual([m for m, _ in self.fake.calls], ["Page.reload"])
 
+        # 天元自动执行器运行期间，SkillRefresh 必须让位（即使高难录制处于激活态也不得抢刷暗书3技引发竞态）
+        self.loop_locked = False
+        self.sr._is_battle_recorder_active = lambda: True  # noqa: SLF001
+        self.sr._is_tengen_auto_active = lambda: True  # noqa: SLF001
+        self.fake.calls.clear()
+        self.cfg.set("skill_refresh_zosimos_enabled", True)
+        self._emit_action(
+            "ability",
+            ability_id="204202",
+            ability_name="エーテルブラストIV＋",
+            scenario=[{"cmd": "ability", "name": "カイロクメタIII", "to": "player"}],
+        )
+        self.assertEqual(self.fake.calls, [])
+        self.sr._is_tengen_auto_active = lambda: False  # noqa: SLF001
+        self.sr._is_battle_recorder_active = lambda: False  # noqa: SLF001
+        self.loop_locked = True
+
         # 技能直接炸死 Boss (has_win=True) → 绝不刷新
         self.fake.calls.clear()
         self._emit_action("ability", ability_id="8000", has_win=True)
@@ -257,6 +274,57 @@ class CustomAndSkillRefreshTests(unittest.TestCase):
         self.cfg.set("skill_refresh_in_autojoin", True)
         self._emit_action("ability", ability_id="8000")
         self.assertEqual([m for m, _ in self.fake.calls], ["Page.reload"])
+
+    def test_mc_sub_skill_slot_ids_prevent_cross_job_false_refresh(self) -> None:
+        """主角 2/3/4 号槽位共用固定 ID (8000/8001/8002)：必须校验 icon_id/技能名，防止起源枪 3 技误刷暗书起源法师 3/4 技。"""
+        self.cfg.set("skill_refresh_enabled", True)
+        self.loop_locked = True
+        self.cfg.set("skill_refresh_list", [
+            {
+                "ability_id": "8001",
+                "icon_id": "9999_1",
+                "name": "起源枪偷跑原名",
+                "note": "起源枪偷跑",
+                "enabled": True,
+            },
+        ])
+
+        # 场景 1：暗书起源法师把 ハイチェイサー 放在主角 3 号位（同样是 ability_id="8001"）→ 绝不误触发刷新！
+        self._emit_start("47697870438", "305491", turn=10)
+        self.tracker._raids["47697870438"].ability_catalog["8001"] = {  # noqa: SLF001
+            "icon_id": "2902_3",
+            "name": "ハイチェイサー",
+        }
+        self._emit_action("ability", raid_id="47697870438", ability_id="8001", ability_name="ハイチェイサー")
+        self.assertEqual(self.fake.calls, [])
+
+        # 场景 2：即使把 エーテル・ゼノグロシア 换到主角 3 号位（ability_id="8001"）→ 同样绝不误触发刷新！
+        self.tracker._raids["47697870438"].ability_catalog["8001"] = {  # noqa: SLF001
+            "icon_id": "3888_2",
+            "name": "エーテル・ゼノグロシア",
+        }
+        self._emit_action("ability", raid_id="47697870438", ability_id="8001", ability_name="エーテル・ゼノグロシア")
+        self.assertEqual(self.fake.calls, [])
+
+        # 场景 3：真正切回起源枪施放「起源枪偷跑」(8001 + 匹配 icon_id/name) → 正常触发刷新！
+        self.tracker._raids["47697870438"].ability_catalog["8001"] = {  # noqa: SLF001
+            "icon_id": "9999_1",
+            "name": "起源枪偷跑原名",
+        }
+        self._emit_action("ability", raid_id="47697870438", ability_id="8001", ability_name="起源枪偷跑原名")
+        self.assertEqual([m for m, _ in self.fake.calls], ["Page.reload"])
+
+        # 场景 4：同为 8001 槽位录制不同职业技能时可共存，不互相覆盖
+        self.fake.calls.clear()
+        self.tracker._raids["47697870438"].ability_catalog["8001"] = {  # noqa: SLF001
+            "icon_id": "2902_3",
+            "name": "ハイチェイサー",
+        }
+        self.sr.start_recording(timeout_s=30.0)
+        self._emit_action("ability", raid_id="47697870438", ability_id="8001", ability_name="ハイチェイサー")
+        skills = self.cfg.get("skill_refresh_list", [])
+        self.assertEqual(len(skills), 2)
+        self.assertEqual({s["name"] for s in skills}, {"起源枪偷跑原名", "ハイチェイサー"})
 
     def test_fc_and_zosimos_fixed_switches(self) -> None:
         self._emit_start()
@@ -439,6 +507,49 @@ class CustomAndSkillRefreshTests(unittest.TestCase):
         self._emit_action("ability", ability_id="9001")
         self.assertEqual([m for m, _ in self.fake.calls], ["Page.reload"])
         self.assertEqual(self.sr.refresh_count, 1)
+
+    def test_chatra_s1_steal_turn_refreshes_only_when_attack_triggers(self) -> None:
+        """暗牛 1(三思九丑＋)前 2 次无偷跑不刷新，第 3 次起含我方 attack 偷跑自动触发 F5 刷新。"""
+        self.loop_locked = True
+        self.cfg.set("skill_refresh_enabled", True)
+        self.cfg.set("skill_refresh_chatra_s1_enabled", True)
+        self._emit_start("47598876273", "305491", turn=1)
+
+        # 第 1/2 次施放：无 cmd=attack -> 绝不 F5
+        self._emit_action(
+            "ability",
+            ability_id="245891",
+            ability_name="三思九丑＋",
+            scenario=[{"cmd": "ability", "name": "三思九丑＋", "to": "player"}],
+        )
+        self.assertEqual(self.fake.calls, [])
+
+        # 第 3 次起偷跑：scenario 含我方 cmd=attack -> 立刻 F5 跳过超长双人偷跑动画
+        self._emit_action(
+            "ability",
+            ability_id="245891",
+            ability_name="三思九丑＋",
+            scenario=[
+                {"cmd": "ability", "name": "三思九丑＋", "to": "player"},
+                {"cmd": "attack", "from": "player", "pos": 0},
+            ],
+        )
+        self.assertEqual([m for m, _ in self.fake.calls], ["Page.reload"])
+        self.assertEqual(self.sr.refresh_count, 1)
+
+        # 关闭快捷开关后不再触发
+        self.fake.calls.clear()
+        self.cfg.set("skill_refresh_chatra_s1_enabled", False)
+        self._emit_action(
+            "ability",
+            ability_id="245891",
+            ability_name="三思九丑＋",
+            scenario=[
+                {"cmd": "ability", "name": "三思九丑＋", "to": "player"},
+                {"cmd": "attack", "from": "player", "pos": 0},
+            ],
+        )
+        self.assertEqual(self.fake.calls, [])
 
     def test_dom_fast_refresh_does_not_race_custom_retreat(self) -> None:
         """开启河道速刷模式 + 定制撤退时，DOM attackDispatched 绝不抢跑启动旧版速刷 F5。"""

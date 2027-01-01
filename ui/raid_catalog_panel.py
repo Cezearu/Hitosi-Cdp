@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 import tkinter as tk
 from tkinter import messagebox, ttk
-from typing import Callable
+from typing import Any, Callable
 
 from core.config import ConfigStore
 from core.image_cache import ImageCache
@@ -46,6 +46,8 @@ __all__ = [
     "RaidEditDialog",
     "GroupNoteDialog",
     "CollectionEditDialog",
+    "EditionEditDialog",
+    "EditionCreateDialog",
     "ArchiveQuestDialog",
 ]
 
@@ -154,15 +156,6 @@ class _GbfMultiTabBar(tk.Frame):
             cv.bind("<Configure>", lambda _e, k=key: self._draw_one(k))
             self._canvases[key] = cv
 
-        strip = tk.Label(
-            self,
-            text="マルチバトルの難易度を選択してください",
-            bg="#172736",
-            fg="#cce6ff",
-            font=(FONT_UI, 8),
-            pady=self._s(2),
-        )
-        strip.pack(fill="x", pady=(self._s(5), 0))
         self.set_active(active)
 
     def _s(self, px: int) -> int:
@@ -590,14 +583,15 @@ class CollectionEditDialog(tk.Toplevel):
             cb(msg)
 
 
-class EditionCreateDialog(tk.Toplevel):
-    """手动新建活动期次弹窗（供补录历史期次使用）。"""
+class EditionEditDialog(tk.Toplevel):
+    """新建 / 编辑活动期次弹窗（标题直接用活动名，允许一行小字备注，默认展示开启年月）。"""
 
     def __init__(
         self,
         parent: tk.Misc,
         raid_db: RaidCatalog,
         collection: RaidCollection,
+        edition: EventEdition | None = None,
         *,
         scale: float = 1.0,
         on_saved: Callable[[EventEdition], None] | None = None,
@@ -605,11 +599,15 @@ class EditionCreateDialog(tk.Toplevel):
         super().__init__(parent)
         self.raid_db = raid_db
         self.collection = collection
+        self.edition = edition
         self._scale = max(1.0, scale)
         self._on_saved = on_saved
+        is_edit = edition is not None
 
         self.withdraw()
-        self.title(f"新建期次 · {collection.name}")
+        self.title(
+            f"编辑期次 · {edition.title}" if edition is not None else f"新建期次 · {collection.name}"
+        )
         self.configure(bg=COLORS["bg"])
         self.resizable(False, False)
         self.transient(parent.winfo_toplevel())
@@ -619,29 +617,47 @@ class EditionCreateDialog(tk.Toplevel):
         eds = raid_db.editions_for_collection(collection.collection_id)
         next_no = (max((e.edition_no for e in eds), default=0) + 1) if eds else 1
 
-        self._no_var = tk.StringVar(value=str(next_no))
-        self._title_var = tk.StringVar(value=f"{collection.name} #{next_no}")
-        self._ym_var = tk.StringVar(value="")
-        self._banner_var = tk.StringVar(value="")
         self._prefix = prefix
+        self._title_var = tk.StringVar(value=edition.title if edition is not None else "")
+        self._note_var = tk.StringVar(value=edition.note if edition is not None else "")
+        self._ym_var = tk.StringVar(value=edition.period_month if edition is not None else "")
+        self._no_var = tk.StringVar(
+            value=(str(edition.edition_no) if (edition is not None and edition.edition_no > 0) else ("" if is_edit else str(next_no)))
+        )
+        self._banner_var = tk.StringVar(value=edition.banner_url if edition is not None else "")
 
         outer = tk.Frame(self, bg=COLORS["bg"], padx=self._s(14), pady=self._s(12))
         outer.pack(fill="both", expand=True)
         card = make_card(outer, padx=self._s(12), pady=self._s(10))
         card.pack(fill="both", expand=True, pady=(0, self._s(10)))
 
-        for lb, var, ph in (
-            ("期号：", self._no_var, "数字期号，如 180"),
-            ("期次标题：", self._title_var, "如：月末战货 #180"),
-            ("举办月份：", self._ym_var, "选填，如 2027-01（留空自动取当月）"),
+        default_note_preview = edition.default_note() if edition is not None else ""
+        note_hint = (
+            f"留空默认显示活动开启年月（当前：{default_note_preview}）"
+            if default_note_preview
+            else "留空默认显示活动开启年月（如 26年12月）"
+        )
+        fields = (
+            ("活动名称：", self._title_var, "如：うおとら絵巻 / 风神灭战"),
+            ("备注小字：", self._note_var, note_hint),
+            ("开启月份：", self._ym_var, "如 2026-12（用于生成默认年月备注）"),
+            ("期号：", self._no_var, "用于各期排序，如 180"),
             ("Banner URL：", self._banner_var, "选填，留空可待游戏内自动嗅探"),
-        ):
+        )
+        first_entry: tk.Entry | None = None
+        for idx, (lb, var, hint) in enumerate(fields):
             r = tk.Frame(card, bg=COLORS["card"])
-            r.pack(fill="x", pady=(0, self._s(6)))
+            r.pack(fill="x", pady=(0, self._s(2)))
             tk.Label(r, text=lb, width=10, anchor="w", bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8)).pack(side="left")
             ent = tk.Entry(r, textvariable=var, font=(FONT_UI, 9))
             style_entry(ent)
             ent.pack(side="left", fill="x", expand=True, ipady=self._s(3))
+            if idx == 0:
+                first_entry = ent
+            tk.Label(
+                card, text=f"    {hint}", bg=COLORS["card"], fg=COLORS["muted_dim"],
+                font=(FONT_UI, 7), anchor="w",
+            ).pack(fill="x", pady=(0, self._s(5)))
 
         bot = tk.Frame(outer, bg=COLORS["bg"])
         bot.pack(fill="x")
@@ -650,34 +666,61 @@ class EditionCreateDialog(tk.Toplevel):
             font=(FONT_UI, 8, "bold"), padx=self._s(12), pady=self._s(4), radius=self._s(6),
         ).pack(side="right", padx=(self._s(6), 0))
         ModernButton(
-            bot, text="创建期次", command=self._save, variant="primary",
+            bot, text="保存修改" if is_edit else "创建期次", command=self._save, variant="primary",
             font=(FONT_UI, 8, "bold"), padx=self._s(12), pady=self._s(4), radius=self._s(6),
         ).pack(side="right")
-        place_window_near_parent(self, parent, width=self._s(450), height=self._s(270))
+        place_window_near_parent(self, parent, width=self._s(470), height=self._s(365))
         self.deiconify()
         self.grab_set()
+        if first_entry is not None:
+            first_entry.focus_set()
 
     def _s(self, px: int) -> int:
         return max(1, int(round(px * self._scale)))
 
     def _save(self) -> None:
+        title = self._title_var.get().strip()
+        if not title:
+            messagebox.showwarning("提示", "请填写活动名称。", parent=self)
+            return
+        note = self._note_var.get().strip()
+        ym = self._ym_var.get().strip()
+        banner = self._banner_var.get().strip()
+        raw_no = self._no_var.get().strip()
         try:
-            no = max(1, int(self._no_var.get().strip()))
+            no = max(0, int(raw_no)) if raw_no else 0
         except ValueError:
-            no = 1
-        eid = f"{self._prefix}{no}"
-        ed = self.raid_db.create_or_update_edition(
-            self.collection.collection_id,
-            eid,
-            edition_no=no,
-            title=self._title_var.get().strip(),
-            period_month=self._ym_var.get().strip(),
-            banner_url=self._banner_var.get().strip(),
-        )
+            no = self.edition.edition_no if self.edition is not None else 0
+
+        if self.edition is not None:
+            ed = self.raid_db.update_edition(
+                self.edition.edition_id,
+                title=title,
+                note=note,
+                period_month=ym,
+                edition_no=no,
+                banner_url=banner,
+            )
+        else:
+            eff_no = no if no > 0 else 1
+            eid = f"{self._prefix}{eff_no}"
+            ed = self.raid_db.create_or_update_edition(
+                self.collection.collection_id,
+                eid,
+                edition_no=eff_no,
+                title=title,
+                note=note,
+                period_month=ym,
+                banner_url=banner,
+                title_locked=True,
+            )
         cb = self._on_saved
         self.destroy()
         if ed is not None and cb is not None:
             cb(ed)
+
+
+EditionCreateDialog = EditionEditDialog
 
 
 class ArchiveQuestDialog(tk.Toplevel):
@@ -730,7 +773,8 @@ class ArchiveQuestDialog(tk.Toplevel):
                     default_opt = lb
             else:
                 for ed in raid_db.editions_for_collection(c.collection_id):
-                    lb = f"[活动期次] {c.name} · {ed.title}"
+                    n_txt = ed.display_note()
+                    lb = f"[活动期次] {c.name} · {ed.title}" + (f"（{n_txt}）" if n_txt else "")
                     options.append(lb)
                     self._target_map[lb] = (c.collection_id, ed.edition_id)
                     if ed.edition_id == preset_edition_id:
@@ -827,6 +871,7 @@ class RaidCatalogPanel(tk.Frame):
         image_cache: ImageCache,
         config: ConfigStore,
         *,
+        autohost: Any = None,
         scale: float = 1.0,
     ) -> None:
         super().__init__(
@@ -838,6 +883,7 @@ class RaidCatalogPanel(tk.Frame):
         self.raid_db = raid_db
         self.image_cache = image_cache
         self.config = config
+        self.autohost = autohost
         self._scale = max(1.0, scale)
 
         self._destroyed = False
@@ -851,6 +897,7 @@ class RaidCatalogPanel(tk.Frame):
         self._in_search_mode = False
 
         # 视图交互状态
+        self._multi_open = bool(self.config.get("raid_catalog_multi_open", True))
         self._multi_tab = "high"
         self._expanded_group_id: str | None = None
         self._coll_level = 1  # 1=合集总览, 2=期次列表(或扁平合集副本), 3=具体期次副本
@@ -961,19 +1008,35 @@ class RaidCatalogPanel(tk.Frame):
         self._browse_host = tk.Frame(inner, bg=COLORS["bg"])
         self._browse_host.pack(fill="x")
 
-        # Block 1：多人自发（持久头部 + 持久 Tab 条 + 局部瓷砖容器）
+        # Block 1：多人自发（持久可折叠头部 + 持久 Tab 条 + 局部瓷砖容器）
         self._multi_card = make_card(self._browse_host, padx=self._s(11), pady=self._s(9))
         self._multi_card.pack(fill="x", pady=(0, self._s(9)))
 
-        m_hdr = tk.Frame(self._multi_card, bg=COLORS["card"])
-        m_hdr.pack(fill="x", pady=(0, self._s(7)))
-        tk.Label(
+        m_hdr = tk.Frame(self._multi_card, bg=COLORS["card"], cursor="hand2")
+        m_hdr.pack(fill="x")
+        self._multi_arrow = tk.Label(
+            m_hdr, text="▾" if self._multi_open else "▸", bg=COLORS["card"], fg=COLORS["accent_text"],
+            font=(FONT_UI, 9, "bold"), cursor="hand2",
+        )
+        self._multi_arrow.pack(side="left", padx=(0, self._s(5)))
+        self._multi_title_lbl = tk.Label(
             m_hdr, text="多人自发", bg=COLORS["card"], fg=COLORS["fg"],
-            font=(FONT_UI, 10, "bold"),
-        ).pack(side="left")
+            font=(FONT_UI, 10, "bold"), cursor="hand2",
+        )
+        self._multi_title_lbl.pack(side="left")
+        self._multi_campaign_lbl = tk.Label(
+            m_hdr, text="", bg=COLORS["card"], fg=COLORS["yellow_fg"],
+            font=(FONT_UI, 7, "bold"), padx=self._s(5), pady=0, cursor="hand2",
+        )
+        for w in (m_hdr, self._multi_arrow, self._multi_title_lbl, self._multi_campaign_lbl):
+            w.bind("<Button-1>", self._toggle_multi_open)
+
+        self._multi_content = tk.Frame(self._multi_card, bg=COLORS["card"])
+        if self._multi_open:
+            self._multi_content.pack(fill="x", pady=(self._s(7), 0))
 
         self._multi_spine_w = self._s(406)
-        tab_holder = tk.Frame(self._multi_card, bg=COLORS["card"])
+        tab_holder = tk.Frame(self._multi_content, bg=COLORS["card"])
         tab_holder.pack(fill="x", pady=(0, self._s(7)))
         tab_box = tk.Frame(tab_holder, bg=COLORS["card"], width=self._multi_spine_w)
         tab_box.pack(anchor="center")
@@ -985,7 +1048,7 @@ class RaidCatalogPanel(tk.Frame):
         )
         self._multi_tab_bar.pack(fill="x")
 
-        self._multi_body = tk.Frame(self._multi_card, bg=COLORS["card"])
+        self._multi_body = tk.Frame(self._multi_content, bg=COLORS["card"])
         self._multi_body.pack(fill="x")
 
         # Block 2：限时活动与合集（持久卡片壳 + 动作条 + 面包屑 + 局部内容区）
@@ -1069,6 +1132,15 @@ class RaidCatalogPanel(tk.Frame):
         self.stats_lbl.configure(
             text=f"多人 {multi_cnt}  |  活动/合集 {colls_cnt}组·{ev_cnt}本  |  未分类 {un_cnt}"
         )
+        c_state, c_txt = self.raid_db.campaign_status_summary()
+        if c_txt:
+            c_bg = "#261c06" if c_state == "active" else "#0a1d2e"
+            c_fg = "#f5c451" if c_state == "active" else "#66c7ff"
+            self._multi_campaign_lbl.configure(text=c_txt, bg=c_bg, fg=c_fg)
+            if not self._multi_campaign_lbl.winfo_ismapped():
+                self._multi_campaign_lbl.pack(side="right")
+        elif self._multi_campaign_lbl.winfo_ismapped():
+            self._multi_campaign_lbl.pack_forget()
 
     def _is_in_boss_refresh(self, entry: RaidEntry, boss_list: list[str]) -> bool:
         qid_tag = f"qid:{entry.quest_id}"
@@ -1100,6 +1172,18 @@ class RaidCatalogPanel(tk.Frame):
     def _is_in_autohost(self, entry: RaidEntry) -> bool:
         return entry.quest_id in self._autohost_qid_set()
 
+    def _get_effective_host_info(self, entry: RaidEntry) -> tuple[str, bool, str]:
+        if self.autohost is not None:
+            return self.autohost.get_effective_host_info(entry.quest_id)
+        return entry.host_url, bool(entry.host_url_verified), str(entry.host_url_source or "")
+
+    def _on_jump_to_quest(self, entry: RaidEntry) -> None:
+        if self.autohost is None:
+            self._show_hint("当前未连接自动自发模块，无法直跳选召页。", COLORS["red_fg"])
+            return
+        ok, msg = self.autohost.jump_to_host_url(entry.quest_id)
+        self._show_hint(msg, COLORS["green_fg"] if ok else COLORS["red_fg"])
+
     def _show_hint(self, text: str, fg: str) -> None:
         self.hint_lbl.configure(text=text, fg=fg)
         if text and not self.hint_lbl.winfo_ismapped():
@@ -1109,28 +1193,39 @@ class RaidCatalogPanel(tk.Frame):
                 self.hint_lbl.pack(fill="x", pady=(0, self._s(5)))
 
     def _toggle_autohost_item(self, entry: RaidEntry) -> None:
-        items = list(self.config.get("autohost_items", []) or [])
-        exists = any(str(x.get("questId") or "") == entry.quest_id for x in items if isinstance(x, dict))
-        if exists:
-            items = [x for x in items if not (isinstance(x, dict) and str(x.get("questId") or "") == entry.quest_id)]
-            self.config.set("autohost_items", items)
-            self._show_hint(f"已从自动自发清单移出：{entry.display_title} (#{entry.quest_id})", COLORS["muted"])
-            now_in = False
+        exists = self._is_in_autohost(entry)
+        if self.autohost is not None:
+            if exists:
+                self.autohost.remove_item(entry.quest_id)
+                self._show_hint(f"已从自动自发清单移出：{entry.display_title}", COLORS["muted"])
+                now_in = False
+            else:
+                self.autohost.add_item(entry.quest_id, name=entry.display_title)
+                self._show_hint(f"已加入自动自发清单：{entry.display_title}", COLORS["green_fg"])
+                now_in = True
         else:
-            items.append({
-                "questId": entry.quest_id,
-                "name": entry.display_title,
-                "enabled": True,
-                "targetCount": 0,
-                "skMode": "full",
-                "autoBackup": False,
-                "backupTurn": 0,
-                "backupHonor": 0,
-                "hostUrl": "",
-            })
-            self.config.set("autohost_items", items)
-            self._show_hint(f"已加入自动自发清单：{entry.display_title} (#{entry.quest_id})", COLORS["green_fg"])
-            now_in = True
+            items = list(self.config.get("autohost_items", []) or [])
+            if exists:
+                items = [x for x in items if not (isinstance(x, dict) and str(x.get("questId") or "") == entry.quest_id)]
+                self.config.set("autohost_items", items)
+                self._show_hint(f"已从自动自发清单移出：{entry.display_title}", COLORS["muted"])
+                now_in = False
+            else:
+                default_target = max(1, int(entry.daily_host_limit or 1))
+                items.append({
+                    "questId": entry.quest_id,
+                    "name": entry.display_title,
+                    "enabled": True,
+                    "targetCount": default_target,
+                    "skMode": "full",
+                    "autoBackup": False,
+                    "backupTurn": 0,
+                    "backupHonor": 0,
+                    "hostUrl": "",
+                })
+                self.config.set("autohost_items", items)
+                self._show_hint(f"已加入自动自发清单：{entry.display_title}", COLORS["green_fg"])
+                now_in = True
         self._sync_autohost_card_inplace(entry.quest_id, now_in)
         boss_list, aj_list = self._build_membership_sets()
         ah_qids = self._autohost_qid_set()
@@ -1162,11 +1257,7 @@ class RaidCatalogPanel(tk.Frame):
                     if badge.winfo_exists():
                         if in_ah:
                             if not badge.winfo_ismapped():
-                                anchor = ref.get("ah_badge_before")
-                                if isinstance(anchor, tk.Widget) and anchor.winfo_exists() and anchor.winfo_ismapped():
-                                    badge.pack(side="left", padx=(self._s(4), 0), before=anchor)
-                                else:
-                                    badge.pack(side="left", padx=(self._s(4), 0))
+                                badge.pack(side="left", padx=(self._s(4), 0))
                         else:
                             if badge.winfo_ismapped():
                                 badge.pack_forget()
@@ -1326,7 +1417,12 @@ class RaidCatalogPanel(tk.Frame):
     def _multi_section_sig(self, boss_list: list[str], aj_list: list[dict], ah_qids: frozenset[str]) -> tuple:
         groups = self.raid_db.all_groups(self._multi_tab, active_only=True)
         g_sig = tuple(
-            (g.group_id, g.group_thumb, g.user_note, g.is_new, g.order, len(self.raid_db.entries_for_group(g.group_id, include_hidden=False)))
+            (
+                g.group_id, g.group_thumb, g.user_note, g.is_new, g.order,
+                g.campaign_half_ap, g.campaign_free_treasure, g.campaign_host_limit_up,
+                g.campaign_max_limit, g.campaign_limit_delta,
+                len(self.raid_db.entries_for_group(g.group_id, include_hidden=False)),
+            )
             for g in groups
         )
         drawer_sig: tuple = ()
@@ -1335,8 +1431,8 @@ class RaidCatalogPanel(tk.Frame):
             drawer_sig = tuple(
                 (
                     e.quest_id, e.display_title, e.primary_boss_name, e.quest_thumb, e.boss_img_id,
-                    tuple(e.aliases), e.farm_count, e.ap, e.bp, e.max_players, e.difficulty_tag,
-                    e.host_url_verified, e.hidden,
+                    tuple(e.aliases), e.difficulty_tag,
+                    bool(self._get_effective_host_info(e)[0]), e.hidden,
                     self._is_in_boss_refresh(e, boss_list),
                     self._is_in_autojoin(e, aj_list),
                     e.quest_id in ah_qids,
@@ -1367,8 +1463,8 @@ class RaidCatalogPanel(tk.Frame):
                         tuple(
                             (
                                 e.quest_id, e.display_title, e.primary_boss_name, e.quest_thumb, e.boss_img_id,
-                                tuple(e.aliases), e.farm_count, e.ap, e.bp, e.difficulty_tag,
-                                e.host_url_verified, e.hidden,
+                                tuple(e.aliases), e.difficulty_tag,
+                                bool(self._get_effective_host_info(e)[0]), e.hidden,
                                 self._is_in_boss_refresh(e, boss_list),
                                 self._is_in_autojoin(e, aj_list),
                                 e.quest_id in ah_qids,
@@ -1382,9 +1478,8 @@ class RaidCatalogPanel(tk.Frame):
                         "eds",
                         tuple(
                             (
-                                ed.edition_id, ed.title, ed.edition_no, ed.banner_url,
-                                len(self.raid_db.entries_for_collection(coll.collection_id, edition_id=ed.edition_id, include_hidden=False)),
-                                sum(q.farm_count for q in self.raid_db.entries_for_collection(coll.collection_id, edition_id=ed.edition_id, include_hidden=False)),
+                                ed.edition_id, ed.title, ed.note, ed.display_note(), ed.edition_no, ed.banner_url,
+                                ed.event_status, ed.battle_start_at, ed.battle_end_at, ed.period_text,
                             )
                             for ed in eds
                         ),
@@ -1396,14 +1491,20 @@ class RaidCatalogPanel(tk.Frame):
                         "ed3",
                         self._show_hidden_event,
                         ed.title if ed else "",
+                        ed.note if ed else "",
+                        ed.display_note() if ed else "",
                         ed.banner_url if ed else "",
                         tuple(ed.candidate_banners) if ed else (),
                         ed.period_month if ed else "",
+                        ed.event_status if ed else "",
+                        ed.battle_start_at if ed else "",
+                        ed.battle_end_at if ed else "",
+                        ed.period_text if ed else "",
                         tuple(
                             (
                                 e.quest_id, e.display_title, e.primary_boss_name, e.quest_thumb, e.boss_img_id,
-                                tuple(e.aliases), e.farm_count, e.ap, e.bp, e.difficulty_tag,
-                                e.host_url_verified, e.hidden,
+                                tuple(e.aliases), e.difficulty_tag,
+                                bool(self._get_effective_host_info(e)[0]), e.hidden,
                                 self._is_in_boss_refresh(e, boss_list),
                                 self._is_in_autojoin(e, aj_list),
                                 e.quest_id in ah_qids,
@@ -1421,8 +1522,8 @@ class RaidCatalogPanel(tk.Frame):
             tuple(
                 (
                     e.quest_id, e.display_title, e.primary_boss_name, e.quest_thumb, e.boss_img_id,
-                    tuple(e.aliases), e.farm_count, e.ap, e.bp, e.difficulty_tag,
-                    e.host_url_verified, e.hidden,
+                    tuple(e.aliases), e.difficulty_tag,
+                    bool(self._get_effective_host_info(e)[0]), e.hidden,
                     self._is_in_boss_refresh(e, boss_list),
                     self._is_in_autojoin(e, aj_list),
                     e.quest_id in ah_qids,
@@ -1517,7 +1618,10 @@ class RaidCatalogPanel(tk.Frame):
         s_sig = (
             query,
             tuple(
-                (e.quest_id, e.display_title, e.primary_boss_name, tuple(e.aliases), e.farm_count, e.quest_id in ah_qids)
+                (
+                    e.quest_id, e.display_title, e.primary_boss_name, tuple(e.aliases),
+                    bool(self._get_effective_host_info(e)[0]), e.quest_id in ah_qids,
+                )
                 for e in hits[: self.MAX_SEARCH_RESULTS]
             ),
         )
@@ -1559,6 +1663,17 @@ class RaidCatalogPanel(tk.Frame):
             self._render_entry_card(card, e, boss_list, aj_list, leading_badge=scope_badge, bucket="search")
 
     # ---------------- Block 1: Multi-Battles (3-col 1.79:1 tiles + in-place drawer slot) ----------------
+
+    def _toggle_multi_open(self, _e=None) -> None:
+        self._multi_open = not self._multi_open
+        self._multi_arrow.configure(text="▾" if self._multi_open else "▸")
+        if self._multi_open:
+            if not self._multi_content.winfo_ismapped():
+                self._multi_content.pack(fill="x", pady=(self._s(7), 0))
+        else:
+            if self._multi_content.winfo_ismapped():
+                self._multi_content.pack_forget()
+        self.config.set("raid_catalog_multi_open", self._multi_open)
 
     def _render_multi_body(
         self,
@@ -1735,6 +1850,40 @@ class RaidCatalogPanel(tk.Frame):
         else:
             new_lbl = None
 
+        # 左下角减半活动提醒角标（AP半减 / 免门票 / 自发次数提升）
+        camp_specs: list[tuple[str, str, str]] = []
+        if g.campaign_half_ap:
+            camp_specs.append(("半减", "#261c06", "#f5c451"))
+        if g.campaign_free_treasure:
+            camp_specs.append(("免门票", "#08221b", "#4ec7a5"))
+        if g.campaign_host_limit_up:
+            if g.campaign_max_limit > 0:
+                lim_txt = f"×{g.campaign_max_limit}"
+            elif g.campaign_limit_delta > 0:
+                lim_txt = f"+{g.campaign_limit_delta}"
+            else:
+                lim_txt = "次数↑"
+            camp_specs.append((lim_txt, "#0a1d2e", "#66c7ff"))
+
+        camp_widgets: list[tk.Widget] = []
+        if camp_specs:
+            camp_bar = tk.Frame(img_box, bg="#050608", cursor="hand2")
+            camp_bar.place(x=self._s(3), rely=1.0, y=-self._s(3), anchor="sw")
+            camp_widgets.append(camp_bar)
+            for idx_c, (c_txt, c_bg, c_fg) in enumerate(camp_specs):
+                c_lbl = tk.Label(
+                    camp_bar,
+                    text=c_txt,
+                    bg=c_bg,
+                    fg=c_fg,
+                    font=(FONT_UI, 6, "bold"),
+                    padx=self._s(3),
+                    pady=0,
+                    cursor="hand2",
+                )
+                c_lbl.pack(side="left", padx=(0 if idx_c == 0 else self._s(2), 0))
+                camp_widgets.append(c_lbl)
+
         # 下方个人分区备注条 + 编辑按钮
         note_bar = tk.Frame(tile, bg=COLORS["card_alt"], padx=self._s(4), pady=self._s(2))
         note_bar.pack(fill="x")
@@ -1767,7 +1916,7 @@ class RaidCatalogPanel(tk.Frame):
         edit_lbl.bind("<Enter>", lambda _e, w=edit_lbl: w.configure(fg=COLORS["accent_text"]))
         edit_lbl.bind("<Leave>", lambda _e, w=edit_lbl: w.configure(fg=COLORS["muted"]))
 
-        for w in (tile, img_box, img_lbl, cnt_lbl, note_bar, note_lbl, *([new_lbl] if new_lbl else [])):
+        for w in (tile, img_box, img_lbl, cnt_lbl, note_bar, note_lbl, *([new_lbl] if new_lbl else []), *camp_widgets):
             w.bind("<Button-1>", lambda _e, k=g.group_id: self._toggle_group_expand(k))
 
         self._group_tile_refs[g.group_id] = {
@@ -1775,6 +1924,7 @@ class RaidCatalogPanel(tk.Frame):
             "note_lbl": note_lbl,
             "new_lbl": new_lbl,
             "cnt_lbl": cnt_lbl,
+            "camp_badges": tuple(x[0] for x in camp_specs),
             "row_outer": row_outer,
             "drawer_slot": drawer_slot,
         }
@@ -1809,7 +1959,7 @@ class RaidCatalogPanel(tk.Frame):
 
         title = g.user_note if g.user_note else f"分区 #{g.group_id}"
         self._drawer_title_lbl = tk.Label(
-            dhdr, text=f"{title}   ({len(raids)} 个副本)",
+            dhdr, text=title,
             bg="#0d1016", fg=COLORS["fg"], font=(FONT_UI, 9, "bold"),
         )
         self._drawer_title_lbl.pack(side="left")
@@ -1854,7 +2004,8 @@ class RaidCatalogPanel(tk.Frame):
         body = self._coll_body
 
         if self._coll_level == 1:
-            tk.Label(bc, text="全部活动与自建合集（支持按期次下钻或扁平合集）", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
+            if bc.winfo_ismapped():
+                bc.pack_forget()
             self._mk_btn(act_box, "+ 新建活动/合集", "teal", lambda: self._open_collection_dialog(None), padx=8, pady=2).pack(side="right")
             self._render_collections_overview(body)
             return
@@ -1864,10 +2015,14 @@ class RaidCatalogPanel(tk.Frame):
             self._coll_level = 1
             self._selected_coll_id = None
             self._selected_edition_id = None
-            tk.Label(bc, text="全部活动与自建合集（支持按期次下钻或扁平合集）", bg=COLORS["card"], fg=COLORS["muted"], font=(FONT_UI, 8)).pack(side="left")
+            if bc.winfo_ismapped():
+                bc.pack_forget()
             self._mk_btn(act_box, "+ 新建活动/合集", "teal", lambda: self._open_collection_dialog(None), padx=8, pady=2).pack(side="right")
             self._render_collections_overview(body)
             return
+
+        if not bc.winfo_ismapped():
+            bc.pack(fill="x", pady=(0, self._s(7)), before=body)
 
         # 扁平自建合集（模式 B：二级直接展示副本，例如特殊星本合集）
         if coll.mode == "flat":
@@ -1952,8 +2107,21 @@ class RaidCatalogPanel(tk.Frame):
             lambda c=coll.collection_id, e_id=ed.edition_id: self._open_archive_dialog(preset_coll=c, preset_ed=e_id),
             padx=7, pady=2,
         ).pack(side="right")
+        self._mk_btn(
+            act_box, "编辑期次", "ghost",
+            lambda c=coll, edition=ed: self._open_edition_edit_dialog(c, edition),
+            padx=7, pady=2,
+        ).pack(side="right", padx=(0, self._s(4)))
         if len(ed.candidate_banners) >= 2:
             self._mk_btn(act_box, "换Banner", "ghost", lambda e_id=ed.edition_id: self._cycle_banner(e_id), padx=7, pady=2).pack(side="right", padx=(0, self._s(4)))
+        is_ed_ended = ed.is_battle_ended()
+        self._mk_btn(
+            act_box,
+            "标为进行中" if is_ed_ended else "标为已结束",
+            "ghost",
+            lambda e_id=ed.edition_id, target=("active" if is_ed_ended else "ended"): self._toggle_edition_ended(e_id, target),
+            padx=7, pady=2,
+        ).pack(side="right", padx=(0, self._s(4)))
         if hid_cnt > 0:
             self._mk_btn(
                 act_box,
@@ -1982,12 +2150,15 @@ class RaidCatalogPanel(tk.Frame):
         hinfo = tk.Frame(hero, bg=COLORS["surface"])
         hinfo.pack(side="left", fill="x", expand=True)
         tk.Label(hinfo, text=ed.title, bg=COLORS["surface"], fg=COLORS["fg"], font=(FONT_UI, 9, "bold"), anchor="w").pack(fill="x")
-        tk.Label(
-            hinfo,
-            text=f"#event/{ed.edition_id}   |   {ed.period_month or '未标月份'}   |   展示 {len(all_q) - hid_cnt} 本"
-            + (f"（已隐藏 {hid_cnt} 本）" if hid_cnt else ""),
-            bg=COLORS["surface"], fg=COLORS["muted"], font=(FONT_MONO, 7), anchor="w",
-        ).pack(fill="x")
+        note_s = ed.display_note()
+        p_disp = ed.period_display()
+        sub_parts = [p for p in (note_s, p_disp) if p]
+        if sub_parts:
+            tk.Label(
+                hinfo,
+                text="  ·  ".join(sub_parts),
+                bg=COLORS["surface"], fg=COLORS["red_fg"] if is_ed_ended else COLORS["muted"], font=(FONT_UI, 7), anchor="w",
+            ).pack(fill="x", pady=(1, 0))
 
         shown = all_q if self._show_hidden_event else [q for q in all_q if not q.hidden]
         if not shown:
@@ -2019,6 +2190,13 @@ class RaidCatalogPanel(tk.Frame):
 
     def _toggle_show_hidden_event(self) -> None:
         self._show_hidden_event = not self._show_hidden_event
+        boss_list, aj_list = self._build_membership_sets()
+        self._last_coll_sig = self._coll_section_sig(boss_list, aj_list, self._autohost_qid_set())
+        self._render_collections_body(boss_list, aj_list)
+
+    def _toggle_edition_ended(self, edition_id: str, target_status: str) -> None:
+        self.raid_db.set_edition_status(edition_id, target_status, reason="手动切换")
+        self._sync_local_sig_and_stats()
         boss_list, aj_list = self._build_membership_sets()
         self._last_coll_sig = self._coll_section_sig(boss_list, aj_list, self._autohost_qid_set())
         self._render_collections_body(boss_list, aj_list)
@@ -2118,8 +2296,7 @@ class RaidCatalogPanel(tk.Frame):
 
         for idx, ed in enumerate(eds):
             r, col = divmod(idx, 2)
-            vis_q = self.raid_db.entries_for_collection(coll.collection_id, edition_id=ed.edition_id, include_hidden=False)
-            runs = sum(q.farm_count for q in vis_q)
+            note_s = ed.display_note()
 
             tile = tk.Frame(
                 grid, bg=COLORS["surface"], highlightthickness=1,
@@ -2130,8 +2307,9 @@ class RaidCatalogPanel(tk.Frame):
             vis = tk.Frame(tile, bg="#0e121a", width=self._s(198), height=self._s(60), cursor="hand2")
             vis.pack(fill="x")
             vis.pack_propagate(False)
+            fallback_txt = f"{ed.title}\n（{note_s}）" if note_s else ed.title
             v_lbl = tk.Label(
-                vis, text=f"{ed.title}\n#event/{ed.edition_id}",
+                vis, text=fallback_txt,
                 bg="#0e121a", fg=COLORS["fg_sub"], font=(FONT_UI, 8, "bold"),
                 justify="left", cursor="hand2",
             )
@@ -2139,27 +2317,53 @@ class RaidCatalogPanel(tk.Frame):
             if ed.banner_url:
                 self._bind_banner_photo(ed.banner_url, v_lbl, hero=False, center_place=True)
 
-            badge = tk.Label(
-                vis, text=f"#{ed.edition_no}" if ed.edition_no else ed.edition_id,
-                bg="#050608", fg=COLORS["accent_text"], font=(FONT_MONO, 7, "bold"),
-                padx=self._s(5), pady=0, cursor="hand2",
-            )
-            badge.place(x=self._s(4), y=self._s(4), anchor="nw")
+            st_badge = None
+            if ed.is_battle_ended():
+                st_badge = tk.Label(
+                    vis, text="已结束", bg="#050608", fg=COLORS["red_fg"],
+                    font=(FONT_UI, 7, "bold"), padx=self._s(5), pady=0, cursor="hand2",
+                )
+                st_badge.place(relx=1.0, x=-self._s(4), y=self._s(4), anchor="ne")
+            elif ed.event_status == "active" or ed.battle_end_at:
+                st_badge = tk.Label(
+                    vis, text="进行中", bg="#050608", fg=COLORS["green_fg"],
+                    font=(FONT_UI, 7, "bold"), padx=self._s(5), pady=0, cursor="hand2",
+                )
+                st_badge.place(relx=1.0, x=-self._s(4), y=self._s(4), anchor="ne")
 
             foot = tk.Frame(tile, bg=COLORS["card_alt"], padx=self._s(6), pady=self._s(4), cursor="hand2")
             foot.pack(fill="x")
+            foot_top = tk.Frame(foot, bg=COLORS["card_alt"], cursor="hand2")
+            foot_top.pack(fill="x")
+            edit_lbl = tk.Label(
+                foot_top, text="编", bg=COLORS["surface"], fg=COLORS["muted"],
+                font=(FONT_UI, 7), padx=self._s(5), pady=0, cursor="hand2",
+            )
+            edit_lbl.pack(side="right", padx=(self._s(4), 0))
+            edit_lbl.bind("<Button-1>", lambda _e, c=coll, edition=ed: self._open_edition_edit_dialog(c, edition))
+            edit_lbl.bind("<Enter>", lambda _e, w=edit_lbl: w.configure(fg=COLORS["accent_text"]))
+            edit_lbl.bind("<Leave>", lambda _e, w=edit_lbl: w.configure(fg=COLORS["muted"]))
+
             t_lbl = tk.Label(
-                foot, text=ed.title, bg=COLORS["card_alt"], fg=COLORS["fg"],
+                foot_top, text=ed.title, bg=COLORS["card_alt"], fg=COLORS["fg"],
                 font=(FONT_UI, 8, "bold"), anchor="w", cursor="hand2",
             )
             t_lbl.pack(side="left", fill="x", expand=True)
-            m_lbl = tk.Label(
-                foot, text=f"{len(vis_q)}本·{runs}次", bg=COLORS["card_alt"], fg=COLORS["muted"],
-                font=(FONT_MONO, 7), cursor="hand2",
-            )
-            m_lbl.pack(side="right")
 
-            for w in (tile, vis, v_lbl, badge, foot, t_lbl, m_lbl):
+            note_lbl = None
+            if note_s:
+                note_lbl = tk.Label(
+                    foot, text=note_s, bg=COLORS["card_alt"], fg=COLORS["muted"],
+                    font=(FONT_UI, 7), anchor="w", cursor="hand2",
+                )
+                note_lbl.pack(fill="x", pady=(1, 0))
+
+            click_widgets = [tile, vis, v_lbl, foot, foot_top, t_lbl]
+            if st_badge is not None:
+                click_widgets.append(st_badge)
+            if note_lbl is not None:
+                click_widgets.append(note_lbl)
+            for w in click_widgets:
                 w.bind("<Button-1>", lambda _e, cid=coll.collection_id, eid=ed.edition_id: self._go_coll_level(3, cid, eid))
 
     # ---------------- Block 3: Unclassified Collapsible Section ----------------
@@ -2327,14 +2531,25 @@ class RaidCatalogPanel(tk.Frame):
                 font=(FONT_UI, 7, "bold"), padx=self._s(5), pady=0,
             ).pack(side="left", padx=(0, self._s(5)))
 
-        tk.Label(
+        host_hash, _verified, _src = self._get_effective_host_info(e)
+        title_font_normal = (FONT_UI, 9, "bold")
+        title_font_hover = (FONT_UI, 9, "bold", "underline")
+        base_fg = COLORS["muted"] if e.hidden else COLORS["fg"]
+        title_lbl = tk.Label(
             row1,
             text=e.display_title,
             bg=bg,
-            fg=COLORS["muted"] if e.hidden else COLORS["fg"],
-            font=(FONT_UI, 9, "bold"),
+            fg=base_fg,
+            font=title_font_normal,
             anchor="w",
-        ).pack(side="left")
+            cursor="hand2" if host_hash else "",
+        )
+        title_lbl.pack(side="left")
+
+        if host_hash:
+            title_lbl.bind("<Enter>", lambda _e, lbl=title_lbl: lbl.configure(fg=COLORS["accent_text"], font=title_font_hover))
+            title_lbl.bind("<Leave>", lambda _e, lbl=title_lbl, fg_c=base_fg: lbl.configure(fg=fg_c, font=title_font_normal))
+        title_lbl.bind("<Button-1>", lambda _e, entry=e: self._on_jump_to_quest(entry))
 
         if e.hidden:
             tk.Label(
@@ -2359,31 +2574,14 @@ class RaidCatalogPanel(tk.Frame):
         if in_ah:
             ah_badge.pack(side="left", padx=(self._s(4), 0))
 
-        verified_lbl: tk.Label | None = None
-        if e.host_url_verified:
-            verified_lbl = tk.Label(
-                row1, text="已验链接", bg=COLORS["green_soft"], fg=COLORS["green_fg"],
-                font=(FONT_UI, 7), padx=self._s(4), pady=0,
+        # 第二行：仅保留 Boss 名（其余 quest_id / 人数 / AP / BP / 刷过次数不在副本条下方展示）
+        boss_lbl: tk.Label | None = None
+        if e.primary_boss_name:
+            boss_lbl = tk.Label(
+                body, text=e.primary_boss_name, bg=bg, fg=COLORS["muted"],
+                font=(FONT_UI, 7), anchor="w",
             )
-            verified_lbl.pack(side="left", padx=(self._s(4), 0))
-
-        # 第二行：Boss 名 + quest_id + 数值
-        meta: list[str] = [
-            f"Boss: {e.primary_boss_name}" if e.primary_boss_name else "Boss: 待识别",
-            f"#{e.quest_id}",
-        ]
-        if e.max_players > 0:
-            meta.append(f"{e.max_players}人")
-        if e.ap > 0:
-            meta.append(f"AP {e.ap}")
-        if e.bp > 0:
-            meta.append(f"BP {e.bp}")
-        if e.farm_count > 0:
-            meta.append(f"刷过 {e.farm_count} 次")
-        tk.Label(
-            body, text="  |  ".join(meta), bg=bg, fg=COLORS["muted"],
-            font=(FONT_MONO, 7), anchor="w",
-        ).pack(fill="x", pady=(1, 0))
+            boss_lbl.pack(fill="x", pady=(1, 0))
 
         # 第三行：仅当用户手动添过别名时轻量显示（备注默认不展示）
         if e.aliases:
@@ -2394,9 +2592,12 @@ class RaidCatalogPanel(tk.Frame):
 
         if bucket in self._entry_card_refs:
             self._entry_card_refs[bucket][e.quest_id] = {
+                "row": row,
+                "title_lbl": title_lbl,
+                "boss_lbl": boss_lbl,
+                "host_hash": host_hash,
                 "ah_btn": ah_btn,
                 "ah_badge": ah_badge,
-                "ah_badge_before": verified_lbl,
             }
 
     # ---------------- dialog launchers ----------------
@@ -2437,9 +2638,8 @@ class RaidCatalogPanel(tk.Frame):
         if self._expanded_group_id == g.group_id and self._drawer_title_lbl is not None:
             try:
                 if self._drawer_title_lbl.winfo_exists():
-                    raids = self.raid_db.entries_for_group(g.group_id, include_hidden=False)
                     title = g.user_note if g.user_note else f"分区 #{g.group_id}"
-                    self._drawer_title_lbl.configure(text=f"{title}   ({len(raids)} 个副本)")
+                    self._drawer_title_lbl.configure(text=title)
             except tk.TclError:
                 pass
         boss_list, aj_list = self._build_membership_sets()
@@ -2466,12 +2666,23 @@ class RaidCatalogPanel(tk.Frame):
         )
 
     def _open_edition_create_dialog(self, coll: RaidCollection) -> None:
-        EditionCreateDialog(
+        EditionEditDialog(
             self,
             self.raid_db,
             coll,
+            edition=None,
             scale=self._scale,
             on_saved=lambda ed: self._after_mutation(f"已创建期次「{ed.title}」"),
+        )
+
+    def _open_edition_edit_dialog(self, coll: RaidCollection, edition: EventEdition) -> None:
+        EditionEditDialog(
+            self,
+            self.raid_db,
+            coll,
+            edition=edition,
+            scale=self._scale,
+            on_saved=lambda ed: self._after_mutation(f"已更新期次「{ed.title}」"),
         )
 
     def _open_archive_dialog(

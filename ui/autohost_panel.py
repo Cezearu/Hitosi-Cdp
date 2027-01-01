@@ -221,10 +221,19 @@ class AutoHostItemDialog(tk.Toplevel):
             )
         else:
             self._ent_target.configure(state="normal")
-            self._target_hint_lbl.configure(
-                text="无次数上限限制（填正整数）；达设定次数后自动标已完成。",
-                fg=COLORS["muted"],
-            )
+            entry = self.raid_db.get(self.qid)
+            lim = int(getattr(entry, "daily_host_limit", 0) or 0) if entry is not None else 0
+            def_lim = int(getattr(entry, "default_daily_host_limit", 0) or 0) if entry is not None else 0
+            if lim > 0 and def_lim > 0 and lim > def_lim:
+                hint = f"当前每日上限 {lim} 次（活动提升，平时 {def_lim} 次；活动结束后自动回落）。"
+                fg = COLORS["cyan_fg"]
+            elif lim > 0:
+                hint = f"当前游戏每日上限 {lim} 次；达设定次数后自动标已完成。"
+                fg = COLORS["muted"]
+            else:
+                hint = "无次数上限限制（填正整数）；达设定次数后自动标已完成。"
+                fg = COLORS["muted"]
+            self._target_hint_lbl.configure(text=hint, fg=fg)
 
     def _set_unlimited(self, val: bool) -> None:
         self._unlimited_on = bool(val)

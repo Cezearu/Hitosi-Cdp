@@ -31,6 +31,33 @@ from core.session import GbfSession
 
 __all__ = ["SkillRefreshModule"]
 
+# GBF 协议中主角 2/3/4 号可自选子技能格共用固定槽位占位 ID（非具体技能唯一 ID）：
+#   8000 = 主角 2 号格、8001 = 主角 3 号格、8002 = 主角 4 号格
+# 匹配与录制去重时必须结合 icon_id / 技能日文原名校验，防止跨职业/换格位误伤其它技能！
+_MC_SUB_SKILL_SLOT_IDS = frozenset({"8000", "8001", "8002"})
+
+
+def _mc_slot_identity_matches(
+    item: dict[str, Any],
+    *,
+    icon_id: str = "",
+    name: str = "",
+) -> bool:
+    """对主角 8000/8001/8002 槽位 ID 校验具体技能身份（icon_id 或 name 一致才算同一技能）。"""
+    saved_icon = str(item.get("icon_id") or "").strip()
+    saved_name = str(item.get("name") or "").strip()
+    cur_icon = str(icon_id or "").strip()
+    cur_name = str(name or "").strip()
+    # 若双方均有 icon_id，优先按 icon_id 精确比对
+    if saved_icon and cur_icon:
+        return saved_icon == cur_icon
+    # 否则若双方均有技能原名，按 name 精确比对
+    if saved_name and cur_name:
+        return saved_name == cur_name
+    # 若已保存条目记录了身份特征但当前事件解析出了另一特征且不匹配，上面已拦截；
+    # 若一方完全缺失身份元数据（如历史手填纯 ID 或精简单测），向后兼容放行
+    return True
+
 
 def _is_zosimos_proc(scenario: list[dict[str, Any]] | None) -> bool:
     """判断本次技能回包 scenario 是否触发了暗书主手 3 技被动「カイロクメタ」（含 I/II/III 或 status=74583）。"""
@@ -55,6 +82,29 @@ def _is_zosimos_proc(scenario: list[dict[str, Any]] | None) -> bool:
     return False
 
 
+def _is_chatra_steal_turn_proc(
+    ability_id: str,
+    ability_name: str,
+    scenario: list[dict[str, Any]] | None,
+) -> bool:
+    """判断本次技能是否为暗牛 1 技「三思九丑＋」第 3 次起触发双人偷跑（含我方 cmd=attack）。"""
+    if not isinstance(scenario, list):
+        return False
+    is_chatra_s1 = (str(ability_id or "") == "245891") or ("三思九丑" in str(ability_name or ""))
+    if not is_chatra_s1:
+        for step in scenario:
+            if isinstance(step, dict) and step.get("cmd") == "ability":
+                if "三思九丑" in str(step.get("name") or ""):
+                    is_chatra_s1 = True
+                break
+    if not is_chatra_s1:
+        return False
+    return any(
+        isinstance(step, dict) and step.get("cmd") == "attack" and step.get("from") == "player"
+        for step in scenario
+    )
+
+
 class SkillRefreshModule:
     DEFAULT_RECORD_TIMEOUT_S = 60.0
     RELOAD_DEBOUNCE_S = 0.40
@@ -75,6 +125,7 @@ class SkillRefreshModule:
         is_autohost_active: Callable[[], bool] | None = None,
         is_repair_active: Callable[[], bool] | None = None,
         is_battle_recorder_active: Callable[[], bool] | None = None,
+        is_tengen_auto_active: Callable[[], bool] | None = None,
         is_event_claimed: Callable[[BattleActionEvent], bool] | None = None,
     ) -> None:
         self.session = session
@@ -90,6 +141,7 @@ class SkillRefreshModule:
         self._is_autohost_active = is_autohost_active or (lambda: False)
         self._is_repair_active = is_repair_active or (lambda: False)
         self._is_battle_recorder_active = is_battle_recorder_active or (lambda: False)
+        self._is_tengen_auto_active = is_tengen_auto_active or (lambda: False)
         self._is_event_claimed = is_event_claimed or (lambda _ev: False)
 
         self._lock = threading.Lock()
@@ -121,6 +173,10 @@ class SkillRefreshModule:
     @property
     def zosimos_enabled(self) -> bool:
         return bool(self.config.get("skill_refresh_zosimos_enabled", False))
+
+    @property
+    def chatra_s1_enabled(self) -> bool:
+        return bool(self.config.get("skill_refresh_chatra_s1_enabled", True))
 
     @property
     def is_recording(self) -> bool:
@@ -189,7 +245,18 @@ class SkillRefreshModule:
             return
 
         skills: list[dict[str, Any]] = self.config.get("skill_refresh_list", []) or []
-        existing = next((s for s in skills if str(s.get("ability_id")) == eff_id), None)
+        if eff_id in _MC_SUB_SKILL_SLOT_IDS:
+            existing = next(
+                (
+                    s
+                    for s in skills
+                    if str(s.get("ability_id")) == eff_id
+                    and _mc_slot_identity_matches(s, icon_id=icon_id, name=name)
+                ),
+                None,
+            )
+        else:
+            existing = next((s for s in skills if str(s.get("ability_id")) == eff_id), None)
 
         if existing is not None:
             changed = False
@@ -238,6 +305,9 @@ class SkillRefreshModule:
             return False
         if self._is_autohost_active():
             return self.in_autohost
+        if self._is_tengen_auto_active():
+            # 天元自动执行器运行期间由 TengenAuto 统一同步 F5（暗牛1偷跑等），禁止 SkillRefresh 后台抢刷暗书3技引发 g[2]=3 提前开 A 竞态
+            return False
         if self._is_repair_active():
             return False
         if self._is_loop_locked():
@@ -248,12 +318,21 @@ class SkillRefreshModule:
             return True
         return False
 
-    def find_enabled_skill(self, ability_id: str) -> dict[str, Any] | None:
+    def find_enabled_skill(
+        self,
+        ability_id: str,
+        *,
+        icon_id: str = "",
+        name: str = "",
+    ) -> dict[str, Any] | None:
         if not ability_id:
             return None
+        is_mc_slot = ability_id in _MC_SUB_SKILL_SLOT_IDS
         skills: list[dict[str, Any]] = self.config.get("skill_refresh_list", []) or []
         for item in skills:
             if str(item.get("ability_id")) == ability_id and bool(item.get("enabled", True)):
+                if is_mc_slot and not _mc_slot_identity_matches(item, icon_id=icon_id, name=name):
+                    continue
                 return item
         return None
 
@@ -287,18 +366,21 @@ class SkillRefreshModule:
             trigger_label = "FC"
             log_detail = "命中固定开关「FC 刷新」(Fatal Chain)"
         else:
-            # ev.kind == "ability"：优先判断暗书满3技触发 カイロクメタ，再匹配自定义技能表
+            # ev.kind == "ability"：优先判断暗书满3技触发 カイロクメタ / 暗牛1第3次起偷跑，再匹配自定义技能表
             if self.zosimos_enabled and _is_zosimos_proc(ev.scenario):
                 trigger_label = "暗书3技(カイロクメタ)"
                 log_detail = "命中固定开关「暗书3技刷新」(触发 カイロクメタ)"
+            elif self.chatra_s1_enabled and _is_chatra_steal_turn_proc(ev.ability_id, ev.ability_name, ev.scenario):
+                trigger_label = "暗牛1偷跑(三思九丑＋)"
+                log_detail = "命中固定开关「暗牛1偷跑刷新」(三思九丑＋3次起双人偷跑)"
             else:
-                eff_id, _icon_id, name = self.tracker.resolve_ability_meta(
+                eff_id, icon_id, name = self.tracker.resolve_ability_meta(
                     ev.raid_id,
                     ev.ability_id,
                     sub_param=ev.sub_param,
                     fallback_name=ev.ability_name,
                 )
-                matched = self.find_enabled_skill(eff_id)
+                matched = self.find_enabled_skill(eff_id, icon_id=icon_id, name=name)
                 if matched is None:
                     return
                 trigger_label = matched.get("note") or name or eff_id

@@ -46,6 +46,7 @@ __all__ = ["ActiveRecordingSession", "BattleRecorderModule"]
 
 _BJ_TZ = timezone(timedelta(hours=8))
 _REST_BATTLE_RE = re.compile(r"/rest/(?:raid|multiraid)/", re.I)
+_STAMP_PATH_RE = re.compile(r"(?:/chat/(?:post_stamp|send|create|comment)|/rest/(?:raid|multiraid)/.*(?:stamp|chat))", re.I)
 _START_RE = re.compile(r"/rest/(?:raid|multiraid)/start\.json", re.I)
 _SAFE_FS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _WS_INTERESTING = ("bossUpdate", "memberJoin", "uniqueGaugeUp", "battleFinish")
@@ -81,6 +82,8 @@ def _classify_rest_packet(path: str) -> str:
         return "assist"
     if "retire" in p:
         return "retire"
+    if _STAMP_PATH_RE.search(p):
+        return "stamp"
     return ""
 
 
@@ -198,7 +201,10 @@ class BattleRecorderModule:
         self._current_raid_id: str = ""
         self._last_reload_at: float = 0.0
         self._backfilling: bool = False
+        self._finalizing_dirs: set[str] = set()
+        self._finalize_pending: dict[str, str] = {}
         self.state_version: int = 0
+        self._advice_listeners: list[Callable[[str, str, dict[str, Any]], None]] = []
 
         self.network.subscribe_api_json(self._on_api_json)
         self.network.subscribe_battle_action(self._on_battle_action)
@@ -271,6 +277,16 @@ class BattleRecorderModule:
             if sess is None or sess.finished:
                 return False
             return not sess.raid_id or f"/{sess.raid_id}" in h
+
+    def subscribe_advice_updated(self, fn: Callable[[str, str, dict[str, Any]], None]) -> None:
+        """订阅实时优化器每次吃包更新后的回调：(raid_id, packet_kind, advice_snapshot)。"""
+        with self._lock:
+            if fn not in self._advice_listeners:
+                self._advice_listeners.append(fn)
+
+    def get_active_raid_id(self) -> str:
+        with self._lock:
+            return self._current_raid_id
 
     def get_live_advice(self) -> dict[str, Any] | None:
         """返回当前录制中天元战斗的实时打法优化器建议快照（无激活天元会话时返回 None）。"""
@@ -401,6 +417,9 @@ class BattleRecorderModule:
 
     def _append_packet(self, sess: ActiveRecordingSession, record: dict[str, Any]) -> None:
         jsonl_path = sess.record_dir / "raw_packets.jsonl"
+        updated_advice: dict[str, Any] | None = None
+        pkt_kind = str(record.get("kind") or "")
+        listeners: list[Callable[[str, str, dict[str, Any]], None]] = []
         with self._lock:
             sess.packet_count += 1
             record["seq"] = sess.packet_count
@@ -408,20 +427,31 @@ class BattleRecorderModule:
             with jsonl_path.open("a", encoding="utf-8") as f:
                 f.write(line)
                 f.flush()
-            sess.last_written_kind = str(record.get("kind") or "")
+            sess.last_written_kind = pkt_kind
             sess.last_written_at = time.monotonic()
             # 同步喂给本地实时打法优化器（纯内存毫秒计算，不阻塞抓包）
-            if sess.advisor is not None and record.get("kind") != "ws":
+            if sess.advisor is not None and pkt_kind != "ws":
                 try:
-                    sess.advisor.feed_packet(
-                        str(record.get("kind") or ""),
+                    sess.advisor.allow_backup_at_40 = bool(self.config.get("tengen_auto_backup_40", False))
+                    updated_advice = sess.advisor.feed_packet(
+                        pkt_kind,
                         record.get("request") if isinstance(record.get("request"), dict) else None,
                         record.get("response") if isinstance(record.get("response"), dict) else None,
                         ts=str(record.get("ts") or ""),
                     )
+                    if self._advice_listeners and isinstance(updated_advice, dict):
+                        updated_advice = json.loads(json.dumps(updated_advice))
+                        listeners = list(self._advice_listeners)
                 except Exception:  # noqa: BLE001
                     pass
             self.state_version += 1
+
+        if updated_advice is not None and listeners:
+            for fn in listeners:
+                try:
+                    fn(sess.raid_id, pkt_kind, updated_advice)
+                except Exception as exc:  # noqa: BLE001
+                    self.log.error("BattleRec", f"优化器更新回调异常: {exc}")
 
     # ---------------- NetworkBus handlers ----------------
 
@@ -437,7 +467,7 @@ class BattleRecorderModule:
             return
 
         path = ev.path or ""
-        if not _REST_BATTLE_RE.search(path):
+        if not (_REST_BATTLE_RE.search(path) or _STAMP_PATH_RE.search(path)):
             return
 
         kind = _classify_rest_packet(path)
@@ -680,24 +710,45 @@ class BattleRecorderModule:
             pass
 
     def _finalize_async(self, record_dir: Path, *, reason: str = "") -> None:
+        key = str(record_dir)
+        with self._lock:
+            if key in self._finalizing_dirs:
+                # 同一目录正在生成战报时（如连续 F5 触发 LEAVE_RAID），合并为一次尾随重算防并发争用
+                self._finalize_pending[key] = reason
+                return
+            self._finalizing_dirs.add(key)
+
         def _worker() -> None:
+            cur_reason = reason
             try:
-                report = analyze_record_dir(record_dir, deck_cache=self.deck_cache)
-                meta = report.get("meta") or {}
-                if meta.get("raid_kind") == "tengen":
+                while True:
                     try:
-                        self.backtest_record(record_dir)
-                    except Exception:  # noqa: BLE001
-                        pass
-                self.log.info(
-                    "BattleRec",
-                    f"战报已自动生成({reason})：{meta.get('opening_pair') or meta.get('boss_name', '')} · "
-                    f"{meta.get('total_turns', 0)}回合 · 结果={meta.get('result', '')} → {record_dir.name}",
-                )
+                        report = analyze_record_dir(record_dir, deck_cache=self.deck_cache)
+                        meta = report.get("meta") or {}
+                        if meta.get("raid_kind") == "tengen":
+                            try:
+                                self.backtest_record(record_dir)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        self.log.info(
+                            "BattleRec",
+                            f"战报已自动生成({cur_reason})：{meta.get('opening_pair') or meta.get('boss_name', '')} · "
+                            f"{meta.get('total_turns', 0)}回合 · 结果={meta.get('result', '')} → {record_dir.name}",
+                        )
+                        with self._lock:
+                            self.state_version += 1
+                    except Exception as exc:  # noqa: BLE001
+                        self.log.error("BattleRec", f"生成战报失败 ({record_dir.name}): {exc}")
+
+                    with self._lock:
+                        next_reason = self._finalize_pending.pop(key, None)
+                        if next_reason is None:
+                            self._finalizing_dirs.discard(key)
+                            return
+                        cur_reason = next_reason
+            finally:
                 with self._lock:
-                    self.state_version += 1
-            except Exception as exc:  # noqa: BLE001
-                self.log.error("BattleRec", f"生成战报失败 ({record_dir.name}): {exc}")
+                    self._finalizing_dirs.discard(key)
 
         threading.Thread(target=_worker, name="battle-rec-export", daemon=True).start()
 

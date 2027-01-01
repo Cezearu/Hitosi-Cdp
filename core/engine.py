@@ -11,6 +11,7 @@ import time
 import traceback
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from core.battle_tracker import BattleTracker
 from core.captcha import CaptchaGuard
@@ -32,9 +33,12 @@ from core.mobile_sync_server import (
     resolve_default_tls_paths,
 )
 from core.navigator import Navigator
-from core.network_bus import ApiJsonEvent, BattleStartEvent, NetworkBus
+from core.network_bus import ApiJsonEvent, BattleActionEvent, BattleStartEvent, NetworkBus
+from core.news_scanner import CampaignNewsScanner, READ_OPEN_NEWS_DOM_JS
+from core.official_schedule import OfficialScheduleStore
 from core.raid_db import RaidCatalog
 from core.recovery import ReloadBackoff, classify_gbf_popup, is_browser_error_url, is_crash_cdp_error
+from core.remote_control import RemoteController, normalize_gbf_url
 from core.session import GbfSession
 from modules.artifact import ArtifactEnhanceModule
 from modules.autocollect import AutoCollectModule
@@ -47,6 +51,7 @@ from modules.loop import LoopModule
 from modules.skill_refresh import SkillRefreshModule
 from modules.special_drops import SpecialDropsModule
 from modules.superkey import BattleCtx, DETECT_PAGE_JS, SuperKeyModule
+from modules.tengen_auto import TengenAutoModule
 
 __all__ = ["UnifiedEngine", "extract_quest_id_from_url"]
 
@@ -171,6 +176,9 @@ def extract_quest_id_from_url(url: str) -> str:
     return ""
 
 
+_NEWS_DETAIL_HASH_RE = re.compile(r"^#news/detail/(\d+)(?:/|$)", re.I)
+
+
 class UnifiedEngine:
     MAX_CONSECUTIVE_EVAL_FAILS = 5
 
@@ -252,7 +260,10 @@ class UnifiedEngine:
             lambda: self.autohost.is_holding_battle(self.session.current_hash)
         )
         self.autojoin.set_autohost_hooks(
-            is_autohost_active=lambda: self.autohost.is_holding_battle(self.session.current_hash),
+            is_autohost_active=lambda: (
+                self.autohost.is_holding_battle(self.session.current_hash)
+                or bool(getattr(self, "tengen_auto", None) and self.tengen_auto.is_active)
+            ),
             on_jam_trigger=self.autohost.trigger_from_river_jam,
         )
         self.battle_recorder = BattleRecorderModule(
@@ -266,6 +277,16 @@ class UnifiedEngine:
             self.captcha,
             self.battle_tracker,
             is_event_claimed=self.autojoin.was_event_claimed,
+        )
+        self.tengen_auto = TengenAutoModule(
+            self.session,
+            self.network,
+            self.navigator,
+            self.battle_recorder,
+            config,
+            logger,
+            self.captcha,
+            self.superkey,
         )
         ms_cert = str(config.get("mobile_sync_tls_cert", "") or "")
         ms_key = str(config.get("mobile_sync_tls_key", "") or "")
@@ -287,6 +308,7 @@ class UnifiedEngine:
             else:
                 logger.info("MobileSync", msg)
 
+        self.remote_control = RemoteController(self)
         self.mobile_sync = MobileSyncServer(
             self.battle_recorder.records_dir,
             self.battle_recorder.deck_cache,
@@ -299,6 +321,7 @@ class UnifiedEngine:
             basic_pass=fb_pass,
             on_ingested=_on_mobile_ingested,
             log_fn=_mobile_sync_log,
+            remote_controller=self.remote_control,
         )
         self.skill_refresh = SkillRefreshModule(
             self.session,
@@ -316,6 +339,7 @@ class UnifiedEngine:
             is_battle_recorder_active=lambda: self.battle_recorder.is_recording_current_hash(
                 self.session.current_hash
             ),
+            is_tengen_auto_active=lambda: self.tengen_auto.is_active,
             is_event_claimed=self.autojoin.was_event_claimed,
         )
         def _on_external_raid_finished(raid_id: str, stage: str = "unclaimed") -> None:
@@ -345,6 +369,7 @@ class UnifiedEngine:
             ),
             wake_autocollect=self.autocollect.request_immediate_refresh,
         )
+        self.tengen_auto.set_autocollect_wake_hook(self.autocollect.request_immediate_refresh)
         self.artifact = ArtifactEnhanceModule(
             self.session,
             config,
@@ -379,17 +404,39 @@ class UnifiedEngine:
         self.autocollect.set_unclaimed_meta_callback(_on_unclaimed_meta)
 
         # 副本数据库全链路接线：导入历史刷过副本 + 监听双网络被动捕获 + 预加载至 BattleTracker
+        self._expiry_cleanup_lock = threading.Lock()
+        self._last_expiry_check_at: float = 0.0
+        self._probed_news_ids: set[str] = set()
+        self._last_game_activity_at: float = time.monotonic()
+        self.official_schedule = OfficialScheduleStore(data_dir / "official_schedule.json")
+        self.news_scanner = CampaignNewsScanner(
+            self.session,
+            self.navigator,
+            self.raid_db,
+            self.official_schedule,
+            config,
+            logger,
+            origin_fn=self.pc_gbf_origin,
+        )
         self.raid_db.import_from_farm_stats(self.farm_stats)
         self.raid_db.attach_network(self.network)
         self.raid_db.attach_network(self.autocollect.network)
         self.battle_tracker.preload_raid_catalog(self.raid_db.all_entries())
-        self.raid_db.subscribe(lambda _ver: self.battle_tracker.preload_raid_catalog(self.raid_db.all_entries()))
+
+        def _on_raid_db_updated(_ver: int) -> None:
+            self.battle_tracker.preload_raid_catalog(self.raid_db.all_entries())
+            self.cleanup_expired_event_targets()
+            self.autohost.reconcile_daily_host_limits()
+
+        self.raid_db.subscribe(_on_raid_db_updated)
 
         # 锁定副本元数据缓存（汇聚 /quest/quest_data、/quest/content/supporter、start.json、DOM 与历史库）
         self._meta_lock = threading.Lock()
         self._quest_api_cache: dict[str, dict[str, Any]] = {}
         self.network.subscribe_api_json(self._on_engine_api_json)
+        self.network.subscribe_api_json(self.news_scanner.on_api_json)
         self.network.subscribe_battle_start(self._on_engine_battle_start)
+        self.network.subscribe_battle_action(self._on_engine_battle_action)
 
         # 运行时状态（供 GUI 渲染）
         self.last_page: str = "disconnected"
@@ -410,6 +457,65 @@ class UnifiedEngine:
         self._recovery_backoff = ReloadBackoff()
         self.recovery_stats = {"crashes": 0, "browser_errors": 0, "version_updates": 0}
         self._last_maint_log_at: float = 0.0
+
+        # 启动时自动修正历史遗留的跨域名周回锁定链接（例如从 SkyLeap 复制的 gbf.game.mbga.jp）
+        self._heal_locked_target_origin()
+        # 启动时清理已结束的活动自发本与周回目标，同步公告减半日程与官网预告，并校准超出当前每日上限的自发次数
+        self.raid_db.apply_official_schedule(self.official_schedule.planned_events())
+        self.raid_db.sync_campaign_schedule()
+        self.cleanup_expired_event_targets()
+        self.autohost.reconcile_daily_host_limits()
+
+    def pc_gbf_origin(self) -> str:
+        """返回本机 PC 浏览器应使用的规范 GBF origin（如 https://game.granbluefantasy.jp）。
+
+        避免把 SkyLeap 的 gbf.game.mbga.jp 或异常错误页 origin 污染到 PC 跳转地址中。
+        """
+        url_match = str(self.config.get("url_match", "granbluefantasy") or "").strip().lower()
+        for cand in (self.session.current_url, self.last_url):
+            u = str(cand or "").strip()
+            if not u or "://" not in u:
+                continue
+            parsed = urlparse(u)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme not in ("http", "https") or not host:
+                continue
+            if not (host.endswith("granbluefantasy.jp") or host.endswith("game.mbga.jp")):
+                continue
+            if url_match and url_match not in host:
+                continue
+            return f"{parsed.scheme}://{parsed.netloc}"
+
+        start_url = str(self.config.get("chrome_start_url", DEFAULT_CHROME_START_URL) or DEFAULT_CHROME_START_URL).strip()
+        if "://" in start_url:
+            parsed = urlparse(start_url)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme in ("http", "https") and (host.endswith("granbluefantasy.jp") or host.endswith("game.mbga.jp")):
+                return f"{parsed.scheme}://{parsed.netloc}"
+
+        return "https://game.granbluefantasy.jp"
+
+    def adapt_url_to_pc(self, raw_url: str) -> tuple[str, str]:
+        """将任意来源（SkyLeap / 手机粘贴 / hash）的 GBF URL 统一适配为本机 PC 浏览器域名。"""
+        return normalize_gbf_url(raw_url, origin=self.pc_gbf_origin())
+
+    def _heal_locked_target_origin(self) -> str:
+        """若当前已锁定的 loop_target_url 域名与 PC 浏览器不一致（如 mbga.jp），自动就地适配。"""
+        raw = str(self.config.get("loop_target_url", "") or "").strip()
+        if not raw:
+            return ""
+        try:
+            adapted, _frag = self.adapt_url_to_pc(raw)
+        except ValueError:
+            return raw
+        if adapted != raw:
+            self.config.set("loop_target_url", adapted)
+            cur_meta = self.config.get("loop_target_meta", {})
+            if isinstance(cur_meta, dict) and cur_meta.get("url") == raw:
+                cur_meta["url"] = adapted
+                self.config.set("loop_target_meta", cur_meta)
+            self.log.info("Loop", f"已自动适配周回锁定链接域名：{raw} → {adapted}")
+        return adapted
 
     # ---------------- target routing (多标签页角色隔离) ----------------
 
@@ -449,6 +555,8 @@ class UnifiedEngine:
 
     def _on_captcha_triggered(self, owner: str) -> None:
         self.navigator.cancel_pending()
+        if self.tengen_auto.is_active:
+            self.tengen_auto.pause_for_captcha()
         if self.superkey.is_in_ready_tap():
             self.superkey.stop("画像認証打断")
         if self.artifact.enhancing:
@@ -693,6 +801,8 @@ class UnifiedEngine:
 
     def _resolve_captcha_owner(self) -> str | None:
         """按流程发起方归属认领验证码；纯手动游玩返回 None（不推送）。"""
+        if self.tengen_auto.is_active:
+            return "TengenAuto"
         if self.autohost.is_active:
             return "AutoHost"
         if self.loop.is_locked_active:
@@ -842,6 +952,7 @@ class UnifiedEngine:
 
     def stop(self) -> None:
         self._running = False
+        self.tengen_auto.stop("程序退出")
         self.mobile_sync.stop()
         self.battle_recorder.stop()
         self.autohost.stop("程序退出", restore_superkey=False)
@@ -895,6 +1006,8 @@ class UnifiedEngine:
 
     def _on_engine_api_json(self, ev: ApiJsonEvent) -> None:
         path = ev.path or ""
+        if not (self.news_scanner.is_busy and ("/news/news_list/" in path or "/news/news_detail/" in path)):
+            self._last_game_activity_at = time.monotonic()
         res = ev.response_data
         if not isinstance(res, dict):
             return
@@ -990,6 +1103,7 @@ class UnifiedEngine:
                     )
 
     def _on_engine_battle_start(self, ev: BattleStartEvent) -> None:
+        self._last_game_activity_at = time.monotonic()
         locked_url = str(self.config.get("loop_target_url", "") or "")
         if not locked_url:
             return
@@ -1016,6 +1130,34 @@ class UnifiedEngine:
         if ev_qid:
             patch["quest_id"] = ev_qid
         self._merge_and_save_locked_meta(patch, target_url=locked_url)
+
+    def _on_engine_battle_action(self, _ev: BattleActionEvent) -> None:
+        self._last_game_activity_at = time.monotonic()
+
+    def game_idle_seconds(self, *, now_mono: float | None = None) -> float:
+        """返回游戏主标签页已连续空闲的秒数。"""
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        return max(0.0, now_m - self._last_game_activity_at)
+
+    def _is_idle_news_scan_allowed(self) -> bool:
+        """严格检查是否允许公告巡检占用主标签页（无自动化运行、无验证码、非导航中）。"""
+        if self.captcha.is_active:
+            return False
+        if self.tengen_auto.is_active:
+            return False
+        if self.superkey.enabled or self.superkey.is_draining or self.superkey.auto_cheer_enabled:
+            return False
+        if self.loop.is_locked_active or self.autohost.is_active:
+            return False
+        if self.autojoin.enabled or self.autojoin.is_refilling_bp:
+            return False
+        if self.artifact.enhancing:
+            return False
+        if self.battle_recorder.is_recording_current_hash(self.last_hash):
+            return False
+        if self.navigator.is_navigating and not self.news_scanner.is_busy:
+            return False
+        return True
 
     def get_locked_target_meta(self) -> dict[str, Any]:
         """汇总当前锁定副本的全部可用元信息（配置快照 + 实时接口缓存 + 肝度历史库反查）。"""
@@ -1119,14 +1261,142 @@ class UnifiedEngine:
         self.log.info("Loop", f"已锁定目标副本: {display_name} ({url})")
         return True, url
 
+    def set_locked_target_url(
+        self,
+        raw_url: str,
+        *,
+        enable: bool | None = True,
+        allow_raid_link: bool = False,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """通过外部粘贴/远程下发的选召页 URL 更新周回锁定副本，并自动适配 PC 域名与补全元信息。"""
+        try:
+            url, frag = self.adapt_url_to_pc(raw_url)
+        except ValueError as exc:
+            return False, str(exc), {}
+
+        low_frag = frag.lower()
+        if not low_frag:
+            return False, "请提供包含选召页路由的 GBF 链接（如 #quest/supporter/…）", {}
+        if low_frag.startswith("#quest/supporter_raid") and not allow_raid_link:
+            return False, "这是单次救援车链接（supporter_raid），不适合设为周回目标", {}
+        if "supporter" not in low_frag and "skip_count" not in low_frag and "is_event_hell_skip" not in low_frag:
+            return False, "链接不是有效的选召页或扫荡页（需含 supporter 或 skip_count）", {}
+
+        qid = extract_quest_id_from_url(url)
+        patch: dict[str, Any] = {
+            "url": url,
+            "hash": frag,
+            "quest_id": qid,
+        }
+        if qid:
+            with self._meta_lock:
+                cached = self._quest_api_cache.get(qid)
+            if cached:
+                if "fields" in cached:
+                    patch["quest_data"] = cached
+                    for nk in ("quest_name", "chapter_name", "name", "title"):
+                        if cached["fields"].get(nk):
+                            patch["api_quest_name"] = str(cached["fields"][nk])
+                            break
+                    if cached["fields"].get("action_point") is not None:
+                        patch["ap"] = int(cached["fields"]["action_point"])
+                if "supporter_api" in cached:
+                    patch["supporter_api"] = cached["supporter_api"]
+                if cached.get("aap"):
+                    patch["aap"] = cached["aap"]
+                    patch["is_replicard"] = True
+            entry = self.raid_db.get(qid)
+            if entry is not None:
+                if entry.chapter_name and "api_quest_name" not in patch:
+                    patch["api_quest_name"] = entry.chapter_name
+                if entry.primary_boss_name:
+                    patch["boss_name"] = entry.primary_boss_name
+                if entry.ap and "ap" not in patch:
+                    patch["ap"] = int(entry.ap)
+            hist = self.farm_stats.lookup_quest_meta(qid)
+            if hist:
+                patch["farm_history"] = hist
+                if hist.get("boss_name") and "boss_name" not in patch:
+                    patch["boss_name"] = hist["boss_name"]
+                if hist.get("boss_img_id"):
+                    patch["boss_img_id"] = hist["boss_img_id"]
+                if hist.get("is_replicard") and hist.get("ap") and "aap" not in patch:
+                    patch["aap"] = hist["ap"]
+                    patch["is_replicard"] = True
+                elif hist.get("ap") and "ap" not in patch:
+                    patch["ap"] = hist["ap"]
+
+        self.config.set("loop_target_url", url)
+        merged = self._merge_and_save_locked_meta(patch, target_url=url)
+        if enable is not None:
+            self.config.set("loop_enabled", bool(enable))
+        display_name = (
+            str(merged.get("api_quest_name") or "")
+            or str(merged.get("boss_name") or "")
+            or qid
+            or frag
+        )
+        self.log.info("Loop", f"已更新周回目标副本: {display_name} ({url})")
+        return True, display_name, merged
+
     def clear_locked_url(self) -> None:
         self.config.set("loop_target_url", "")
         self.config.set("loop_target_meta", {})
         self.config.set("loop_enabled", False)
         self.log.info("Loop", "已清除锁定目标 URL")
 
+    def cleanup_expired_event_targets(self, *, now_utc=None) -> dict[str, Any]:
+        """自动清理已结束限时活动的自发清单条目、周回助手锁定目标及专属进场 Boss 刷新条目。"""
+        if not self._expiry_cleanup_lock.acquire(blocking=False):
+            return {"autohost_removed": [], "loop_cleared": False, "boss_refresh_removed": []}
+        try:
+            removed_ah = self.autohost.purge_expired_event_items(now_utc=now_utc)
+
+            loop_cleared = False
+            loop_url = str(self.config.get("loop_target_url", "") or "").strip()
+            loop_meta = self.config.get("loop_target_meta", {})
+            loop_qid = extract_quest_id_from_url(loop_url)
+            if not loop_qid and isinstance(loop_meta, dict):
+                loop_qid = str(loop_meta.get("quest_id") or "").strip()
+            if loop_qid:
+                expired, reason = self.raid_db.is_quest_expired(loop_qid, now_utc=now_utc)
+                if expired:
+                    meta_name = ""
+                    if isinstance(loop_meta, dict):
+                        meta_name = str(loop_meta.get("api_quest_name") or loop_meta.get("boss_name") or "").strip()
+                    self.config.set("loop_target_url", "")
+                    self.config.set("loop_target_meta", {})
+                    self.config.set("loop_enabled", False)
+                    loop_cleared = True
+                    self.log.info(
+                        "Loop",
+                        f"周回助手已自动清理已结束活动目标：{meta_name or f'#{loop_qid}'} (#{loop_qid}，{reason})",
+                    )
+
+            removed_boss: list[str] = []
+            boss_list = list(self.config.get("boss_refresh_list", []) or [])
+            if boss_list:
+                kept_boss: list[str] = []
+                for b_entry in boss_list:
+                    b_exp, b_reason = self.raid_db.is_boss_name_exclusively_expired(b_entry, now_utc=now_utc)
+                    if b_exp:
+                        removed_boss.append(b_entry)
+                        self.log.info("BossRefresh", f"已自动清理已结束活动进场刷新条目：{b_entry}（{b_reason}）")
+                    else:
+                        kept_boss.append(b_entry)
+                if removed_boss:
+                    self.config.set("boss_refresh_list", kept_boss)
+
+            return {
+                "autohost_removed": removed_ah,
+                "loop_cleared": loop_cleared,
+                "boss_refresh_removed": removed_boss,
+            }
+        finally:
+            self._expiry_cleanup_lock.release()
+
     def jump_to_locked_url(self) -> None:
-        url = str(self.config.get("loop_target_url", "") or "")
+        url = self._heal_locked_target_origin()
         if url:
             self.navigator.jump_single(url, reason="快捷点击目标ID")
 
@@ -1226,6 +1496,7 @@ class UnifiedEngine:
         href = str(info.get("href", "") or "")
         is_browser_err = bool(info.get("browserError", False)) or page == "error" or is_browser_error_url(href)
 
+        prev_hash = self.last_hash
         self.last_page = page
         self.last_hash = h
         if href and not is_browser_err:
@@ -1233,6 +1504,14 @@ class UnifiedEngine:
             self.session.update_location(url=href)
         elif not is_browser_err:
             self.session.update_location(hash_str=h)
+
+        # 游戏空闲计时：路由变化（排除巡检自身跳转）、任意自动化运行或战斗/敏感页面均刷新活跃时间
+        if (
+            (h and prev_hash and h != prev_hash and not self.news_scanner.is_busy)
+            or not self._is_idle_news_scan_allowed()
+            or page in ("battle", "result", "supporter")
+        ):
+            self._last_game_activity_at = time.monotonic()
 
         # 全页面弹窗收集（测试阶段自动落盘记录所有弹窗标题、按钮与正文，方便后续按类型定制策略）
         self._record_popup(page, h, info)
@@ -1281,8 +1560,33 @@ class UnifiedEngine:
 
         self._recovery_backoff.note_healthy()
 
-        # AutoJoin 正在独立执行 Extra 自动补豆闭环时，暂停常规点击避免干扰
-        if self.autojoin.is_refilling_bp:
+        # 若主页面停留在官方公告详情页（如启动前已打开），单次只读采集公告正文同步减半日程（零额外请求）
+        m_news_h = _NEWS_DETAIL_HASH_RE.match(h)
+        if m_news_h:
+            nid = m_news_h.group(1)
+            if nid not in self._probed_news_ids and not self.raid_db.has_ingested_news(nid):
+                try:
+                    news_dom = self.session.eval_json(READ_OPEN_NEWS_DOM_JS, timeout=3.0)
+                    if isinstance(news_dom, dict) and news_dom.get("ready"):
+                        self._probed_news_ids.add(nid)
+                        self.raid_db.ingest_news_article(
+                            nid,
+                            str(news_dom.get("title") or ""),
+                            str(news_dom.get("html") or ""),
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+
+        # 空闲 >= 1 小时且存在到期的官网待查减半任务时，自动零点击巡检游戏内公告
+        if self.news_scanner.step(
+            info,
+            idle_seconds=self.game_idle_seconds(),
+            can_scan=self._is_idle_news_scan_allowed(),
+        ):
+            return
+
+        # AutoJoin 正在独立执行 Extra 自动补豆闭环，或天元全自动接管主标签页时，暂停常规点击避免干扰
+        if self.autojoin.is_refilling_bp or self.tengen_auto.is_active:
             return
 
         self.loop.on_page_info(info)
@@ -1309,6 +1613,19 @@ class UnifiedEngine:
             f"捕获弹窗 page={page} hash={cur_hash} header={hdr!r} btns={btns} body={body[:160]!r}",
         )
 
+    def _check_sk_timer_expiry(self) -> None:
+        """在引擎主循环中也检查 SuperKey 定时归零（与桌面 GUI 幂等，无界面/最小化时同样准时停机）。"""
+        rem, paused = self.superkey.timer_remaining_s()
+        if not paused and rem is not None and self.superkey.enabled and rem <= 0:
+            self.handle_sk_timer_expired("定时到")
+        elif (
+            self.superkey.is_draining
+            and not self.session.connected
+            and self.last_page == "disconnected"
+            and (time.monotonic() - getattr(self.superkey, "_drain_started_at", 0.0)) >= 5.0
+        ):
+            self.superkey.stop("定时到·Chrome已断开")
+
     def _loop(self) -> None:
         if not self._startup_chrome_checked:
             self._startup_chrome_checked = True
@@ -1318,6 +1635,14 @@ class UnifiedEngine:
                 self.log.warn("Core", f"启动自动检测/拉起 Chrome 异常（已忽略并继续等待连接）: {exc}")
         while self._running:
             try:
+                self._check_sk_timer_expiry()
+                now_mono = time.monotonic()
+                if (now_mono - self._last_expiry_check_at) >= 60.0:
+                    self._last_expiry_check_at = now_mono
+                    if self.official_schedule.reload_if_changed():
+                        self.raid_db.apply_official_schedule(self.official_schedule.planned_events())
+                    self.raid_db.sync_campaign_schedule()
+                    self.cleanup_expired_event_targets()
                 self._step()
                 self._fails = 0
                 self._eval_fails = 0

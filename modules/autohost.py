@@ -109,6 +109,22 @@ _WAIT_POPUP_KEYWORDS = (
     "ターン処理待機",
     "処理待機中",
 )
+_EVENT_ENDED_KEYWORDS = (
+    "このイベントは終了",
+    "イベントは終了",
+    "開催期間が終了",
+    "開催期間は終了",
+    "イベントの開催期間",
+)
+_PERIOD_CLOSED_KEYWORDS = (
+    "開催期間外",
+    "対象期間外",
+    "挑戦期間外",
+    "インターバル中",
+    "集計中",
+    "結果集計中",
+    "現在は挑戦できません",
+)
 
 
 def current_gbf_day(now_utc: datetime | None = None) -> str:
@@ -552,6 +568,114 @@ class AutoHostModule:
         self.log.info("AutoHost", f"已从自发清单移除：#{qid}")
         return True
 
+    def purge_expired_event_items(self, *, now_utc: datetime | None = None) -> list[dict[str, str]]:
+        """自动移除已结束限时活动的自发副本（绝不动常驻多人本 / Extra / 未分类，且不打断进行中战斗）。"""
+        items = self.get_items()
+        if not items:
+            return []
+        with self._lock:
+            busy_qid = self.active_quest_id if (self.is_active and self.phase == "battle") else ""
+        kept: list[dict[str, Any]] = []
+        removed: list[dict[str, str]] = []
+        for it in items:
+            qid = str(it.get("questId") or "").strip()
+            if not qid or qid == busy_qid:
+                kept.append(it)
+                continue
+            expired, reason = self.raid_db.is_quest_expired(qid, now_utc=now_utc)
+            if expired:
+                removed.append({
+                    "questId": qid,
+                    "name": str(it.get("name") or f"#{qid}"),
+                    "reason": reason,
+                })
+                continue
+            kept.append(it)
+        if not removed:
+            return []
+        self.config.set("autohost_items", kept)
+        with self._lock:
+            self._ensure_day_unlocked()
+            prog_changed = False
+            for r in removed:
+                if r["questId"] in self._progress:
+                    self._progress.pop(r["questId"], None)
+                    prog_changed = True
+            if prog_changed:
+                self._save_state_unlocked()
+            self._bump_version_unlocked()
+        for r in removed:
+            self.log.info("AutoHost", f"已自动移出已结束活动副本：{r['name']} (#{r['questId']}，{r['reason']})")
+        return removed
+
+    def reconcile_daily_host_limits(
+        self,
+        *,
+        only_quest_id: str = "",
+        override_limits: dict[str, int] | None = None,
+    ) -> list[dict[str, Any]]:
+        """检查自动自发清单与当前游戏每日自发上限：若活动结束/上限降低导致设定次数超限，自动调回当前上限并记日志。"""
+        items = self.get_items()
+        if not items:
+            return []
+        target_qid = str(only_quest_id or "").strip()
+        ov_map = override_limits or {}
+        adjusted: list[dict[str, Any]] = []
+        changed = False
+        for it in items:
+            qid = str(it.get("questId") or "").strip()
+            if not qid:
+                continue
+            if target_qid and qid != target_qid:
+                continue
+            if bool(it.get("unlimited", False)):
+                continue
+            live_lim = int(ov_map.get(qid, 0) or 0)
+            entry = self.raid_db.get(qid)
+            if live_lim <= 0 and entry is not None:
+                live_lim = int(getattr(entry, "daily_host_limit", 0) or 0)
+            if live_lim <= 0:
+                continue
+            cur_target = max(1, int(it.get("targetCount", 1) or 1))
+            if cur_target > live_lim:
+                it["targetCount"] = live_lim
+                changed = True
+                display_name = (
+                    (entry.chapter_name or entry.primary_boss_name) if entry is not None else ""
+                ) or str(it.get("name") or f"#{qid}")
+                adjusted.append({
+                    "questId": qid,
+                    "name": display_name,
+                    "oldTarget": cur_target,
+                    "newTarget": live_lim,
+                    "defaultLimit": int(getattr(entry, "default_daily_host_limit", 0) or 0) if entry is not None else 0,
+                })
+        if not changed:
+            return []
+        self.config.set("autohost_items", items)
+        with self._lock:
+            self._ensure_day_unlocked()
+            prog_changed = False
+            for r in adjusted:
+                rec = self._progress.get(r["questId"])
+                if rec is None:
+                    continue
+                done_now = int(rec.get("done", 0) or 0)
+                if done_now >= r["newTarget"] and rec.get("status") != "done":
+                    rec["status"] = "done"
+                    rec["reason"] = f"已达目标次数 {done_now}/{r['newTarget']}"
+                    prog_changed = True
+            if prog_changed:
+                self._save_state_unlocked()
+            self._bump_version_unlocked()
+        for r in adjusted:
+            self.log.info(
+                "AutoHost",
+                f"检测到每日自发上限降至 {r['newTarget']} 次，已自动将 [{r['name']}] (#{r['questId']}) "
+                f"目标次数从 {r['oldTarget']} 次调回 {r['newTarget']} 次",
+            )
+        return adjusted
+
     def update_item(self, quest_id: str, patch: dict[str, Any]) -> bool:
         qid = str(quest_id or "").strip()
         items = self.get_items()
@@ -671,6 +795,9 @@ class AutoHostModule:
             return False
         qid = str(item.get("questId") or "").strip()
         if not qid:
+            return False
+        expired, _reason = self.raid_db.is_quest_expired(qid)
+        if expired:
             return False
         host_hash, verified, _src = self.get_effective_host_info(qid)
         if not host_hash or not verified:
@@ -1995,25 +2122,49 @@ class AutoHostModule:
         if not data:
             return
 
-        # 1. 被动从 stage_detail 同步今日已达上限状态（如游戏返回剩余次数为 0）
+        # 1. 被动从 stage_detail 同步当前每日上限冲突（自动调回上限）与今日剩余次数为 0
         if "/rest/quest/multi/stage_detail/" in path:
             raw_items = data.get("list") or data.get("quest_list")
             items = list(raw_items.values()) if isinstance(raw_items, dict) else (raw_items if isinstance(raw_items, list) else [])
+            live_limits: dict[str, int] = {}
             for it in items:
                 if not isinstance(it, dict):
                     continue
                 qid = str(it.get("quest_id") or "").strip()
                 if not qid or not self.is_in_list(qid):
                     continue
-                for rem_k in ("remaining_count", "rest_count", "challenge_count"):
-                    if it.get(rem_k) is not None:
+                max_lim = 0
+                for mk in ("max_limited_count", "max_campaign_limited_count", "max_default_limited_count", "chapter_limit_count", "limit_number", "daily_limit", "max_challenge_count"):
+                    raw_m = it.get(mk)
+                    if raw_m is not None and str(raw_m).strip() != "":
                         try:
-                            rem_v = int(it[rem_k])
+                            mv = int(float(raw_m))
                         except (TypeError, ValueError):
                             continue
-                        if rem_v == 0:
-                            self.set_item_status(qid, "done", "游戏列表同步今日次数已满")
-                        break
+                        if mv > 0:
+                            max_lim = mv
+                            break
+                if max_lim > 0:
+                    live_limits[qid] = max_lim
+                if "limited_count" in it and it.get("limited_count") is not None and str(it.get("limited_count")).strip() != "":
+                    if max_lim > 0:
+                        try:
+                            if int(float(it["limited_count"])) == 0:
+                                self.set_item_status(qid, "done", "游戏列表同步今日次数已满")
+                        except (TypeError, ValueError):
+                            pass
+                else:
+                    for rem_k in ("remaining_count", "rest_count", "challenge_count"):
+                        if it.get(rem_k) is not None:
+                            try:
+                                rem_v = int(it[rem_k])
+                            except (TypeError, ValueError):
+                                continue
+                            if rem_v == 0:
+                                self.set_item_status(qid, "done", "游戏列表同步今日次数已满")
+                            break
+            if live_limits:
+                self.reconcile_daily_host_limits(override_limits=live_limits)
             return
 
         # 1.5 被动识别已手动/自动放野的场次，避免接管战斗后反复尝试点击 .btn-assist 刷日志
@@ -2266,8 +2417,40 @@ class AutoHostModule:
             item = self.get_item(active_qid)
             lbl = (item.get("name") if item else "") or f"#{active_qid}"
 
+            if any(kw in combined for kw in _EVENT_ENDED_KEYWORDS):
+                self._last_popup_act_at = now
+                self.stats["skipped"] += 1
+                self.log.info("AutoHost", f"[{lbl}] 游戏提示活动已结束 → 标为跳过并自动移出自发清单")
+                self.set_item_status(active_qid, "skipped", "活动已结束")
+                self._advance_or_finish(reason="活动已结束")
+                self.raid_db.mark_quest_edition_ended(active_qid, reason=f"自发弹窗:{popup or body[:30]}")
+                self.remove_item(active_qid)
+                return
+
+            if any(kw in combined for kw in _PERIOD_CLOSED_KEYWORDS):
+                self._last_popup_act_at = now
+                self.stats["skipped"] += 1
+                self.log.info("AutoHost", f"[{lbl}] 游戏提示当前不在开放时段（休战/未解锁）→ 今日跳过并顺延下一本")
+                self.set_item_status(active_qid, "skipped", "当前不在开放时段")
+                self._advance_or_finish(reason="不在开放时段")
+                return
+
             if any(kw in combined for kw in _LIMIT_REACHED_KEYWORDS):
                 self._last_popup_act_at = now
+                cur_item = self.get_item(active_qid)
+                cur_entry = self.raid_db.get(active_qid)
+                cur_prog = self.get_item_progress(active_qid)
+                if (
+                    cur_item is not None
+                    and not bool(cur_item.get("unlimited", False))
+                    and cur_entry is not None
+                    and cur_entry.campaign_host_limit_up
+                    and cur_entry.default_daily_host_limit > 0
+                    and int(cur_prog.get("done", 0) or 0) == cur_entry.default_daily_host_limit
+                    and max(1, int(cur_item.get("targetCount", 1) or 1)) > cur_entry.default_daily_host_limit
+                ):
+                    self.raid_db.clear_entry_host_limit_boost(active_qid)
+                    self.reconcile_daily_host_limits(only_quest_id=active_qid)
                 self.log.info("AutoHost", f"[{lbl}] 游戏提示今日自发次数已满 → 标为已完成并顺延下一本")
                 self.set_item_status(active_qid, "done", "今日自发次数已满")
                 self._advance_or_finish(reason="今日自发次数已满")

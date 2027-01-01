@@ -532,6 +532,7 @@ class HubApp:
             self.main_area,
             self.engine.battle_recorder,
             self.config,
+            tengen_auto=self.engine.tengen_auto,
             scale=self._scale,
         )
         self._panels["battle_record"] = self.battle_record_panel
@@ -560,6 +561,7 @@ class HubApp:
             self.engine.raid_db,
             self.engine.image_cache,
             self.config,
+            autohost=self.engine.autohost,
             scale=self._scale,
         )
         self._panels["raid_catalog"] = self.raid_catalog_panel
@@ -1553,7 +1555,18 @@ class HubApp:
             width=5,
             font=(FONT_UI, 8, "bold"),
         )
-        self.skill_zosimos_toggle.pack(side="left")
+        self.skill_zosimos_toggle.pack(side="left", padx=(0, self._s(14)))
+        tk.Label(
+            sfix_row, text="暗牛1偷跑刷新", bg=COLORS["card"], fg=COLORS["fg_sub"], font=(FONT_UI, 8),
+        ).pack(side="left", padx=(0, self._s(4)))
+        self.skill_chatra_s1_toggle = ToggleButton(
+            sfix_row,
+            value=bool(self.config.get("skill_refresh_chatra_s1_enabled", True)),
+            on_toggle=lambda v: self.config.set("skill_refresh_chatra_s1_enabled", v),
+            width=5,
+            font=(FONT_UI, 8, "bold"),
+        )
+        self.skill_chatra_s1_toggle.pack(side="left")
 
         rec_row = tk.Frame(skill_card, bg=COLORS["card"])
         rec_row.pack(fill="x", pady=(0, self._s(6)))
@@ -3469,7 +3482,8 @@ class HubApp:
         fb_tuple = (self._rebind_feedback_text, self._rebind_feedback_color) if fb_active else ("", "")
         sk_cheer = bool(self.config.get("sk_auto_cheer", False))
         sk_timer_on = bool(self.config.get("sk_timer_enabled", False))
-        stats_tuple = (sk_cheer, sk_timer_on, main_tid, main_pinned, main_hash, fb_tuple)
+        sk_timer_mins = int(self.config.get("sk_timer_minutes", 10) or 10)
+        stats_tuple = (sk_cheer, sk_timer_on, sk_timer_mins, main_tid, main_pinned, main_hash, fb_tuple)
         dbg = bool(self.config.get("debug_mode", False))
         float_vis = bool(self.config.get("floating_visible", True))
         loop_on = bool(self.config.get("loop_enabled", False))
@@ -3609,6 +3623,8 @@ class HubApp:
 
             self._sk_timer_enabled.set(sk_timer_on)
             self.sk_timer_toggle.set_value(sk_timer_on)
+            if self.root.focus_get() is not self.sk_timer_spin and self._sk_timer_minutes.get() != str(sk_timer_mins):
+                self._sk_timer_minutes.set(str(sk_timer_mins))
             self.sk_auto_cheer_toggle.set_value(sk_cheer)
 
             self.log_debug_toggle.set_value(dbg)
